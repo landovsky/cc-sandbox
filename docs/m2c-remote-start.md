@@ -1,3 +1,13 @@
+---
+class: living
+type: reference
+title: "M2c: remote start, `POST /v1/sessions` on the target daemon (the contract, revision 2, pinned before it is built)"
+covers:
+  - internal/remotestart/remotestart.go
+last_verified: 2026-11-20   # backfilled: git date of the last edit before adoption (adopted is not verified)
+description: "M2c contract rev 2: POST /v1/sessions on a target machine's daemon, the request and every reply shape."
+---
+
 # M2c: remote start, `POST /v1/sessions` on the target daemon (the contract, revision 2, pinned before it is built)
 
 What this is: the HTTP contract for starting a fenced session on ANOTHER machine's daemon (plan §3 M2c, §4.1),

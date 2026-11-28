@@ -1,5 +1,9 @@
 ---
+class: immutable
 type: evidence
+title: "Session-hub transport survey (as of 2026-11-18)"
+event_date: 2026-11-18
+genre: research
 area: C
 date: 2026-11-18
 provenance: Sonnet subagent, web search and fetch only; context given: hub jobs, tree shape, invariants, tiers; no repo access, no external models

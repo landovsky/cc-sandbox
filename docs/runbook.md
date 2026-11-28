@@ -1,3 +1,15 @@
+---
+class: living
+type: runbook
+title: "cc-sandbox runbook: every manual procedure"
+covers:
+  - units/install-linux.sh
+  - bin/ccsbx-preflight
+  - tests/procedures-check.sh
+last_verified: 2026-11-21   # backfilled: git date of the last edit before adoption (adopted is not verified)
+description: "Every manual procedure (When, Who, Steps, Check, Rollback), one section per piece; tests/procedures-check.sh enforces it."
+---
+
 [Index](README.md)
 
 # cc-sandbox runbook: every manual procedure

@@ -1,6 +1,11 @@
 ---
-type: design
-status: draft
+class: transient
+type: analysis
+doc_type: design
+status: superseded
+promoted_to: docs/cc-unified-model.md
+description: "Unified model v1 (2026-11-18), split into the four v2 docs."
+doc_status: draft
 title: "Unified model: sessions, sandbox, MCP door, grants, cooperation, surfaces, orchestration in one picture"
 task: ai-tooling:#6gqx (parent ai-tooling:#62b5, milestone ai-tooling:#6rrd)
 date: 2026-11-18

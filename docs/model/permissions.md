@@ -1,6 +1,9 @@
 ---
+class: transient
 type: analysis
-status: draft
+status: superseded
+description: "Area B analysis (2026-11-18): permission grants."
+doc_status: draft
 title: "Area B: permission grants for agents (subjects, inheritance, consent, the policy decision API)"
 task: ai-tooling:#54bc (parent ai-tooling:#62b5, milestone ai-tooling:#6rrd)
 date: 2026-11-18

@@ -1,3 +1,11 @@
+---
+class: immutable
+type: record
+title: "Night 1 report (cc-sandbox:#2f3e, 2026-11-20 07:00)"
+date: 2026-11-20
+description: "Night 1 report as of 2026-11-20 07:00: 55/63 pieces done, what was blocked and why."
+---
+
 # Night 1 report (cc-sandbox:#2f3e, 2026-11-20 07:00)
 
 ```

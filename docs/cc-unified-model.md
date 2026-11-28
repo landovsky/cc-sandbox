@@ -1,6 +1,13 @@
 ---
+class: living
 type: design
-status: draft
+covers:
+  - tests/rules.toml
+  - internal/token/
+  - internal/worktree/
+last_verified: 2026-11-19   # backfilled: git date of the last edit before adoption (adopted is not verified)
+description: "Unified model v2.4, doc 1: the threats, the security contract and its invariants for fenced agent sessions."
+doc_status: draft
 version: 2.4
 title: "Agent fence: threat model and security contract"
 task: ai-tooling:#6gqx (parent ai-tooling:#62b5, milestone ai-tooling:#6rrd)

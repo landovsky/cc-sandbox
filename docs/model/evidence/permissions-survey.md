@@ -1,3 +1,11 @@
+---
+class: immutable
+type: evidence
+title: "Permissions / authz survey for agent grants (evidence)"
+event_date: 2026-11-18
+genre: research
+---
+
 [Index](../../README.md) › [Unified model](../../unified-model.md) › [Permissions](../permissions.md) › permissions-survey
 
 # Permissions / authz survey for agent grants (evidence)

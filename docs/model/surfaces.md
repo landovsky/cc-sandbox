@@ -1,6 +1,9 @@
 ---
+class: transient
 type: analysis
-status: draft
+status: superseded
+description: "Area D analysis (2026-11-18): surfaces."
+doc_status: draft
 title: "Area D: Surfaces: how Tomas (and later client staff) sees and drives sessions"
 task: ai-tooling:#5g2y (milestone ai-tooling:#6rrd)
 date: 2026-11-18

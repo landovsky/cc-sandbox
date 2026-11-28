@@ -1,3 +1,12 @@
+---
+class: immutable
+type: evidence
+title: "Coding harness control surfaces"
+event_date: 2026-11-18
+genre: research
+description: "Research (2026-11-18): how each coding harness can be driven programmatically."
+---
+
 [Index](README.md) › Inputs › coding-harness-control-surfaces
 
 # Coding harness control surfaces

@@ -1,6 +1,10 @@
 ---
+class: transient
 type: analysis
-status: draft
+title: "E. Orchestration: CC Flow as the orchestrator"
+status: superseded
+description: "Area E analysis (2026-11-18): orchestration."
+doc_status: draft
 area: E — orchestration (CC Flow as the orchestrator)
 task: ai-tooling:#2rxg (milestone ai-tooling:#6rrd)
 date: 2026-11-18

@@ -1,3 +1,11 @@
+---
+class: immutable
+type: evidence
+title: "Web-attach surfaces for agent terminal sessions (as of 2026-11-18)"
+event_date: 2026-11-18
+genre: research
+---
+
 [Index](../../README.md) › [Unified model](../../unified-model.md) › [Surfaces](../surfaces.md) › surfaces-web-terminals
 
 # Web-attach surfaces for agent terminal sessions (as of 2026-11-18)

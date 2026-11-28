@@ -1,3 +1,11 @@
+---
+class: immutable
+type: evidence
+title: "Surfaces: multiplexers, dashboards, push (state as of 2026-11-18)"
+event_date: 2026-11-18
+genre: research
+---
+
 [Index](../../README.md) › [Unified model](../../unified-model.md) › [Surfaces](../surfaces.md) › surfaces-mux-dashboards-push
 
 # Surfaces: multiplexers, dashboards, push (state as of 2026-11-18)

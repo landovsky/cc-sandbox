@@ -1,3 +1,15 @@
+---
+class: living
+type: reference
+title: "The client layer in the fence (plan C3, C5, C6, H2)"
+covers:
+  - image/build-ccf.sh
+  - image/ccf.Dockerfile
+  - internal/backend/layer.go
+last_verified: 2026-11-20   # backfilled: git date of the last edit before adoption (adopted is not verified)
+description: "The ccf client layer in the fence (hooks, statusline, MCP tools): what it is and how it reaches the fence image."
+---
+
 # The client layer in the fence (plan C3, C5, C6, H2)
 
 What it is: dotfiles `ccf/` (`ccf-hook`, `ccf-statusline`, `ccf-mcp`, `ccfreq.py`, two managed fragments), stdlib-only Python 3. It is

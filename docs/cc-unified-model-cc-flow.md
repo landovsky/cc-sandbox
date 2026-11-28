@@ -1,6 +1,12 @@
 ---
+class: living
 type: design
-status: draft
+covers:
+  - internal/start/
+  - internal/remotestart/
+last_verified: 2026-11-19   # backfilled: git date of the last edit before adoption (adopted is not verified)
+description: "Unified model v2.4, doc 3: CC Flow / cc-tree as a client of the fence."
+doc_status: draft
 version: 2.4
 title: "Agent fence: CC Flow as a client"
 task: ai-tooling:#6gqx

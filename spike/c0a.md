@@ -1,3 +1,12 @@
+---
+class: immutable
+type: experiment
+title: "C0a — nested attach spike (2026-11-20, hp-ubuntu, direct mode: not evidence)"
+event_date: 2026-11-20
+genre: experiment
+description: "C0a nested attach spike on hp-ubuntu (direct mode: not evidence)."
+---
+
 # C0a — nested attach spike (2026-11-20, hp-ubuntu, direct mode: not evidence)
 
 Question (plan §3 C0a, ❓ Q14): can a Claude Code TUI that lives in `tmux -L ccsbx` be shown inside

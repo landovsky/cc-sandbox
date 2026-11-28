@@ -1,6 +1,9 @@
 ---
+class: transient
 type: spec
-status: for the k3s side (devops:#6c44); Tomas confirmed the batch to them on 2026-11-19
+status: active
+description: "Second batch of k3s scope amendments sent to the k3s side (devops:#6c44) on 2026-11-19."
+doc_status: for the k3s side (devops:#6c44); Tomas confirmed the batch to them on 2026-11-19
 title: "cc-sandbox: k3s scope amendments, second batch"
 task: cc-sandbox:#326q (milestone cc-sandbox:#2f3e)
 date: 2026-11-19

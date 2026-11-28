@@ -1,3 +1,11 @@
+---
+class: transient
+type: procedure
+title: "Night 1: the morning bundle (for Tomas)"
+status: superseded
+description: "Night 1 morning bundle for Tomas; its Gate M sequence was replaced by gate-m.md, kept as background."
+---
+
 [Index](README.md)
 
 # Night 1: the morning bundle (for Tomas)

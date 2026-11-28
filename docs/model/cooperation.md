@@ -1,6 +1,10 @@
 ---
+class: transient
 type: analysis
-status: draft
+title: "C. Inter-agent cooperation"
+status: superseded
+description: "Area C analysis (2026-11-18): inter-agent cooperation."
+doc_status: draft
 area: C — inter-agent cooperation (session hub, discovery, context storage and exchange)
 task: ai-tooling:#6vb5 (milestone ai-tooling:#6rrd)
 date: 2026-11-18

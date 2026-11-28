@@ -1,3 +1,14 @@
+---
+class: living
+type: reference
+title: "`ccsbx-root relay-mint`: spec for stream A (M2b, decision D2)"
+covers:
+  - internal/rootcmd/pod.go
+  - cmd/ccsbx-hostd/hubremote.go
+last_verified: 2026-11-20   # backfilled: git date of the last edit before adoption (adopted is not verified)
+description: "ccsbx-root relay-mint: how root registers a session generation's public key on the hub so hostd never holds the hub admin secret."
+---
+
 # `ccsbx-root relay-mint`: spec for stream A (M2b, decision D2)
 
 What this is: the one thing hostd needs from root to send a signed message across machines. It exists so

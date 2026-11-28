@@ -1,6 +1,9 @@
 ---
+class: transient
 type: analysis
-status: draft
+status: superseded
+description: "v1 session model and first sandboxed agent spin-up analysis (2026-11-18), folded into the unified model."
+doc_status: draft
 title: Unified session model, the first sandboxed agent, and its spin-up time
 task: ai-tooling:#4yc5 (milestone ai-tooling:#6rrd)
 date: 2026-11-18

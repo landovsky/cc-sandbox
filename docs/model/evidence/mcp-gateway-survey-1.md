@@ -1,3 +1,11 @@
+---
+class: immutable
+type: evidence
+title: "MCP gateway survey 1 (2026-11-18)"
+event_date: 2026-11-18
+genre: research
+---
+
 [Index](../../README.md) › [Unified model](../../unified-model.md) › [MCP gateway](../mcp-gateway.md) › mcp-gateway-survey-1
 
 # MCP gateway survey 1 (2026-11-18)

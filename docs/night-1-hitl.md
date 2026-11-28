@@ -1,127 +1,35 @@
 # What needs you (cc-sandbox:#2f3e, updated 2026-11-21)
 
 Only what the manager can't do, for the goal set 2026-11-21: one real fenced working day (C25) on
-hp before any new feature work. Done items are dropped; git history has the old list.
-
-Each item: what, why it's needed, why the manager can't do it, where and how, risk and blast
-radius (High / Medium / Low), and the scope (the domain it changes). Risk is how likely it goes
-wrong; blast radius is what is hit if it does.
+hp before any new feature work. Done items are dropped; git history has the old list. Risk is how
+likely it goes wrong, blast radius what is hit if it does (High / Medium / Low); scope is the
+domain it changes.
 
 Shortest unblock: reply "P15 recs, 66bv 2bv6 4a3g 2rvs 455v yes", then Gate M, then 2xq4, then R5b.
 
-## Now: answers only
-
-### 1 · P15: six host questions
-
-- **What:** reply "recs" (all recommendations below) or the numbers you want differently; stream D
-  marks the rows. Nothing to run.
-- **Why:** the root installer refuses while P15 rows are open (Gate M step 3).
-- **Why not the manager:** they decide how your host keeps working (CI runners' docker, container
-  restarts, backup jobs, sudoers, Home Assistant and neo4j).
-- **Where:** reply to the manager.
-- **Risk:** Low to answer. **Scope:** hp host services.
-- **Blast radius:** Medium (CI runners, messaging-hub-db, memory-store backups).
-
-1. The three `github-runner@1..3` units keep docker through their own unit after you leave the
-   docker group. **Rec:** a dedicated `ghrunner` uid (no sudo, no keys, no home) with docker only
-   via those units now; move CI to the k3s ARC runners later.
-2. Containers with `restart=no` die at the reboot (`messaging-hub-db-1`, worktree `redis-*`).
-   **Rec:** `docker update --restart unless-stopped messaging-hub-db-1` only; let the worktree
-   redis go with their worktrees.
-3. claude-memory-store's backup/review/daily jobs use `docker exec` and break silently at U0.
-   **Rec:** run them by hand with sudo after the reboot; a small root-owned wrapper later.
-4. dokku in your NOPASSWD sudoers file: nothing uses it. **Rec:** remove it (the installer does).
-5. Home Assistant and neo4j stacks: keep running, operated with password sudo. **Rec:** accept.
-6. reboot-check, backup-verify, pg-test, db-up, deploy-assets, weekly-upstream-deploy: **Rec:**
-   `sudo docker` by hand for now; move the two GHCR pushes to a runner after 1.
-
-### 2 · Five fenced-day decisions (rec: yes on all five)
-
-- **What:** answer each by id.
-- **Why:** `docs/fenced-day-unknowns.md` (branch `n2-u-fenced-day-unknowns`) found no model door,
-  so a fenced agent on hp has no model route. With these recs the path is your gates, then about
-  4–5 small pieces on hp, no k3s.
-- **Why not the manager:** each sets security policy or departs from a documented invariant.
-- **Where:** reply to the manager.
-
-| id | decision | risk | blast radius | scope |
-|---|---|---|---|---|
-| 66bv | the fence runs in docker on hp (what Gate M installs) | Low | Low | cc-sandbox only |
-| 2bv6 | the doors run on hp as host services under their own uid; the subscription token never enters the cluster, so k3s secrets-encryption leaves the path | Medium | Medium | hp host: a new service uid holding the subscription token |
-| 4a3g | for the solo day the host pushes the session's own branch (fixed refspec, never `+`, never `main`) and opens its PR with your credentials; departs from inv 4; the egress door is COMPANY-TIER | Medium | Medium | your GitHub account, the session's branch only |
-| 2rvs | approvals are a known gap on day 1 (`grant.request` gets a clean `not_built`); P7 and C17 right after | Low | Low | cc-sandbox only |
-| 455v | "open" web covers every process in the fence, not only WebFetch; three docs get fixed | Medium (an accepted exfiltration path for the solo day) | Low–Medium | whatever is in the fence (repo content) |
-
-## Then: your hands, in order
-
-### 3 · Gate M #4x65: root install + reboot
-
-- **What:** run [gate-m.md](gate-m.md): 15 steps, about 55 minutes if nothing fails.
-- **Why:** it is the real install the goal requires; nothing counts as proven without it.
-- **Why not the manager:** it needs root, your sudo password and a reboot of hp.
-- **Where:** hp, a terminal in `~/git/cc-sandbox`; step 15 on the Mac (admin kubeconfig). No agents
-  running during the build step (tell the manager first so it pauses them).
-- **How:** `cd ~/git/cc-sandbox && less docs/gate-m.md`, then from step 1. Bring: the P15
-  answers, a private repo you can fetch (step 6), your sudo password.
-- **Risk:** High (rewrites sudoers, takes you out of the docker group, installs services as root;
-  the lockout guards are step 8, before the install). **Scope:** the whole hp host.
-- **Blast radius:** High (every container, runner, service and Claude session on hp during the
-  reboot). Undo: `sudo units/install-linux.sh uninstall --yes`.
-
-### 4 · ❓ #2xq4: deploy the dotfiles branches
-
-- **What:** say yes, then be present while the dev manager deploys n1-c, n1-f, n1-g-cc and N2-F's
-  chain (once reviewed) at one gate after Gate M.
-- **Why:** the fenced day needs a deployed cc-tree.
-- **Why not the manager:** it deploys CC Flow, which another milestone owns and every session uses.
-- **Where:** hp and the Mac. Diff: https://github.com/landovsky/dotfiles/compare/main...n1-c
-- **Risk:** Medium. **Scope:** CC Flow (cc-tree, session bus, daemon) on both machines.
-- **Blast radius:** High (every Claude session and manager on hp and the Mac).
-
-### 5 · R5b: the subscription setup-token
-
-- **What:** `claude setup-token`, after ❓ 2bv6 and once the manager names the target file.
-  Never paste the token into chat.
-- **Why:** the model door (and its first spike, U4s) needs it.
-- **Why not the manager:** an OAuth login to your account in a browser.
-- **Where:** hp.
-- **Risk:** High (an uncapped one-year credential for the whole subscription).
-  **Scope:** your Anthropic subscription.
-- **Blast radius:** High if leaked; revoking it in claude.ai is the remedy (the spike measures how
-  fast that takes effect). Rotation: runbook §13.
-
-### 6 · Optional: push main
-
-- **What:** `git -C ~/git/cc-sandbox push origin main` (local commits since `dd26a78`), or say
-  "cmush".
-- **Why:** keeps GitHub current; not on the critical path.
-- **Why not the manager:** it pushes only when you ask.
-- **Where:** hp.
-- **Risk:** Low. **Scope:** the cc-sandbox repo plus one CI image build. **Blast radius:** Low.
-
-## Not blocking (defaults applied; answer any time)
-
-Why not the manager: each is a security policy choice for CC Flow. Where: reply by id.
-
-| id | question | default applied | risk | blast radius | scope |
-|---|---|---|---|---|---|
-| 2q42 | normal start in a folder a sandbox wrote to | refuse only inside it | Low | Low | session start in CC Flow |
-| 3cy2 | sandbox relays typing into host sessions | manager only | Low | Medium | the bus between sessions |
-| 2dsc | tailnet mutations on another machine's daemon without a secret | local-only | Low | Medium | the daemon on every machine |
-
-## Parked by the goal
-
-- k3s [PR #20](https://github.com/landovsky/k3s/pull/20): cc-sandbox manifests, DO NOT MERGE
-  until digests set, replicas 0 until M1; off the path if 2bv6 is yes. Risk Low, blast Low,
-  scope its own namespace.
-- k3s [PR #21](https://github.com/landovsky/k3s/pull/21): Tailscale ACL paste, only needed when
-  the cluster reaches hostd (F4). Risk Medium, blast High, scope the whole tailnet policy.
-- C0c host test on the Mac (`cd ~/git/cc-sandbox && spike/c0c.sh host`): the Mac is out of scope.
-- Arm! (verify days): after the fenced day.
-
----
-
-Low, whenever (each one command, on hp):
-- Throwaway test image (fake string only): `docker rmi ccsbx-fence-leak:test`.
-- Two exited messaging-hub containers from a full `docker compose up` (24 h old):
-  `docker rm messaging-hub-hub-1 messaging-hub-sidecar-1`.
+| # | what you do (how) | why it's needed | why not the manager | where | risk | blast radius | scope |
+|---|---|---|---|---|---|---|---|
+| **Now: answers only** | | | | | | | |
+| 1 | **P15**: decide the eight groups in [p15.md](p15.md) ([canvas](https://hp-ubuntu.skunk-escalator.ts.net:4300/doc?repo=%2Fhome%2Ftomas%2Fgit%2Fcc-sandbox&path=docs%2Fp15.md)); reply "P15 recs" or name a group (P15-1 … P15-8). Rows then close with `units/p15 mark` | the root installer refuses while any of the 24 open rows is open (Gate M step 3) | they decide how your own host tools keep working after the install | reply to the manager | Low | Medium (CI runners, messaging-hub-db, memory-store backups) | hp host services |
+| 2 | **66bv** yes: the fence runs in docker on hp (what Gate M installs) | no model door exists yet, so a fenced agent has no model route ([fenced-day-unknowns.md](https://hp-ubuntu.skunk-escalator.ts.net:4300/doc?repo=%2Fhome%2Ftomas%2Fgit%2Fcc-sandbox-32sa&path=docs%2Ffenced-day-unknowns.md)); with 2–6 at the recs the path is your gates, then 4–5 small pieces on hp, no k3s | security policy | reply by id | Low | Low | cc-sandbox only |
+| 3 | **2bv6** yes: the doors run on hp as host services under their own uid; the subscription token never enters the cluster | takes k3s secrets-encryption off the path | security policy (where the token lives) | reply by id | Medium | Medium | hp host: a new service uid holding the subscription token |
+| 4 | **4a3g** yes: for the solo day the host pushes the session's own branch (fixed refspec, never `+`, never `main`) and opens its PR with your credentials; the egress door is COMPANY-TIER | C25 has to push and open a PR, and there is no egress door | departs from invariant 4 | reply by id | Medium | Medium | your GitHub account, the session's branch only |
+| 5 | **2rvs** yes: approvals are a known gap on day 1 (`grant.request` gets a clean `not_built`); P7 and C17 right after | approvals aren't built; a typical day needs no grant | changes what C25 must prove | reply by id | Low | Low | cc-sandbox only |
+| 6 | **455v** yes: "open" web covers every process in the fence, not only WebFetch; three docs get fixed | the docs disagree; the forwarder refuses CONNECT today | accepts an exfiltration path for the solo day | reply by id | Medium | Low–Medium | whatever is in the fence (repo content) |
+| **Then: your hands, in order** | | | | | | | |
+| 7 | **Gate M** #4x65: `cd ~/git/cc-sandbox && less docs/gate-m.md`, then [gate-m.md](gate-m.md) from step 1 (15 steps, ~55 min). Bring the P15 answers, a private repo you can fetch (step 6), your sudo password; tell the manager first so agents pause during the build step. Undo: `sudo units/install-linux.sh uninstall --yes` | the real install the goal requires; nothing counts as proven without it | needs root, your sudo password and a reboot | hp terminal; step 15 on the Mac (admin kubeconfig) | High (sudoers rewrite, docker group removed, root services; lockout guards in step 8) | High (every container, runner, service and Claude session on hp during the reboot) | the whole hp host |
+| 8 | **❓ 2xq4** yes, then be present while the dev manager deploys n1-c, n1-f, n1-g-cc and N2-F's chain at one gate after Gate M. [Diff](https://github.com/landovsky/dotfiles/compare/main...n1-c) | the fenced day needs a deployed cc-tree | deploys CC Flow, which another milestone owns and every session uses | hp + Mac, with the dev manager | Medium | High (every Claude session and manager on both machines) | CC Flow (cc-tree, session bus, daemon) |
+| 9 | **R5b**: `claude setup-token`, after 2bv6 and once the manager names the target file. Never paste the token into chat. Rotation: runbook §13 | the model door and its first spike (U4s) need it | an OAuth login to your account in a browser | hp | High (uncapped one-year credential) | High if leaked; revoke in claude.ai | your Anthropic subscription |
+| 10 | Optional: `git -C ~/git/cc-sandbox push origin main`, or say "cmush" | keeps GitHub current; not on the path | it pushes only when you ask | hp | Low | Low | cc-sandbox repo + one CI image build |
+| **Not blocking (defaults applied; answer any time)** | | | | | | | |
+| 11 | **2q42**: normal start in a folder a sandbox wrote to. Default: refuse only inside it | | security policy for CC Flow | reply by id | Low | Low | session start in CC Flow |
+| 12 | **3cy2**: sandbox relays typing into host sessions. Default: manager only | | security policy for CC Flow | reply by id | Low | Medium | the bus between sessions |
+| 13 | **2dsc**: tailnet mutations on another machine's daemon without a secret. Default: local-only | | security policy for CC Flow | reply by id | Low | Medium | the daemon on every machine |
+| **Parked by the goal** | | | | | | | |
+| 14 | k3s [PR #20](https://github.com/landovsky/k3s/pull/20): cc-sandbox manifests. DO NOT MERGE until digests set, replicas 0 until M1 | off the path if 2bv6 is yes | k3s is another app | GitHub | Low | Low | its own namespace |
+| 15 | k3s [PR #21](https://github.com/landovsky/k3s/pull/21): Tailscale ACL paste | only when the cluster reaches hostd (F4) | tailnet policy is yours | Tailscale admin | Medium | High | the whole tailnet policy |
+| 16 | C0c host test: `cd ~/git/cc-sandbox && spike/c0c.sh host` | the Mac is out of scope for the goal | runs on the Mac | Mac | Low | Low | cc-sandbox spike |
+| 17 | Arm! (verify days) | after the fenced day | only you arm | this tab | Low | Medium | the milestone |
+| **Low, whenever** | | | | | | | |
+| 18 | `docker rmi ccsbx-fence-leak:test` (throwaway test image, fake string only) | cleanup | workers' `docker rm*` is denied | hp | Low | Low | one image |
+| 19 | `docker rm messaging-hub-hub-1 messaging-hub-sidecar-1` (exited 24 h ago, from a full `docker compose up`) | cleanup | workers' `docker rm*` is denied | hp | Low | Low | two stopped containers |

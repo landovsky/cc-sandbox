@@ -1,0 +1,3 @@
+{"ts":"2026-11-21T07:53:19.825Z","t":"added","id":"c1","anchor":{"blockId":"p15-what-loses-docker-or-sudo-at-the-root-install-and-what-you-decide-cc-sandbox4vwb/heading1","quote":"P15: what loses docker or sudo at the root install, and what you decide (cc-sandbox:#4vwb)","hash":"","grammar":"blockid/2"},"body":"turn into a table","by":"human"}
+{"ts":"2026-11-21T07:53:22.452Z","t":"submitted","batch":"b1","ids":["c1"],"by":"human"}
+{"ts":"2026-11-21T07:53:41.171Z","t":"reply","id":"c1","by":"cc","body":"Turned the eight group sections into one table (group, rows, why it matters, rec, risk, blast radius, scope). Kept the intro bullets above it (source, how to answer, how rows close) and the done/dropped list below."}

@@ -1,3 +1,12 @@
+---
+class: immutable
+type: experiment
+title: "C0c — hook parity spike (2026-11-20, hp-ubuntu, direct mode: not evidence)"
+event_date: 2026-11-20
+genre: experiment
+description: "C0c hook parity spike on hp-ubuntu; fence arm done, host arm blocked."
+---
+
 # C0c — hook parity spike (2026-11-20, hp-ubuntu, direct mode: not evidence)
 
 Question (plan §3 C0c): do the host and the fence send Claude Code's hooks and statusLine the same

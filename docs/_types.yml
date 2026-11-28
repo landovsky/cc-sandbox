@@ -1,0 +1,111 @@
+# docs/_types.yml — cc-sandbox's document type enum (repo layer, OPEN).
+#
+# What: every `type:` a cc-sandbox markdown file may declare, its default maintenance class,
+# and the front-matter keys it must carry. Why: so the front matter alone says whether a doc
+# is current fact (living), a dated record or evidence (immutable), or a working note that
+# resolves (transient), and agents stop reading old notes as binding.
+#
+# Shape of each entry:
+#
+#   <type>:
+#     description: <one line>     # heads the type's section in MAIN.md; single line, no hash sign
+#     class:    immutable | living | transient    # its DEFAULT class (a doc may override it)
+#     raw:      true              # OPTIONAL — forces tier: source (frozen evidence, never cite)
+#     archival: move | flag       # OPTIONAL — how it is retired
+#     requires: [field, ...]      # front-matter keys this type must carry
+#
+# Declaration order is the section order of the generated index in MAIN.md.
+# Rules of thumb (model spec/model.md §10):
+#   - Adding a type is ONE line here — no model change.
+#   - Attributes (phase, domain, language) are never types.
+#   - Does NOT belong in docs: living item-lists → cc-tree nodes / GitHub issues.
+#
+# House convention: a doc that had its own free-text `status:` before adoption keeps that
+# value under `doc_status:` (not a model key); the model's `status:` is the closed enum.
+
+# ── living: current fact, kept fresh against covers[] ─────────────────────────
+
+entry:
+  description: navigation / bootstrap surface (README, MAIN, governance, the docs index)
+  class: living
+  requires: [covers, last_verified]
+
+design:
+  description: the current design and security contract the build follows (unified model v2)
+  class: living
+  requires: [covers, last_verified]
+
+reference:
+  description: how a built piece works or what contract it honours, true of the code today
+  class: living
+  requires: [covers, last_verified]
+
+runbook:
+  description: operational how-to (manual procedures, deploy, debug, backups, topology)
+  class: living
+  requires: [covers, last_verified]
+
+# ── transient: working notes, true until they resolve ─────────────────────────
+
+plan:
+  description: a build plan or scoping note, binding as intent until it ships or is dropped
+  class: transient
+  archival: flag
+  requires: [status]
+
+spec:
+  description: a request or contract handed to another side, open until that side delivers
+  class: transient
+  archival: flag
+  requires: [status]
+
+procedure:
+  description: a one-sitting procedure for a single event (not a reusable runbook section)
+  class: transient
+  archival: flag
+  requires: [status]
+
+hitl:
+  description: what waits on Tomas right now (decisions and actions), dropped when answered
+  class: transient
+  archival: flag
+  requires: [status]
+
+log:
+  description: a working log of changes, conflicts and decisions while a model is reworked
+  class: transient
+  archival: flag
+  requires: [status]
+
+analysis:
+  description: an area analysis or earlier model draft that fed the current design
+  class: transient
+  archival: flag
+  requires: [status]
+
+# ── immutable: frozen, true as of its date ────────────────────────────────────
+
+adr:
+  description: architecture decision record, one decision, superseded and never edited
+  class: immutable
+  archival: flag
+  requires: [id, date, superseded_by]
+
+record:
+  description: a frozen point-in-time record (a night report), true as of its date
+  class: immutable
+  requires: [date]
+
+evidence:
+  description: raw research (web surveys, external proposals), inform only, weight by event_date
+  class: immutable
+  raw: true
+  archival: move
+  requires: [event_date]
+
+experiment:
+  description: a spike result, raw evidence of what one run showed on one machine
+  class: immutable
+  raw: true
+  archival: move
+  requires: [event_date]

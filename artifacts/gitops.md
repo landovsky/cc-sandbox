@@ -1,4 +1,13 @@
 ---
+class: living
+type: runbook
+title: "cc-sandbox: GitOps / operations"
+covers:
+  - units/install-linux.sh
+  - etc/preflight.toml
+  - config/machines/
+  - docs/runbook.md
+description: "Ops doc per the GitOps doc standard: deploy, debug, backups, topology of the fences, hostd and the doors (DRAFT, O1)."
 app: cc-sandbox
 platform: k3s
 namespace: cc-sandbox                # plus cc-sandbox-doors (the doors); fences also run as docker on hp and the Mac

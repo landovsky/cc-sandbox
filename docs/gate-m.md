@@ -1,3 +1,11 @@
+---
+class: transient
+type: procedure
+title: "Gate M (#4x65): one sitting, copy and paste"
+status: active
+description: "Gate M (#4x65) in one sitting on hp: copy-paste steps, the output to expect and what to do when it differs."
+---
+
 [Index](README.md)
 
 # Gate M (#4x65): one sitting, copy and paste

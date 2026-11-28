@@ -1,6 +1,10 @@
 ---
-type: design
-status: draft
+class: transient
+type: analysis
+doc_type: design
+status: superseded
+description: "Area A analysis (2026-11-18): MCP server gateway."
+doc_status: draft
 title: "Area A: MCP server gateway (one door to every MCP server, no MCP credential inside the fence)"
 task: ai-tooling:#5w5b (milestone ai-tooling:#6rrd)
 date: 2026-11-18

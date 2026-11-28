@@ -1,3 +1,14 @@
+---
+class: living
+type: reference
+title: "config/machines: the trusted-key list (plan M9)"
+covers:
+  - config/machines/
+  - internal/machines/machines.go
+last_verified: 2026-11-20   # backfilled: git date of the last edit before adoption (adopted is not verified)
+description: "The trusted-key list: one <machine>.json per machine that may sign session tokens, and the ccsbx machines recipes."
+---
+
 # config/machines: the trusted-key list (plan M9)
 
 One `<machine>.json` per machine that may sign session tokens. Doors, hostd and the hub read this

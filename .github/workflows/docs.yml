@@ -1,0 +1,85 @@
+# docs-governance CI — the real gate (pinned, dependency-free).
+#
+# `docgov` is NOT vendored into this repo's CI. Instead CI fetches the exact
+# version pinned in `env.DOCGOV_VERSION` from a tagged release of the model repo.
+# This makes the gate reproducible (a tag is immutable) and upgrades a one-line
+# bump instead of a re-vendored file that silently drifts. A local `bin/docgov`
+# may still exist for offline/dev runs, but this pin is the source of truth.
+#
+# Upgrade: bump DOCGOV_VERSION to a newer tag. Renovate can auto-open that PR —
+#   add to renovate.json:
+#     { "customManagers": [{
+#         "customType": "regex",
+#         "fileMatch": ["^\\.github/workflows/docs\\.yml$"],
+#         "matchStrings": ["DOCGOV_VERSION:\\s*(?<currentValue>v[\\d.]+)"],
+#         "depNameTemplate": "landovsky/doc-governance",
+#         "datasourceTemplate": "github-tags" }] }
+#
+# Two tiers, matching model §9:
+#   check  — BLOCKING structural gate: front matter, classes, tiers, covers[]
+#            existence, on-use field contracts, dead internal links, ADR
+#            heading==filename, **Proof:** citations, repo-local rules in
+#            .docgov/checks/, and the generated index block (§9.2, live since
+#            v0.3.0). (Still deferred: retire-on-ship §9.4.)
+#   drift  — NON-BLOCKING freshness sweep (§9.5): advises when a covers[] path
+#            moved past last_verified, and regenerates the index. Never blocks a merge.
+name: docs-governance
+
+on:
+  pull_request:
+    paths:
+      - "**/*.md"                      # docs_dir is "." here: every markdown file is governed
+      - ".docgov/**"
+      - "docs/_types.yml"
+      - ".github/workflows/docs.yml"   # so a DOCGOV_VERSION bump is itself gated
+  schedule:
+    - cron: "0 6 * * *"        # nightly freshness sweep
+  workflow_dispatch:
+
+env:
+  # Pinned docgov version — an immutable git tag of the model repo. Bump to upgrade.
+  DOCGOV_VERSION: v0.3.1
+  DOCGOV_REPO: landovsky/doc-governance
+
+jobs:
+  check:                        # blocking gate
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: fetch pinned docgov
+        run: |
+          curl -fsSL \
+            "https://raw.githubusercontent.com/${DOCGOV_REPO}/${DOCGOV_VERSION}/payload/bin/docgov" \
+            -o /tmp/docgov
+          chmod +x /tmp/docgov
+      - name: docgov check
+        run: python3 /tmp/docgov check
+      # The index is a DERIVED artifact under version control, so a front-matter edit
+      # needs `docgov index --write` in the same commit. That is the cost of the map
+      # being checkable at all; `--write` is one command and the nightly job runs it.
+      - name: docgov index --check
+        run: python3 /tmp/docgov index --check
+
+  drift:                        # advisory freshness sweep — never blocks
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0        # sweep's commit-drift arm needs full history
+      - name: fetch pinned docgov
+        run: |
+          curl -fsSL \
+            "https://raw.githubusercontent.com/${DOCGOV_REPO}/${DOCGOV_VERSION}/payload/bin/docgov" \
+            -o /tmp/docgov
+          chmod +x /tmp/docgov
+      - name: docgov sweep (advisory)
+        run: |
+          python3 /tmp/docgov sweep | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 /tmp/docgov sweep --exit-code \
+            || echo "::warning::docs drifted — a covers[] path changed since last_verified; a steward should re-read and re-attest."
+      - name: docgov index (regenerate)
+        run: |
+          python3 /tmp/docgov index --write
+          git diff --stat -- . | tee -a "$GITHUB_STEP_SUMMARY"

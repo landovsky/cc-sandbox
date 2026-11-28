@@ -1,3 +1,12 @@
+---
+class: immutable
+type: evidence
+title: "CC Flow on Kubernetes"
+event_date: 2026-11-06
+genre: research
+description: "Summary of CC Flow proposal 68 (2026-11-06, design only): Kubernetes as the fleet."
+---
+
 [Index](README.md) › Inputs › cc-flow-on-kubernetes
 
 CC Flow · proposal 68 · 6 November 2026 · design only, nothing built

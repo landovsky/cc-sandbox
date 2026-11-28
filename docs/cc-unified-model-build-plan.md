@@ -1,6 +1,9 @@
 ---
+class: transient
 type: plan
-status: approved direction; ❓ answers folded in (v1.2); night 1 starts 2026-11-19 (§7.4)
+status: active
+description: "The whole fence build, phased (milestone Phased build): pieces, nights, gates and open decisions."
+doc_status: approved direction; ❓ answers folded in (v1.2); night 1 starts 2026-11-19 (§7.4)
 version: 1.2
 title: "Agent fence: the whole build, phased (milestone Phased build)"
 task: cc-sandbox:#326q (milestone cc-sandbox:#2f3e)

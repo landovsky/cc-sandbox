@@ -1,3 +1,11 @@
+---
+class: transient
+type: plan
+title: "R-WT (#22d4): the target machine creates the worktree from {repo, base, branch}: scope note"
+status: active
+description: "R-WT (#22d4) scope note: who creates the worktree on the docker-host path vs the pod path (F3)."
+---
+
 # R-WT (#22d4): the target machine creates the worktree from {repo, base, branch}: scope note
 
 What this is: the scoping note the manager asked for before R-WT is built. It exists so the docker-host path (the daemon)

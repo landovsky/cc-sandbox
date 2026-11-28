@@ -1,3 +1,11 @@
+---
+class: transient
+type: hitl
+title: "What needs you (cc-sandbox:#2f3e, updated 2026-11-21)"
+status: active
+description: "What waits on Tomas for the fenced-day goal: each item with why, why not the manager, where, risk, blast radius, scope."
+---
+
 # What needs you (cc-sandbox:#2f3e, updated 2026-11-21)
 
 Only what the manager can't do, for the goal set 2026-11-21: one real fenced working day (C25) on

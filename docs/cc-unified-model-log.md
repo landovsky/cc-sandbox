@@ -1,6 +1,9 @@
 ---
+class: transient
 type: log
-status: working
+status: active
+description: "Working log of the unified model v2 rework: changes, conflicts, decisions and the build list."
+doc_status: working
 version: 2.4
 title: "Agent fence: working log (changes, conflicts, decisions, build list)"
 task: ai-tooling:#6gqx

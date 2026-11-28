@@ -1,3 +1,18 @@
+---
+class: living
+type: entry
+title: "Model docs: index"
+covers:
+  - docs/cc-unified-model.md
+  - docs/cc-unified-model-tiers.md
+  - docs/cc-unified-model-cc-flow.md
+  - docs/cc-unified-model-log.md
+  - docs/cc-unified-model-build-plan.md
+  - docs/model/
+last_verified: 2026-11-19   # backfilled: git date of the last edit before adoption (adopted is not verified)
+description: "Hand-written reading order for the model docs: unified model v2.4 first, then the area docs and evidence behind it."
+---
+
 [Index](README.md)
 
 # Model docs: index

@@ -1,3 +1,11 @@
+---
+class: transient
+type: plan
+title: "Night 2 plan: what is left for Accept §9 items 1-3 (cc-sandbox:#3xx4)"
+status: active
+description: "Night 2 plan: every piece still needed before Accept §9 items 1-3 pass (#3xx4), checked against main 8493f66."
+---
+
 # Night 2 plan: what is left for Accept §9 items 1-3 (cc-sandbox:#3xx4)
 
 **What this is.** A read-only plan of every piece still needed before go-live items 1-3 of the build

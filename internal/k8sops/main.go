@@ -33,12 +33,12 @@ apps, run as a wrapped stdio server under its own uid, so only it holds the serv
   ccsbx k8s-ops rbac [--apps F]  print the Namespace, ServiceAccount, token Secret, Roles and RoleBindings
                                  the apps file needs (docs/k8s-ops/rbac-proposal.yaml is this output)
 
-Tools (names are fixed: policies are written against them, irreversible (c)):
+Tools (on internal/mcpserve; names are fixed: policies are written against them, irreversible (c)):
   get_pods(app)                  pods of the app's deployments: phase, ready, restarts, start, node, images
   logs(app, since?)              every container's log for the last since (90s, 15m, 2h; default 15m)
   rollout_restart(app)           kubectl rollout restart of each of the app's deployments
-  can(action, entity)            action get_pods|logs|rollout_restart|*, entity App::"<app>" or <app>:
-                                 is the app configured, and does RBAC allow each API call (SelfSubjectAccessReview)
+  can(action, app)               mcpserve's standard can: may this server's service account run action on
+                                 app? yes | no | unverified, checked with SelfSubjectAccessReview; never acts
 
 Flags: (serve and check; each also CCSBX_K8S_OPS_<FLAG>, e.g. CCSBX_K8S_OPS_API_SERVER)
   --api-server URL        https://HOST[:PORT] of the API server                          (required)
@@ -55,7 +55,6 @@ Flags: (serve and check; each also CCSBX_K8S_OPS_<FLAG>, e.g. CCSBX_K8S_OPS_API_
   --max-pods N            get_pods and logs read at most this many pods per call            (default 30)
   --call-timeout D        one tool call, all its API calls together                       (default 60s)
   --api-timeout D         one API request                                                  (default 30s)
-  --max-in-flight N       tool calls served at once (serve)                                 (default 4)
 
 Recipes:
   register on hp:   ccsbx mcp add k8s-ops --key-file /etc/ccsbx/mcp/k8s-ops.key --key-env KUBE_TOKEN -- \
@@ -129,7 +128,6 @@ func run(cmd string, args []string, stdin io.Reader, stdout, stderr io.Writer, v
 	maxPods := fs.Int("max-pods", intEnv("MAX_PODS", 30), "")
 	callTO := fs.Duration("call-timeout", durEnv("CALL_TIMEOUT", 60*time.Second), "")
 	apiTO := fs.Duration("api-timeout", durEnv("API_TIMEOUT", 30*time.Second), "")
-	inflight := fs.Int("max-in-flight", intEnv("MAX_IN_FLIGHT", 4), "")
 	die := func(f string, a ...any) int {
 		fmt.Fprintf(stderr, "ccsbx k8s-ops %s: %s\n", cmd, fmt.Sprintf(f, a...))
 		return 2
@@ -143,7 +141,7 @@ func run(cmd string, args []string, stdin io.Reader, stdout, stderr io.Writer, v
 	if *server == "" {
 		return die("--api-server is required")
 	}
-	if *maxSince < time.Second || *maxLog < 1 || *maxPods < 1 || *callTO <= 0 || *apiTO <= 0 || *inflight < 1 {
+	if *maxSince < time.Second || *maxLog < 1 || *maxPods < 1 || *callTO <= 0 || *apiTO <= 0 {
 		return die("limits must be positive")
 	}
 	apps, err := LoadApps(*appsF)
@@ -164,7 +162,7 @@ func run(cmd string, args []string, stdin io.Reader, stdout, stderr io.Writer, v
 	if cmd == "check" {
 		return check(ctx, ops, stdout, stderr)
 	}
-	s := &Server{Ops: ops, Version: version, CallTimeout: *callTO, MaxInFlight: *inflight, Log: stderr}
+	s := &Server{Ops: ops, Version: version, CallTimeout: *callTO, Log: stderr}
 	if err := s.Serve(ctx, stdin, stdout); err != nil {
 		fmt.Fprintln(stderr, "ccsbx k8s-ops serve:", err)
 		return 1

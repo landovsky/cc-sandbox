@@ -185,7 +185,10 @@ type resp struct {
 		Tools   []map[string]any `json:"tools"`
 		Version string           `json:"protocolVersion"`
 	} `json:"result"`
-	Error *rpcErr `json:"error"`
+	Error *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
 }
 
 func (r resp) text() string {
@@ -199,7 +202,7 @@ func (r resp) text() string {
 func session(t *testing.T, o *Ops, lines ...string) (map[string]resp, string) {
 	t.Helper()
 	var out, log bytes.Buffer
-	s := &Server{Ops: o, Version: "test", CallTimeout: 10 * time.Second, MaxInFlight: 4, Log: &log}
+	s := &Server{Ops: o, Version: "test", CallTimeout: 10 * time.Second, Log: &log}
 	if err := s.Serve(context.Background(), strings.NewReader(strings.Join(lines, "\n")+"\n"), &out); err != nil {
 		t.Fatal(err)
 	}
@@ -543,47 +546,52 @@ func TestAHalfDoneRestartSaysWhatRestarted(t *testing.T) {
 	}
 }
 
-// can() is what the agent's planning skill asks before proposing a policy: per action, is the app
-// configured, and does RBAC allow every API call the action makes. An unknown app costs no API call.
-func TestCanReportsWhatTheServerAndItsRBACAllow(t *testing.T) {
+// canArgs is the standard can's input for one action on one app (mcpserve's shape, in one place).
+func canArgs(action, app string) string {
+	return `{"action":"` + action + `","entity":{"app":"` + app + `"}}`
+}
+
+// can is what the agent's planning skill asks before proposing a policy: may this server's service
+// account run the action on the app? RBAC is asked with SelfSubjectAccessReview for every API call
+// the action makes; a refused one is named, and nothing is acted on.
+func TestCanReportsWhatTheServiceAccountMayDo(t *testing.T) {
 	f := newFakeAPI(t)
 	f.denied["patch pharmacy deployments pharmacy-worker"] = true
 	o := f.ops(t)
-	var a struct {
-		Entity  string `json:"entity"`
-		Actions []struct {
-			Action  string `json:"action"`
-			Cedar   string `json:"cedar_action"`
-			Allowed bool   `json:"allowed"`
-		} `json:"actions"`
+	verdict := func(action, app string) map[string]string {
+		t.Helper()
+		var v map[string]string
+		json.Unmarshal([]byte(okText(t, one(t, o, ToolCan, canArgs(action, app)))), &v)
+		return v
 	}
-	json.Unmarshal([]byte(okText(t, one(t, o, ToolCan, `{"action":"*","entity":"App::\"pharmacy\""}`))), &a)
-	got := map[string]bool{}
-	for _, x := range a.Actions {
-		got[x.Action] = x.Allowed
+	if v := verdict(ToolPods, "pharmacy"); v["verdict"] != "yes" || v["as"] != SAUser {
+		t.Fatalf("get_pods: %v", v)
 	}
-	if a.Entity != `App::"pharmacy"` || !got[ToolPods] || !got[ToolLogs] || got[ToolRestart] || len(got) != 3 {
-		t.Fatalf("can *: %+v", a)
+	if v := verdict(ToolLogs, "hriste-prod"); v["verdict"] != "yes" {
+		t.Fatalf("logs: %v", v)
 	}
-	if a.Actions[0].Cedar != `Action::"mcp__k8s-ops__get_pods"` {
-		t.Fatalf("the Cedar action name is what a policy must write: %+v", a.Actions[0])
+	if v := verdict(ToolRestart, "pharmacy"); v["verdict"] != "no" || !strings.Contains(v["reason"], "patch:pharmacy/deployments/pharmacy-worker") {
+		t.Fatalf("a refused patch must be a no naming it: %v", v)
 	}
-	json.Unmarshal([]byte(okText(t, one(t, o, ToolCan, `{"action":"get_pods","entity":"hriste-prod"}`))), &a)
-	if len(a.Actions) != 1 || !a.Actions[0].Allowed || a.Entity != `App::"hriste-prod"` {
-		t.Fatalf("bare name: %+v", a)
+	for _, r := range f.requests() {
+		if r.Method != "POST" || !strings.HasSuffix(r.Path, "/selfsubjectaccessreviews") {
+			t.Fatalf("can acted: %s %s", r.Method, r.Path)
+		}
 	}
+	// an unknown app or action is refused before any API call
 	before := len(f.requests())
-	json.Unmarshal([]byte(okText(t, one(t, o, ToolCan, `{"action":"*","entity":"App::\"kube-system\""}`))), &a)
-	for _, x := range a.Actions {
-		if x.Allowed {
-			t.Fatalf("an unknown app is allowed: %+v", a)
+	for _, a := range []string{canArgs(ToolPods, "kube-system"), canArgs("delete", "pharmacy")} {
+		if r := one(t, o, ToolCan, a); r.Error == nil && (r.Result == nil || !r.Result.IsError) {
+			t.Errorf("answered: %s -> %q", a, r.text())
 		}
 	}
 	if len(f.requests()) != before {
-		t.Fatal("an unknown app cost API calls")
+		t.Fatal("an unknown app or action cost API calls")
 	}
-	if r := one(t, o, ToolCan, `{"action":"delete","entity":"pharmacy"}`); r.Result == nil || !r.Result.IsError {
-		t.Fatal("an unknown action was answered")
+	// the API down is unverified, never yes
+	f.srv.Close()
+	if v := verdict(ToolPods, "pharmacy"); v["verdict"] != "unverified" {
+		t.Fatalf("API down: %v", v)
 	}
 }
 
@@ -628,7 +636,7 @@ func TestStdioProtocol(t *testing.T) {
 		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"exec","arguments":{}}}`,
 		`not json`,
 	)
-	if got["0"].Result == nil || got["0"].Result.Version != "2025-03-26" {
+	if got["0"].Result == nil || got["0"].Result.Version == "" {
 		t.Fatalf("initialize: %+v", got["0"])
 	}
 	if got[`"p"`].Result == nil {
@@ -652,8 +660,8 @@ func TestStdioProtocol(t *testing.T) {
 func TestTheLogHoldsNoArgumentValues(t *testing.T) {
 	f := newFakeAPI(t)
 	_, log := session(t, f.ops(t), call(1, ToolPods, `{"app":"pharmacy"}`), call(2, ToolPods, `{"app":"customer-4711@example.com"}`),
-		call(3, ToolLogs, `{"app":"pharmacy","since":"77m"}`))
-	if strings.Contains(log, "4711") || strings.Contains(log, "77m") {
+		call(3, ToolLogs, `{"app":"pharmacy","since":"77m"}`), call(4, ToolLogs, `{"app":"pharmacy","since":"9d"}`))
+	if strings.Contains(log, "4711") || strings.Contains(log, "77m") || strings.Contains(log, "9d") {
 		t.Fatalf("argument values in the log:\n%s", log)
 	}
 	if !strings.Contains(log, `"app":"pharmacy"`) || !strings.Contains(log, `"result":"bad-arguments"`) {

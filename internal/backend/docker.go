@@ -568,6 +568,9 @@ func hostOwnedGitDir(gd string, uid int) error {
 		if err := o.checkRoot(d); err != nil {
 			return err
 		}
+		if err := checkGitConfigSecrets(d); err != nil { // mounted ro into the fence: no credential in it
+			return err
+		}
 	}
 	return nil
 }
@@ -671,6 +674,9 @@ func CheckStagedGitDirOwned(gd, cd string, uid int) error {
 			continue
 		}
 		if err := o.checkRoot(d); err != nil {
+			return err
+		}
+		if err := checkGitConfigSecrets(d); err != nil { // what is staged is what the fence reads
 			return err
 		}
 	}

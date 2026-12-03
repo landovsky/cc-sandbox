@@ -177,6 +177,10 @@ func (e *env) run(sid string, tty bool, stdout, stderr io.Writer) (int, error) {
 		return 0, err
 	}
 	defer cpin.close()
+	// both are mounted read-only into the fence: no credential may live in their config
+	if err := configSecrets(gpin, cpin); err != nil {
+		return 0, err
+	}
 	extra, err := harnessArgs(rec.Spec.HarnessArgs)
 	if err != nil {
 		return 0, err

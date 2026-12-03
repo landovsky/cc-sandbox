@@ -9,7 +9,7 @@ covers:
   - image/
   - image-side/
   - profiles/
-last_verified: 2026-12-03   # checked against the code on main 74cb1a1, hp's live state and `cc-tree show cc-sandbox`
+last_verified: 2026-12-03   # §2.6 updated for FD2 (#4fgv); rest checked against the code on main 74cb1a1, hp's live state and `cc-tree show cc-sandbox`
 description: "One short walkthrough of the whole cc-sandbox system: the picture, each component's role, state, contract and open decisions, the fenced day, what to read next, and the jargon."
 ---
 
@@ -47,7 +47,7 @@ flowchart LR
     end
     FWD["forwarder (per session)<br/>token + PoP key"]
     subgraph DOORS["doors (planned on hp, own uid)"]
-      MD["model door ccsp-model 🔑"]:::missing
+      MD["model door ccsbx model 🔑<br/>(built, not installed)"]:::missing
       ED["egress door: web CONNECT"]:::missing
     end
     GIT["host git: commit, push, PR<br/>as the owner"]:::missing
@@ -152,16 +152,24 @@ flowchart LR
 ### 2.6 The model door
 - **Role.** Holds the model credential (subscription setup-token or API key), injects it, and
   redacts secrets in everything sent to the provider.
-- **Where.** Planned as `ccsp-model` in `~/git/cc-secret-proxy` (today only the local redaction
-  proxy). Spike: `spike/u4s.md` on unmerged branch `n2-u4s-spike`.
-- **State.** **No code.** U4s half 1 built the test proxy, but measurement is blocked (hp has no
-  live login). `profiles/dev-default.json` allows only `api` and `stub` billing.
-- **Contract.** T1 (provider leak). It strips the inbound `x-api-key`, because upstream checks it
-  before the bearer (measured).
-- **Unknowns.** The `anthropic-beta` value the OAuth bearer needs; web search through a gateway;
-  how fast a revoke bites.
-- **Decisions.** **2bv6** Doors as host services on hp under their own uid? Rec: yes. **R5b**
-  (action): `claude setup-token`.
+- **Where.** `ccsbx model` in `internal/model` (FD2); redaction in `internal/redact` (cc-secret-proxy's
+  rules engine, vendored at 916e352); unit `units/systemd/ccsbx-model.service`, installer
+  `units/model-install.sh` (dry run by default). Spike: `spike/u4s.md`.
+- **State.** **Built, not installed** (Gate M). Unit tests against a fake Anthropic and a cross test
+  with the real forwarder; twins `model-door-allow`, `-no-token`, `-subscription-headers`,
+  `-redaction` and `upstream-limit-passthrough` are real at unit level. `dev-default` allows
+  `subscription` billing. No real setup-token has gone through it: the second token is installed on
+  Gate M day (`units/model-install.sh --credential subscription --apply`, then `--probe`).
+- **Contract.** T1 (provider leak). Token + proof (aud `ccsbx-model`) on every call; the signed
+  billing claim picks the credential (`stub` and unconfigured billings get 403). It strips the inbound
+  `authorization` and `x-api-key` (upstream checks `x-api-key` before the bearer, measured). The
+  credential file must be 0600 and owned by `ccsbx-model`, is re-read per call, never logged; an
+  upstream 401 marks it dead until the file changes. Bodies pass unchanged except redactions; one
+  log line before the call (or 503) and one after, with tokens and no text.
+- **Unknowns.** Redaction is rules only (no known-values index at the door): a secret with no known
+  shape passes, and base64 image/PDF data is not scanned. Headers are an allowlist of five; a
+  secret-shaped header/query/path value or JSON key refuses the call. Whether `claude-haiku-5-5` (the `--probe` default) is on the subscription.
+- **Decisions.** None open. **2bv6** (doors on hp, own uid) and U4s are applied.
 
 ### 2.7 The egress door
 - **Role.** Every other way out: web fetch (CONNECT), git smart-HTTP and the GitHub API with
@@ -266,7 +274,7 @@ sequenceDiagram
 ```
 
 Before it can run: P15 answers, Gate M, the dotfiles deploy (2xq4, after 2q42), R5b, the U4s
-spike, then four S-sized pieces on hp: the model door, the forwarder in `ccsbx-root run` (built, FD1), hostd's
+spike, then four S-sized pieces on hp: the model door (built, FD2), the forwarder in `ccsbx-root run` (built, FD1), hostd's
 git handler and PR verb, the egress CONNECT route. None touches k3s.
 
 ## 4. What to read next

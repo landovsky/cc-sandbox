@@ -104,7 +104,7 @@ func TestStart(t *testing.T) {
 
 	t.Run("a billing mode the profile doesn't allow is refused", func(t *testing.T) {
 		d, _ := newDaemon(t)
-		if _, err := d.Start(spec(func(s *LaunchSpec) { s.Billing = "subscription" })); code(err) != BillingUnavailable {
+		if _, err := d.Start(spec(func(s *LaunchSpec) { s.Profile, s.Billing = "e2e-default", "api" })); code(err) != BillingUnavailable {
 			t.Fatal(err)
 		}
 	})

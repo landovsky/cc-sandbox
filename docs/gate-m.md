@@ -14,7 +14,9 @@ What this is: the single document Tomas follows to do Gate M on hp in one sittin
 
 Written by D (cc-sandbox:#2f3e). **Nothing here has been run as root.** The expected outputs come from the code, the tests and the installer's own `plan`, not from a run on hp; where a line is a guess it says so. The installer's test suite (`tests/install-linux-test.sh`, no root) is the evidence for what the installer does.
 
-Digests (built by Actions from main `dd26a78`, both packages public):
+**Refreshed 2026-12-03 for main `bee3c71`** (written for `dd26a78`). Since then FD1 (forwarder in `ccsbx-root run`, signer `--allow-root`), FD3 (host git commit/push/pr, `ccsbx-root freeze`/`thaw`) and FD4 (`ccsbx egress`, not installed by this gate) landed; FD2 (the model door) has not. What that changes is in steps 1, 9, 11b, 14 and "Known gaps". Steps 1, 5 and 9 were run as tomas on hp for this refresh; nothing else was.
+
+Digests (built by Actions from main `dd26a78`, both packages public). **They are still the right ones for today; no push is needed.** The root code from `bee3c71` runs the `dd26a78` fence: the only image change since is the fence's git shim learning `git pr` (FD3), which Gate M does not use. The sidecar image is used only by pods and by `docker_fwd_image`, and neither is set today. LATER item 8 refreshes both after a push.
 
 ```
 FENCE (--image):        ghcr.io/landovsky/ccsbx-fence@sha256:c0b52c95e75e26f13a06ac3acff4406d1e691c65955409e77c1847dc83518f1b
@@ -36,8 +38,9 @@ Where: hp, in `~/git/cc-sandbox` on `main`, unless a step says "Mac". Keep ONE s
 | 7 | Root-only bind-mount test of `ccsbx-root` | hp | 3 min | sudo |
 | 8 | Lockout guards (S9, S14) | hp | 3 min | sudo |
 | 9 | Read the plan | hp | 5 min | |
-| 10 | The root install | hp | 5 min | sudo |
+| 10 | The root install (first: manager tells workers to checkpoint) | hp | 5 min | sudo |
 | 11 | Seccomp profile and its docker test | hp | 5 min | sudo, docker |
+| 11b | Check: `--internal` bridge gets its gateway IP (Docker 29) | hp | 2 min | docker (not a blocker) |
 | 12 | Reboot, then `check` | hp | 5 min | |
 | 13 | `ccsbx-root worktree-check` smoke | hp | 3 min | sudo |
 | 14 | One e2e start reaches `ccsbx-root run` | hp | 5 min | |
@@ -53,7 +56,7 @@ If any step fails and the text does not say what to do: stop, do not go on, and 
 cd ~/git/cc-sandbox && git status --short | grep -v '^??' ; git log --oneline -1
 ```
 
-Expect: no lines from `git status` (untracked `??` files are fine), then one line: the merged commit you mean to install (`dd26a78` or later). If tracked files are modified: `git stash` or commit them, then re-run. If the commit is not the one you reviewed: stop.
+Expect: no lines from `git status` (untracked `??` files are fine), then one line: the merged commit you mean to install (`bee3c71` or later; local main is 30 commits ahead of `origin/main`, which is fine, the install builds from this tree). If tracked files are modified: `git stash` or commit them, then re-run. If the commit is not the one you reviewed: stop.
 
 Why: the installer copies binaries built from this tree, as root. Later commits are fine for the install; they only matter for the sidecar digest (step 2).
 
@@ -105,7 +108,14 @@ make dist-linux GO=$HOME/.local/go/bin/go
 cat dist/SHA256SUMS
 ```
 
-Expect: four lines, one each for `ccsbx`, `ccsbx-root`, `ccsbx-hostd`, `ccsbx-signer`, then `dist-linux: SHA256SUMS lists only what this run built...`. The file sits next to the binaries, so it guards against accidents only: compare the sums with a build you trust (the CI build, or the same command on the Mac) before the install. If `go` fails, the error is the go toolchain's; fix and re-run. If a `cmd/<name> does not exist` line appears, you are not on the right commit (step 1).
+Expect: four lines, one each for `ccsbx`, `ccsbx-root`, `ccsbx-hostd`, `ccsbx-signer`, then `dist-linux: SHA256SUMS lists only what this run built...`. The file sits next to the binaries, so it guards against accidents only: compare the sums with a build you trust (the CI build, or the same command on the Mac) before the install. The sums of the refresh's build of `bee3c71` on hp (same go and the same tree should give the same sums):
+
+```
+dd2c79917108f42b0f6488137e75e7abd9ec6ce7d5e07eb83be076617e025abe  ccsbx
+8a4d97dfce4057274d95e11fe5ccaefc9e87ada53b29612670e4f6b5f96f02f5  ccsbx-root
+fc41bda9575ca959a4c06b17a5e17f921db18dffc344ff4b6b5894a062e6ce3a  ccsbx-hostd
+ade4caabb0133dc19a74945ae2035ae6f96bf8f9d99c57e773417af8be0a7d22  ccsbx-signer
+``` If `go` fails, the error is the go toolchain's; fix and re-run. If a `cmd/<name> does not exist` line appears, you are not on the right commit (step 1).
 
 ## 6. R-WT: one real fetch of a private repo · 5 min
 
@@ -178,11 +188,13 @@ Expect: the first prints nothing (or only lines you know); a NOPASSWD line in `/
 units/install-linux.sh plan --image "$FENCE" --side-image "$SIDE" | less
 ```
 
-Expect: a header, then `GATES (install refuses while any is unmet)` and, if everything above is done, **no `UNMET` line**; then 10 numbered steps `[01]` to `[10]` ending with `AFTER: reboot, then units/install-linux.sh check ...` and `UNDO: ...`. Today it shows `UNMET: P15 open: 24 row(s)...` and `UNMET: binaries missing in .../dist` because steps 3 and 5 are not done; after them both are gone. `note: sudoers.d/... not readable without root: verified at install` lines are normal. Also normal: `# no --hub-url: the install does not depend on the hub` and `# B9 skipped`.
+Expect: a header, then `GATES (install refuses while any is unmet)` and, if everything above is done, **no `UNMET` line**; then 10 numbered steps `[01]` to `[10]` ending with `AFTER: reboot, then units/install-linux.sh check ...` and `UNDO: ...`. On 2026-12-03 (after step 5, before step 3) it showed exactly one: `UNMET: P15 open: 24 row(s) not done or dropped: A5 B-session-bus B-messaging-hub-db-1 B-redis-5ctq B-redis-4s6w …`; after step 3 it is gone. With `-v`, two lines are new since `dd26a78` and expected: the signer's `ExecStart=... --keys-peer-socket /run/ccsbx-signer/launch.sock --allow-root` (FD1: root may ask the signer for a session token) and, in `ccsbx-root.toml`, `verbs` ending `"relay-mint", "worktree-check", "freeze", "thaw"` (FD3). The plan writes no `docker_*` keys: no `docker_doors` means no forwarder today (step 14). `note: sudoers.d/... not readable without root: verified at install` lines are normal. Also normal: `# no --hub-url: the install does not depend on the hub` and `# B9 skipped`.
 
 What the ten steps do, in one line each: [01] users `ccsbx`, `ccsbx-keys` (signer only), `ccsbx-launch`, `ccsbx-term`, group `ccsbx-clients`; [02] binaries, `/etc/ccsbx/ccsbx-root.toml` (verbs, roots, both images' settings), pins; [03] machine and age keys, the signer's scope; [04] signer sockets and service; [05] tmux unit, run dir, hostd unit (loopback only, no firewall rule); [06] sops root-owned; [07] the lxd snap and socket removed; [08] sudoers (one NOPASSWD rule, for `ccsbx-root`; the rest stripped, the whole config re-checked, automatic restore if it does not parse); [09] you out of lxd, then docker LAST; [10] post-install check. If the plan shows anything you do not understand, stop; add `-v` to see the files it would write.
 
 ## 10. The root install · 5 min
+
+**Before this step:** tell the manager. The reboot in step 12 kills every Claude session on hp, live workers included; the manager tells each worker to commit and checkpoint first, and says when they have.
 
 ```
 sudo units/install-linux.sh install --yes --image "$FENCE" --side-image "$SIDE"
@@ -212,6 +224,18 @@ tests/seccomp-setuid-test.sh --base default.json --image "$FENCE" --ccsbx /usr/l
 ```
 
 Expect: `--verify` prints `ok` (exit 0) and the docker test prints `ok` lines and exits 0 (it runs the fence image and tries to create a setuid file; it must fail to). Both must pass. If the `curl` 404s, your docker server version has no tag with that name in moby: use the nearest release tag and note which. Do not reboot before this passes: `check` verifies the profile again. (`default.json` stays in `~/git/cc-sandbox`; do not commit it.)
+
+### 11b. Check, not a blocker: does an `--internal` bridge get its gateway IP on Docker 29? · 2 min
+
+hp runs Docker 29.9.2. The egress door (FD4) and FD1's doors network assume that an `--internal` network's bridge carries the gateway address (the door listens there). Nothing in Gate M needs it; this only tells FD4 which install to use. Still in the docker-capable shell, before the reboot:
+
+```
+docker network create --internal --subnet 172.31.254.0/24 ccsbx-gw-probe
+ip -4 addr show dev "br-$(docker network inspect ccsbx-gw-probe -f '{{.Id}}' | cut -c1-12)"
+docker network rm ccsbx-gw-probe
+```
+
+Expect an `inet 172.31.254.1/24` line. If there is none (or no such device), send the output to the manager: it is not a Gate M failure; FD4's door then runs as a container on the network (`docker_doors egress=http://<container>:8081`) instead of as a host service. The probe uses its own subnet and name on purpose, so it can never collide with `ccsbx-doors` (`172.31.250.0/24`); always run the `rm`.
 
 ## 12. Reboot, then `check` · 5 min
 
@@ -271,6 +295,7 @@ SID=<the sid from the reply>
 sudo ccsbx-root attach "$SID"
 ```
 
+- Expected since FD1, on the run's stderr (and in hostd's journal): `ccsbx-root run: no docker_doors configured: this session has no forwarder (model and web calls will fail)`. That is correct for today: no door is installed, so the fence has no way out, and a model call in the pane fails. It is not a refusal.
 - **PASS** = attach shows the pane (the fence is running, or the pane ends with docker's own error `ccsbx-root run: ...` without `refused:`, exit 1, which still means every check passed).
 - **FAIL = attach fails** (for example "no such session" / `session has ended`): the run was refused before you could attach. That failure IS the signal. Read the reason: `sudo journalctl -u ccsbx-hostd -n 50 --no-pager` (hostd logs the launch), and run the same command by hand from a real terminal to see the refusal text: `sudo -u ccsbx -- sudo -n /usr/local/sbin/ccsbx-root run --tty -- "$SID"` (it only repeats the refusal; if it starts the fence instead, press Ctrl-C and `ccsbx stop "$SID"`). The refusal lines to look for: `ccsbx-root run: refused: ` followed by `pins: ...` (the image is not an acceptable digest: steps 2 and 10), `profile <p> is not approved for machine <m> with billing <b>`, `session <sid> is for machine "<a>", this is "<b>"`, `this process is not in the host's mount namespace` (a sandboxed unit: `ccsbx-tmux` must be the host's), `seccomp profile ...` (step 11), `session <sid> has ended`, or `must run as root`.
 - **Leaving the pane:** `ccsbx-root attach` removes the inner tmux's keys (no prefix, nothing bound), so there are no detach keys in the pane. Run attach inside your OUTER tmux; leave with the outer prefix and `d`, or close that window. Then `ccsbx stop "$SID"` from another window.
@@ -302,7 +327,10 @@ sudo systemctl restart ccsbx-hostd.service
 - **Repo form in helper mode and pods is `not_built`** (step 6). Starts by `workdir.path` work everywhere.
 - **The hub is still the docker container.** relay-mint and pod relays refuse cleanly (no hub secret, no `hub_url`); fenced-to-unfenced-manager messages wait for the hub spoke. After the reboot you manage the hub container with `sudo docker`.
 - **No doors before M1:** `revoke_doors` is empty, so pod tokens are not revoked at the end of a generation; they expire by themselves.
-- **The egress door's web route (FD4, `ccsbx egress`) is built, not installed.** Once the `ccsbx-doors` network exists (FD1), install it as root: `sudo units/egress-install.sh --keyring <door keyring> --apply`. Run it once without `--apply` first: it prints every step. It adds the user `ccsbx-egress`, `/etc/ccsbx/egress.env` (listen = the `ccsbx-doors` gateway, port 8081), the unit `ccsbx-egress.service` and the only inbound hole, `ufw allow in on <ccsbx-doors bridge> to <gateway> port 8081 proto tcp`. Then put `docker_doors egress=http://<gateway>:8081` in the root config and check with `ccsbx egress --check example.com` (allowed) and `ccsbx egress --check 10.0.0.1` (refused).
+- **No forwarder for docker fences (FD1 built, not configured):** without `docker_doors` in `ccsbx-root.toml`, `run` starts no forwarder and says so (step 14). Turning it on needs a door: FD2 (the model door, still being built) and/or FD4 below, plus `docker_fwd_image` = the sidecar digest. The `ccsbx-doors` network (`172.31.250.0/24`) is created by the first `run` that has `docker_doors`, not by the installer.
+- **FD3 is installed, not proven live:** `freeze`/`thaw` are in `verbs` and hostd answers `git.commit`/`git.push`/`git.pr` (its `--git` default is on). Two checks belong to FD3 and wait until after this gate: a freeze/thaw from hostd under its unit's `ProtectSystem=strict`, and the thaw watchdog started by `systemd-run` (a transient `ccsbx-thaw-<sid>` unit). Gate M starts no git verb, so neither can fail here. `gh` is not on hostd's path, so `git.pr` answers `not_built` until `--gh` and `--git-token-file` are set.
+- **FD2 and anything else built after `bee3c71`** go in by pulling main, steps 5 and 9 again, and re-running the same install command (it is idempotent); a new sidecar or fence image needs LATER item 8 first.
+- **The egress door's web route (FD4, `ccsbx egress`) is built, not installed.** Once the `ccsbx-doors` network exists (FD1; see step 11b for whether its bridge gets the gateway IP on Docker 29), install it as root: `sudo units/egress-install.sh --keyring <door keyring> --apply`. Run it once without `--apply` first: it prints every step. It adds the user `ccsbx-egress`, `/etc/ccsbx/egress.env` (listen = the `ccsbx-doors` gateway, port 8081), the unit `ccsbx-egress.service` and the only inbound hole, `ufw allow in on <ccsbx-doors bridge> to <gateway> port 8081 proto tcp`. Then put `docker_doors egress=http://<gateway>:8081` in the root config and check with `ccsbx egress --check example.com` (allowed) and `ccsbx egress --check 10.0.0.1` (refused).
 - Nothing in this document starts a pod: a pod needs the launcher kubeconfig (LATER, first item).
 
 ## LATER (not needed for the fenced day on hp; kept, not dropped)

@@ -998,9 +998,9 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "bad_request", "want {v:1, request_id, principal, bytes_in, web_requests?, web_bytes_out?, web_bytes_in?}, none negative")
 		return
 	}
-	if req.BytesIn != 0 && !s.cfg.DecideUIDs[uid] {
-		s.auditLine(map[string]any{"event": "refused_caller", "path": r.URL.Path, "uid": uid, "why": "report-only caller sent bytes_in"})
-		fail(w, http.StatusForbidden, "caller_not_allowed", "this uid may report web use only")
+	if !s.cfg.DecideUIDs[uid] && (req.BytesIn != 0 || req.Principal.Kind != "session") {
+		s.auditLine(map[string]any{"event": "refused_caller", "path": r.URL.Path, "uid": uid, "why": "report-only caller: web use of a session only"})
+		fail(w, http.StatusForbidden, "caller_not_allowed", "this uid may report a session's web use only")
 		return
 	}
 	key, err := req.Principal.Key()

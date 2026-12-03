@@ -46,12 +46,15 @@ profiles; a profile this build doesn't know is refused): no "web" block, or {"mo
 public host (decision 455v, every shipped profile today); {"mode":"allowlist","allow":["github.com",
 "*.githubusercontent.com"]} passes only those names ("*.x" = any name under x, not x itself) and
 refuses IP literals, logged as result "refused-allowlist" with sid, gen and host. The deny list and the
-public-address checks apply in both modes.
+public-address checks apply in both modes. The door judges by ITS OWN build's profiles: a session of a
+profile it doesn't carry (a newer ccsbx-root, or 'ccsbx start --profiles DIR') is "refused-profile", so
+install the door from the same build as ccsbx-root.
 
 With --policy-socket, each opened tunnel and its bytes are REPORTED to ccsbx-policy's per-session tally
 (web_requests, web_bytes_out, web_bytes_in; docs/policy-server.md §3). The door never asks the policy
 server whether to open a tunnel, so a policy server that is down changes nothing here; a report it
-didn't take is logged as {"egress":"report","result":"report-fail",...} with the numbers.
+didn't take is logged as {"egress":"report","result":"report-fail",...} with the numbers ("possibly not
+applied": a reply that timed out may have been counted; dedupe on request_id against the policy audit).
 
 Flags: (each also CCSBX_EGRESS_<NAME>, e.g. CCSBX_EGRESS_LISTEN)
   --listen IP:PORT     session listener, an IP literal (not 0.0.0.0 or ::). On hp: the ccsbx-doors

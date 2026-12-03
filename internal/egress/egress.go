@@ -286,7 +286,6 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		d.report(pr, host, WebUse{Requests: requests, BytesUp: u - sentUp, BytesDown: dn - sentDown}, fmt.Sprintf("eg-%s-%d", tid, seq))
 		sentUp, sentDown = u, dn
 	}
-	charge(1)
 	end := func(result, why string) {
 		u, dn, dur := upN.Load(), downN.Load(), d.now().Sub(start).Milliseconds()
 		rec.Result, rec.Why, rec.Up, rec.Down, rec.DurMS = result, why, &u, &dn, &dur
@@ -313,6 +312,7 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		end("cut-client-gone", "writing 200: "+err.Error())
 		return
 	}
+	charge(1) // counted once the fence has its tunnel, not before
 	progress := func() {
 		u, dn, dur := upN.Load(), downN.Load(), d.now().Sub(start).Milliseconds()
 		p := rec

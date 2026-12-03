@@ -75,6 +75,14 @@ func TestReportOnlyCallerIsTheEgressDoorsLeastPrivilege(t *testing.T) {
 			t.Fatal("bytes_in was charged")
 		}
 	})
+	t.Run("it may not charge the shared hp-host principal", func(t *testing.T) {
+		if c := webReport(h, Principal{Kind: "hp-host"}, "eg-e-2", 1, 0, 9); c != 403 {
+			t.Fatalf("hp-host web report from a report-only uid: %d, want 403", c)
+		}
+		if h.st.Tally["hp-host"] != nil {
+			t.Fatal("hp-host was charged")
+		}
+	})
 	t.Run("it may not decide", func(t *testing.T) {
 		if out := h.decide(s1, "k8s-ops", "logs", "", ""); out["_status"] != 403 {
 			t.Fatalf("decide from a report-only uid: %v, want 403", out)

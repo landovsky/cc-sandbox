@@ -101,7 +101,9 @@ everything else, all in the same per-session tally". With `ccsbx egress --policy
 reports to the session's tally (principal from its verified token, aud `ccsbx-egress`): one
 `web_requests` when a tunnel opens, then the tunnel's new bytes at every progress line (60 s) and at
 its end. Request ids are `eg-<tunnel>-<n>`, the tunnel id is on the door's log lines. A
-`web_request` is a CONNECT tunnel: the door can't see the HTTP requests inside the TLS.
+`web_request` is a CONNECT tunnel the fence got (counted after the door's `200`): the door can't
+see the HTTP requests inside the TLS. A `--report-uids` caller may report only for a `session`
+principal, never `hp-host`.
 
 **Decision: the door reports, it never asks `decide`.** Reasons:
 
@@ -112,6 +114,8 @@ its end. Request ids are `eg-<tunnel>-<n>`, the tunnel id is on the door's log l
    server outage cut every fetch (fail closed is the only honest way to ask). Reporting keeps the
    outage to a gap in the tally, and every report that fails is logged by the door with its
    numbers (`"result":"report-fail"`), so nothing is lost: the door's log stays the full record.
+   A `report-fail` means *possibly* not applied (a reply that timed out may have been counted):
+   rebuild by deduping on `request_id` against the policy server's `report` audit lines.
 3. *Where is decided by the profile's allow-list, not Cedar.* `profiles/<name>.json` `web`
    (`open` | `allowlist`) is in the root-owned, checksummed binary: the same trust as the MCP
    grant list. The door checks it on every CONNECT with no round trip.

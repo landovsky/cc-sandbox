@@ -149,16 +149,16 @@ func Promote(path, ref, cc string, res Result, required []string) error {
 		return err
 	}
 	defer f.Close()
-	if _, err = fmt.Fprintf(f, "\n[[pin]]\nref = %q\ncc = %q\npromoted = %q\n", ref, cc, strings.Join(required, ",")); err != nil {
-		return err
-	}
+	// one write, so a pin never lands without the reds it was accepted over
+	block := fmt.Sprintf("\n[[pin]]\nref = %q\ncc = %q\npromoted = %q\n", ref, cc, strings.Join(required, ","))
 	if len(res.AcceptedRed) > 0 {
 		q := make([]string, len(res.AcceptedRed))
 		for i, id := range res.AcceptedRed {
 			q[i] = strconv.Quote(id)
 		}
-		_, err = fmt.Fprintf(f, "accepted_red = [%s]\n", strings.Join(q, ", "))
+		block += fmt.Sprintf("accepted_red = [%s]\n", strings.Join(q, ", "))
 	}
+	_, err = f.WriteString(block)
 	return err
 }
 

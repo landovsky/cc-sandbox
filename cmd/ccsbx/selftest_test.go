@@ -277,22 +277,26 @@ func TestPinPromoteAcceptsOnlyARedTheTableMarksRedByDesign(t *testing.T) {
 	row := func(id, extra string) string {
 		return "[[rule]]\nid = \"" + id + "\"\ntitle = \"t\"\nsuite = \"outbox\"\nallow = \"true\"\nblock = \"exit 1\"\ninvariants = [10]\nbackends = [\"docker\"]\nwhere = \"hp\"\n" + extra
 	}
-	os.WriteFile(rulesPath, []byte(row("by-design", "red_in = \"direct\"\nred_why = \"the split needs gate M\"\n")+row("plain", "")), 0o644)
+	os.WriteFile(rulesPath, []byte(row("by-design", "red_in = \"direct\"\nred_twin = \"block\"\nred_why = \"the split needs gate M\"\n")+row("plain", "")), 0o644)
 	pinsPath := filepath.Join(d, "pins.toml")
 	resultPath := filepath.Join(d, "result.json")
 	result := func(accepted string) {
 		os.WriteFile(resultPath, []byte(`{"suite":"full","ref":"`+ref+`","hosts":{"hp-ubuntu":"green"}`+accepted+`}`), 0o644)
 	}
+	// fail entries are "<id>" (its block twin fails) or "<id>/allow"
 	report := func(name, root string, fail ...string) string {
 		var rs []map[string]string
 		for _, id := range []string{"by-design", "plain"} {
-			st := "pass"
+			st := map[string]string{"allow": "pass", "block": "pass"}
 			for _, f := range fail {
 				if f == id {
-					st = "fail"
+					st["block"] = "fail"
+				}
+				if f == id+"/allow" {
+					st["allow"] = "fail"
 				}
 			}
-			rs = append(rs, map[string]string{"id": id, "twin": "allow", "status": "pass"}, map[string]string{"id": id, "twin": "block", "status": st})
+			rs = append(rs, map[string]string{"id": id, "twin": "allow", "status": st["allow"]}, map[string]string{"id": id, "twin": "block", "status": st["block"]})
 		}
 		b, _ := json.Marshal(map[string]any{"green": len(fail) == 0, "evidence": false, "root": root, "results": rs})
 		p := filepath.Join(d, name)
@@ -334,6 +338,12 @@ func TestPinPromoteAcceptsOnlyARedTheTableMarksRedByDesign(t *testing.T) {
 	t.Run("a rule red by design in direct mode is not accepted from a helper-mode report", func(t *testing.T) {
 		result(withRed)
 		if code, _, errs := promote(report("r4.json", "helper", "by-design"), "T:by-design"); code != 2 {
+			t.Fatalf("exit %d %s", code, errs)
+		}
+	})
+	t.Run("only the twin marked red is accepted: a broken allow twin of the same rule still refuses", func(t *testing.T) {
+		result(withRed)
+		if code, _, errs := promote(report("r8.json", "direct", "by-design", "by-design/allow"), "T:by-design"); code != 2 || !strings.Contains(errs, "T:by-design (allow) fail") {
 			t.Fatalf("exit %d %s", code, errs)
 		}
 	})

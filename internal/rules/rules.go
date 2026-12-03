@@ -48,6 +48,8 @@ type Rule struct {
 	// report of that mode.
 	RedIn  string
 	RedWhy string
+	// RedTwin is the one twin (allow | block) that is red by design; the other must still pass.
+	RedTwin string
 }
 
 // RedModes are the values red_in may take.
@@ -100,6 +102,8 @@ func Parse(src string) ([]Rule, error) {
 				r.RedIn, _ = v.(string)
 			case "red_why":
 				r.RedWhy, _ = v.(string)
+			case "red_twin":
+				r.RedTwin, _ = v.(string)
 			case "image":
 				b, ok := v.(bool)
 				if !ok {
@@ -180,8 +184,11 @@ func Validate(rs []Rule) []string {
 		if r.RedIn != "" && !contains(RedModes, r.RedIn) {
 			bad = append(bad, fmt.Sprintf("%s: red_in = %q (known: %s)", who, r.RedIn, strings.Join(RedModes, ",")))
 		}
-		if (r.RedIn == "") != (strings.TrimSpace(r.RedWhy) == "") {
-			bad = append(bad, who+": red_in and red_why go together (a red-by-design rule must say why)")
+		if (r.RedIn == "") != (strings.TrimSpace(r.RedWhy) == "") || (r.RedIn == "") != (r.RedTwin == "") {
+			bad = append(bad, who+": red_in, red_twin and red_why go together (a red-by-design rule must say which twin and why)")
+		}
+		if r.RedTwin != "" && r.RedTwin != "allow" && r.RedTwin != "block" {
+			bad = append(bad, fmt.Sprintf("%s: red_twin = %q (allow or block)", who, r.RedTwin))
 		}
 		for _, sc := range ImageScripts {
 			if !r.Image && (strings.Contains(r.Allow, sc) || strings.Contains(r.Block, sc)) {

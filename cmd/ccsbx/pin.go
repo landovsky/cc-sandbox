@@ -69,7 +69,8 @@ func pinPromoteCmd() *cli.Command {
   selftest defines it, recomputed here from its results: a sound table, no fail, and no SKIPPED
   twin (a skip exits 0 but tested nothing). A report with evidence=false is accepted and said so.
   --accept-red T:<id>[,T:<id>]: promote over a red twin, but only one of a rule that tests/rules.toml
-  marks red_in = "<mode>" (red by design, with red_why), only in a report of that mode, and only
+  marks red_in = "<mode>" (red by design, with red_twin and red_why), only that twin, only in a
+  report of that mode, and only
   when result.json lists the same ids under "accepted_red". Any other id is refused, and so is an
   accepted id that is not red in any report (a stale list). The ids are written into the pin
   (accepted_red = [...]); put them in the commit message too. A skip is never acceptable.
@@ -133,7 +134,7 @@ func pinPromoteCmd() *cli.Command {
 			}
 			fmt.Fprintf(stdout, "pinned %s in %s\n", get("ref"), get("pins"))
 			for _, id := range sortedKeys(accept) {
-				fmt.Fprintf(stdout, "accepted red (name it in the commit message): %s (red in %s: %s)\n", id, accept[id].RedIn, accept[id].RedWhy)
+				fmt.Fprintf(stdout, "accepted red (name it in the commit message): %s %s twin (red in %s per %s: %s)\n", id, accept[id].RedTwin, accept[id].RedIn, get("rules"), accept[id].RedWhy)
 			}
 			return cli.ExitOK
 		},
@@ -171,7 +172,7 @@ func selftestGreen(path string, accept map[string]rules.Rule, seenRed map[string
 	for _, r := range rep.Results {
 		id := "T:" + r.ID
 		switch {
-		case r.Status == rules.Fail && accept[id].RedIn != "" && accept[id].RedIn == rep.Root:
+		case r.Status == rules.Fail && accept[id].RedIn != "" && accept[id].RedIn == rep.Root && accept[id].RedTwin == r.Twin:
 			seenRed[id] = true
 			tolerated = append(tolerated, fmt.Sprintf("%s (%s)", id, r.Twin))
 		case r.Status == rules.Fail || r.Status == rules.Skipped:

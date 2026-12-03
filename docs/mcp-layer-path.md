@@ -20,7 +20,9 @@ until C25 passes (feature freeze), and the parent node #2s5t is parked.
 **Build status (2026-12-03):** Tomas started the build of steps 1, 2, 5, 7 and 8 with the
 checker (cc-sandbox:#4x62), accepting D1–D6 as recommended and irreversibles (a)–(d). What is
 built, and the decisions made while building it, are in [mcp-endpoint.md](mcp-endpoint.md).
-Steps 1, 2, 5 and 7 are **built, not installed**, and the step 8 rule twins run as unit twins.
+Steps 1, 2, 5 and 7 are **built, not installed**, and the step 8 rule twins run as unit twins. Step 3, the
+k8s-ops server (cc-sandbox:#6f3x), is **built, not installed**: [k8s-ops.md](k8s-ops.md), with the RBAC proposal
+for the k3s side and the Owner: tomas steps.
 
 The full gateway design, with the products compared, is
 [model/mcp-gateway.md](model/mcp-gateway.md) (area A). This doc is the small first cut of it.

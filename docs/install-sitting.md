@@ -696,6 +696,10 @@ re-install (Phase 4b, then 5e/A4b-4). A start of that profile is refused while `
 (`profile … grants MCP server <name>, which the endpoint can't serve: not registered`). A fenced call then shows up as
 `journalctl -u ccsbx-mcp | grep '"event":"done"'` with the session's `sid`, `gen` and `profile`.
 
+**A5. The k8s-ops server (retires the kubectl Mac helper), after A4.** The steps, k3s side first, are
+[k8s-ops.md §7](k8s-ops.md#7-install-owner-tomas-after-the-sittings-appendix-a1a4) (K1–K6). If A1 ran before that
+change, re-run `sudo units/policy-install.sh --apply` so the policy server gets `--entities k8s-ops=App:app`.
+
 **Undo.** MCP, in this order: first the root side, so no start depends on the endpoint: re-run 5e with only
 `--revoke-doors http://127.0.0.1:8091,http://127.0.0.1:8092` (that rewrite also drops the hand-added lines; add the 5e
 `docker_doors`/`docker_fwd_image` lines back without `mcp=` and without `docker_audiences`), `sudo systemctl restart

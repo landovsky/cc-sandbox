@@ -5,6 +5,7 @@ package mcp
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,10 +18,14 @@ func keyHarness(t *testing.T, mode os.FileMode) (*harness, string) {
 		w.Header().Set("X-Echo-Key", "Bearer vk-1") // an upstream that echoes the key in a header
 		jsonReply(`{"content":[]}`)(w, body)
 	}, allow)
+	// a keyed server is https only: swap the plain test upstream for a TLS one with the same handler
+	tlsUp := httptest.NewTLSServer(h.up.srv.Config.Handler)
+	t.Cleanup(tlsUp.Close)
+	h.ep.Transport = tlsUp.Client().Transport
 	keyFile := filepath.Join(t.TempDir(), "vend.key")
 	os.WriteFile(keyFile, []byte("vk-1\n"), mode)
 	os.Chmod(keyFile, mode)
-	if err := WriteServer(h.ep.Reg.Dir, &Server{Name: "vend", URL: h.up.srv.URL + "/mcp", KeyFile: keyFile, Header: "Authorization", KeyPrefix: "Bearer "}, false); err != nil {
+	if err := WriteServer(h.ep.Reg.Dir, &Server{Name: "vend", URL: tlsUp.URL + "/mcp", KeyFile: keyFile, Header: "Authorization", KeyPrefix: "Bearer "}, false); err != nil {
 		t.Fatal(err)
 	}
 	uid := os.Getuid()
@@ -56,6 +61,33 @@ func TestVendorKeyIsInjectedAndNeverSeen(t *testing.T) {
 		h.post(t, "/mcp/vend", callBody)
 		if got := h.up.hdrs[1].Get("Authorization"); got != "Bearer vk-2" {
 			t.Fatalf("%q", got)
+		}
+	})
+}
+
+func TestVendorKeyFileFailsClosedOnEveryBadFile(t *testing.T) {
+	for why, setup := range map[string]func(p string){
+		"missing": func(p string) { os.Remove(p) },
+		"a symlink to a readable file": func(p string) {
+			os.Remove(p)
+			os.WriteFile(p+".real", []byte("vk-1\n"), 0o600)
+			os.Symlink(p+".real", p)
+		},
+	} {
+		t.Run(why, func(t *testing.T) {
+			h, keyFile := keyHarness(t, 0o600)
+			setup(keyFile)
+			if resp, _ := h.post(t, "/mcp/vend", callBody); resp.StatusCode != 503 || h.up.calls() != 0 {
+				t.Fatalf("%d, upstream %d", resp.StatusCode, h.up.calls())
+			}
+		})
+	}
+	t.Run("owned by another uid than the endpoint's", func(t *testing.T) {
+		h, _ := keyHarness(t, 0o600)
+		other := os.Getuid() + 1
+		h.ep.UID = &other
+		if resp, _ := h.post(t, "/mcp/vend", callBody); resp.StatusCode != 503 || h.up.calls() != 0 {
+			t.Fatalf("%d", resp.StatusCode)
 		}
 	})
 }

@@ -79,7 +79,8 @@ add: write <DIR>/NAME.json (0644, atomically). Refuses to replace an existing fi
                           url servers: the key file the endpoint reads on every request (0600, owned
                           by the endpoint's uid, ccsbx-mcp) and sends in --header (shape A)
   --header NAME           url servers: the header that carries the key, e.g. Authorization or
-                          X-Api-Key (not Host, Content-*, Accept, Mcp-*, X-Ccsbx-*, hop-by-hop)
+                          X-Api-Key (not Host, Accept*, Content-*, Mcp-*, Proxy-*, X-Ccsbx-*,
+                          Sec-*, If-*, Cookie, Origin, Range, Expect, hop-by-hop). https only
   --key-prefix P          url servers: text before the key, e.g. "Bearer " (printable ASCII, <= 32)
   --key-env VAR           run servers: the env var the child gets the key in (not PATH, HOME, LANG,
                           LD_*, LC_*, NODE_*, NPM_CONFIG_*, PYTHON*, PERL*, RUBY*, GIT_*, ...)

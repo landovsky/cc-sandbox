@@ -102,8 +102,9 @@ takes effect at once. The file must be a regular file, 0600, and owned by the en
 upstream. The key goes out only as `<header>: <key_prefix><key>` on the upstream request.
 The agent's own value for that header is never forwarded, because only the allowlisted
 headers pass. The key never appears in the log, and reply headers are allowlisted, so an
-upstream echoing it in a header doesn't reach the agent. `header` can't be `Host`,
-`Content-*`, `Accept`, `Mcp-*`, `X-Ccsbx-*` or a hop-by-hop header.
+upstream echoing it in a header doesn't reach the agent. `header` can't be `Host`, `Accept*`,
+`Content-*`, `Mcp-*`, `Proxy-*`, `X-Ccsbx-*`, `Sec-*`, `If-*`, `Cookie`, `Origin`, `Range`,
+`Expect` or a hop-by-hop header. **A keyed server is `https` only** (E19).
 
 ## The decide API (agreed with the policy server, #2g3s, 2026-12-03)
 
@@ -161,6 +162,7 @@ POST /v1/report   (after the reply, fire and forget, 1 s)
 | E16 | One child per server, shared, with ids renumbered and `initialize` replayed | A stdio server expects one client and one handshake per process. One child per caller would mean a process per agent session for every server |
 | E17 | The endpoint holds url servers' keys under its own uid, re-read per request, as the model door does | One reader per key, with the same file checks as the model door (`model.ReadCredential`). A swap works without a restart |
 | E18 | Caller notifications never reach a shared child, and the bridge does the handshake itself (replayed after a restart) | Review of 6b1d786. `notifications/cancelled` let one caller cancel another's call. A restarted child was never initialized, and stdio SDKs refuse calls before the handshake |
+| E19 | A key is sent only over https, never plain http to loopback | Review of 424e1d8. Whoever binds the loopback port while the real server is down (an unfenced agent can) would get the next request with the key |
 | E9 | Ports: local 127.0.0.1:8094; fenced listener 8083 and owner (revoke) 127.0.0.1:8093 are reserved for step 7 | The doors use 8081/8091 (egress) and 8082/8092 (model) |
 
 ## Known limitations

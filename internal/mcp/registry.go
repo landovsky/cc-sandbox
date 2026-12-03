@@ -52,7 +52,22 @@ var headerRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,63}$`)
 // transport or let the registry steer it.
 var keyHeaderBlocked = map[string]bool{"Host": true, "Content-Length": true, "Content-Type": true,
 	"Transfer-Encoding": true, "Connection": true, "Upgrade": true, "Te": true, "Trailer": true,
-	"Accept": true, "Mcp-Session-Id": true, "Mcp-Protocol-Version": true, "Last-Event-Id": true}
+	"Accept": true, "Last-Event-Id": true, "Keep-Alive": true, "Expect": true, "Range": true, "Origin": true, "Cookie": true}
+
+// keyHeaderAllowed refuses protocol headers by name and by family (Content-*, Mcp-*, Proxy-*,
+// X-Ccsbx-*): a key there would break the request or let the registry steer the transport.
+func keyHeaderAllowed(h string) bool {
+	c := http.CanonicalHeaderKey(h)
+	if !headerRe.MatchString(h) || keyHeaderBlocked[c] {
+		return false
+	}
+	for _, p := range []string{"Content-", "Mcp-", "Proxy-", "X-Ccsbx-", "Sec-", "If-", "Accept-"} {
+		if strings.HasPrefix(c, p) {
+			return false
+		}
+	}
+	return true
+}
 
 var envRe = regexp.MustCompile(`^[A-Z_][A-Z0-9_]{0,63}$`)
 
@@ -133,8 +148,13 @@ func (s *Server) Validate() error {
 		return fmt.Errorf("server %s: key_prefix needs header", s.Name)
 	}
 	if s.Header != "" {
-		if !headerRe.MatchString(s.Header) || keyHeaderBlocked[http.CanonicalHeaderKey(s.Header)] || strings.HasPrefix(http.CanonicalHeaderKey(s.Header), "X-Ccsbx-") {
+		if !keyHeaderAllowed(s.Header) {
 			return fmt.Errorf("server %s: header %q can't carry a key", s.Name, s.Header)
+		}
+		// Review of 424e1d8: over plain http to a loopback port, whoever holds the port while the real
+		// server is down (an unfenced agent can bind 127.0.0.1) gets the key. A keyed server is https only.
+		if u, err := url.Parse(s.URL); err == nil && u.Scheme != "https" {
+			return fmt.Errorf("server %s: a key goes only over https (plain http to loopback could be caught by whoever binds the port)", s.Name)
 		}
 		if len(s.KeyPrefix) > 32 {
 			return fmt.Errorf("server %s: key_prefix longer than 32", s.Name)

@@ -704,7 +704,17 @@ func TestAppsFileIsChecked(t *testing.T) {
 // The RBAC proposal handed to the k3s side is this code's output for the shipped apps file, so the
 // two can't drift: an app added to one and not the other fails here.
 func TestTheRBACProposalIsGeneratedFromTheAppsFile(t *testing.T) {
-	apps, err := LoadApps("../../etc/k8s-ops.apps.json")
+	// Git keeps no write bits, so the checkout's copy is 0664 under umask 002, which LoadApps rightly
+	// refuses. Read a 0644 copy: what K3 installs (root, 0644).
+	src, err := os.ReadFile("../../etc/k8s-ops.apps.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp := filepath.Join(t.TempDir(), "apps.json")
+	if err := os.WriteFile(cp, src, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	apps, err := LoadApps(cp)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -800,5 +810,20 @@ func TestAnUnparsableLimitStopsTheStart(t *testing.T) {
 	var o, e bytes.Buffer
 	if rc := Main([]string{"serve", "--api-server", "https://x"}, strings.NewReader(""), &o, &e, "t"); rc != 2 || !strings.Contains(e.String(), "CCSBX_K8S_OPS_MAX_SINCE") {
 		t.Fatalf("rc %d: %s", rc, e.String())
+	}
+}
+
+// The regenerate recipe works on a fresh checkout, where git leaves the apps file 0664 (umask 002);
+// the server itself still refuses such a file.
+func TestRBACWorksOnACheckoutsGroupWritableCopy(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "apps.json")
+	os.WriteFile(p, []byte(`{"apps":{"pharmacy":{"namespace":"pharmacy","deployments":["pharmacy-web"]}}}`), 0o664)
+	os.Chmod(p, 0o664)
+	var o, e bytes.Buffer
+	if rc := Main([]string{"rbac", "--apps", p}, strings.NewReader(""), &o, &e, "t"); rc != 0 || !strings.Contains(o.String(), "pharmacy-web") {
+		t.Fatalf("rbac: %d %s", rc, e.String())
+	}
+	if _, err := LoadApps(p); err == nil {
+		t.Fatal("the server would accept a group-writable apps file")
 	}
 }

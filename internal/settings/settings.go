@@ -164,8 +164,8 @@ func Compile(p *profile.Profile, par Params) (*Result, error) {
 	servers := mcp["mcpServers"].(map[string]any)
 	allowed := s["allowedMcpServers"].([]map[string]string)
 	for _, n := range granted {
-		servers[n] = map[string]any{"type": "http", "url": strings.TrimSuffix(par.MCPURL, "/") + "/" + n}
-		allowed = append(allowed, map[string]string{"serverName": n})
+		servers[n] = HTTPServer(strings.TrimSuffix(par.MCPURL, "/") + "/" + n)
+		allowed = append(allowed, AllowedServer(n))
 	}
 	s["allowedMcpServers"] = allowed
 	sb, err := json.MarshalIndent(s, "", "  ")
@@ -178,6 +178,13 @@ func Compile(p *profile.Profile, par Params) (*Result, error) {
 	}
 	return &Result{Settings: append(sb, '\n'), MCP: append(mb, '\n')}, nil
 }
+
+// HTTPServer is one managed streamable-HTTP MCP server entry. `ccsbx mcp grants` (unfenced hp agents,
+// plan step 9) uses it too, so the fence and hp declare an endpoint server in the same shape.
+func HTTPServer(url string) map[string]any { return map[string]any{"type": "http", "url": url} }
+
+// AllowedServer is one allowedMcpServers entry: Claude Code loads a server only if it is listed.
+func AllowedServer(name string) map[string]string { return map[string]string{"serverName": name} }
 
 // ccfServer is the one managed MCP server. With the default command it runs under the isolated interpreter with its own
 // CCF_* (the MCP process's env comes from this config, not only from settings); a caller-supplied command is used as given.

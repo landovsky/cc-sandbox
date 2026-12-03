@@ -42,12 +42,16 @@ func NoDupKeys(b []byte) error {
 		keys        map[string]bool
 	}
 	var st []*frame
+	seen := false // a complete top-level value has been read
 	for {
-		t, err := dec.Token()
-		if err != nil {
-			if errors.Is(err, io.EOF) && len(st) == 0 {
+		if seen && len(st) == 0 {
+			if _, err := dec.Token(); errors.Is(err, io.EOF) {
 				return nil
 			}
+			return errors.New("trailing data")
+		}
+		t, err := dec.Token()
+		if err != nil {
 			return errors.New("not one JSON value")
 		}
 		var top *frame
@@ -57,6 +61,7 @@ func NoDupKeys(b []byte) error {
 		if top != nil && top.obj && top.expKey {
 			if d, ok := t.(json.Delim); ok && d == '}' {
 				st = st[:len(st)-1]
+				seen = seen || len(st) == 0
 				continue
 			}
 			k := Fold(t.(string))
@@ -84,9 +89,7 @@ func NoDupKeys(b []byte) error {
 				top.expKey = true
 			}
 		}
-		if len(st) == 0 && dec.More() {
-			return errors.New("trailing data")
-		}
+		seen = seen || len(st) == 0
 	}
 }
 

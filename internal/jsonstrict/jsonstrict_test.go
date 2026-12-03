@@ -28,3 +28,17 @@ func TestAmbiguousObjectsAreRefused(t *testing.T) {
 		t.Fatalf("a clean object: %v %v", m, err)
 	}
 }
+
+// Review of the strict-parse commit: NoDupKeys is exported and promises "one value".
+func TestNoDupKeysWantsExactlyOneValue(t *testing.T) {
+	for _, b := range []string{`{"a":1}{"a":1}`, `{} {}`, `[] []`, `"x" "y"`, ``, `   `, `}`} {
+		if NoDupKeys([]byte(b)) == nil {
+			t.Errorf("%q accepted", b)
+		}
+	}
+	for _, b := range []string{`{}`, `[]`, `1`, `{"a":[{"b":{}},[]]} `} {
+		if err := NoDupKeys([]byte(b)); err != nil {
+			t.Errorf("%q refused: %v", b, err)
+		}
+	}
+}

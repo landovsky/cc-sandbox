@@ -179,6 +179,9 @@ var (
 	closesRe = regexp.MustCompile(`(?i)\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(:?[ \t]+https?://)`)
 	// an issue reference: #N, owner/repo#N or GH-N
 	issueRe = regexp.MustCompile(`(?i)(#|\bGH-)([0-9])`)
+	// a character reference: GitHub renders &#64; / &commat; as "@" and &num; as "#" before it looks for
+	// mentions and references, so an entity would slip past the rules above
+	entityRe = regexp.MustCompile(`(?i)&(#|commat;|num;)`)
 )
 
 // inertOnGitHub breaks @mentions, closing keywords and issue references with a zero-width space. The PR
@@ -186,6 +189,7 @@ var (
 // close the issues named when the PR merges. Broken, it does neither, and the text reads the same
 // (inside a code block a copied "@scope/pkg" carries the invisible character; that is the price).
 func inertOnGitHub(s string) string {
+	s = entityRe.ReplaceAllString(s, "&"+zwsp+"${1}")
 	s = mentionRe.ReplaceAllString(s, "${1}@"+zwsp+"${2}")
 	s = closesRe.ReplaceAllString(s, "${1}"+zwsp+"${2}")
 	return issueRe.ReplaceAllString(s, "${1}"+zwsp+"${2}")

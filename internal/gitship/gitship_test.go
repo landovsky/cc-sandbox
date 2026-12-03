@@ -673,13 +673,13 @@ func TestDirectModeWithoutATokenIsNoCredential(t *testing.T) {
 // them; backticks would not, because the agent's own unbalanced backticks pair with them.
 func TestPRTextCannotMentionPeopleOrCloseIssuesAsTheOwner(t *testing.T) {
 	body := "Thanks @octocat and @acme/security-team.\nCloses #12, fixes acme/widget#3\nResolved: #4\nCloses GH-5\n" +
-		"run `ping @octocat` now\n`foo @octocat\n`y Fixes #12\nx.@octocat a/@octocat (@octocat)\nmail me at a@b.org"
+		"run `ping @octocat` now\n`foo @octocat\n`y Fixes #12\nx.@octocat a/@octocat (@octocat)\nmail me at a@b.org\n&#64;octocat &#x40;octocat &commat;octocat Closes &num;12"
 	b, _ := json.Marshal(map[string]any{"type": "git.pr", "title": "cc @octocat: fixes #9", "body": body})
 	title, text, _, c := ParsePR(b, DefaultMaxTitle, DefaultMaxBody)
 	if c != "" {
 		t.Fatalf("refused: %s", c)
 	}
-	live := regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_])@[A-Za-z0-9]|\b(close[sd]?|fix(e[sd])?|resolve[sd]?):?\s+https?:|#[0-9]|GH-[0-9]`)
+	live := regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_])@[A-Za-z0-9]|\b(close[sd]?|fix(e[sd])?|resolve[sd]?):?\s+https?:|#[0-9]|GH-[0-9]|&(#|commat;|num;)`)
 	for _, s := range []string{title, text} {
 		if m := live.FindString(s); m != "" {
 			t.Fatalf("%q still reaches GitHub live in %q", m, s)

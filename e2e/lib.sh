@@ -91,6 +91,9 @@ e2e_cleanup() {
       # the scratch doors network of e2e_fwd --egress: its peers (the door and fwd containers) are gone now; exact names only
       local n; for n in $nets; do [[ "$n" =~ ^ccsbx-e2edoors-[0-9]+(-out)?$ ]] && docker network rm "$n" >/dev/null 2>&1; done
     else echo "e2e: the scratch realm $E2E_ROOT was left in place (cleanup refused; see above)" >&2; fi
+  elif [ -n "$nets" ]; then   # networks but no sid or worktree (a run that stopped right after e2e_fwd made them)
+    local n; for n in $nets; do [[ "$n" =~ ^ccsbx-e2edoors-[0-9]+(-out)?$ ]] && docker network rm "$n" >/dev/null 2>&1; done
+    : > "$E2E_ROOT/nets"
   fi
   # only a realm that never held a docker object or a worktree is swept here; a refused cleanup leaves its realm (and its
   # trash list) for a human, never rm -rf over files only the fence's uid can remove

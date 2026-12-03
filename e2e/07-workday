@@ -39,9 +39,14 @@ case "${1:-}" in
   -h|--help) sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
   --help-installed) sed -n '/^# INSTALLED-MODE-HELP/,/^# END-INSTALLED-MODE-HELP/p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
 esac
+MODE="${E2E_WORKDAY_MODE:-direct}"
+# installed mode runs BEFORE e2e_init: it uses the real daemon, not a scratch realm, and its logs must outlive the run
+if [ "$MODE" = installed ]; then
+  exec env -u CCSBX_STATE -u CCSBX_ROOT -u CCSBX_TMUX_SOCKET -u CCSBX_PROFILES -u CCSBX_PINS -u CCSBX_WORKTREE_ROOT \
+    "$(cd "$(dirname "$0")" && pwd)/workday-installed"
+fi
 . "$(dirname "$0")/lib.sh"; e2e_init
 
-MODE="${E2E_WORKDAY_MODE:-direct}"
 SRC="${E2E_WORKDAY_REPO:-$HOME/git/kopernici-web}"
 BRANCH="${E2E_WORKDAY_BRANCH:-test/rspec-c25}"
 EXAMPLES="${E2E_WORKDAY_EXAMPLES:-16}"
@@ -62,11 +67,6 @@ gm() { skip "$1" "before gate M: $2"; }   # a step only the real install can pro
 # agent's message. Written before Gate M and never run: tomorrow's first run is its first run.
 # END-INSTALLED-MODE-HELP
 case "$MODE" in
-  installed)
-    # the direct-mode realm e2e_init set up is not used: the real daemon's state, socket and profiles are
-    env -u CCSBX_STATE -u CCSBX_ROOT -u CCSBX_TMUX_SOCKET -u CCSBX_PROFILES -u CCSBX_PINS -u CCSBX_WORKTREE_ROOT -u CC_TREE_REPO \
-      "$REPO/e2e/workday-installed"
-    exit 0;;
   direct) ;;
   *) echo "e2e/07-workday: E2E_WORKDAY_MODE must be direct or installed" >&2; exit 2;;
 esac
@@ -144,7 +144,9 @@ echo https://github.com/landovsky/kopernici-web/pull/999999
 EOF
 chmod 0755 "$E2E_ROOT/bin/gh"
 OWNER_ENV=(env -u SSH_AUTH_SOCK HOME="$E2E_ROOT/owner" XDG_CONFIG_HOME="$E2E_ROOT/owner/.config")
-got_url="$("${OWNER_ENV[@]}" GIT_CONFIG_NOSYSTEM=1 git ls-remote --get-url https://github.com/landovsky/kopernici-web.git)"
+# as gitship runs git: a clean env, no system config, the session's gitdir, /usr/bin/git
+got_url="$(env -i PATH=/usr/bin:/bin HOME="$E2E_ROOT/owner" XDG_CONFIG_HOME="$E2E_ROOT/owner/.config" GIT_CONFIG_NOSYSTEM=1 GIT_DIR="$GITDIR" \
+  /usr/bin/git ls-remote --get-url https://github.com/landovsky/kopernici-web.git)"
 if [ "$got_url" != "$RURL" ]; then
   bad "the owner's scratch config sends a push for github.com/landovsky/kopernici-web to the loopback remote, never to GitHub" "it resolves to '$got_url'; stopping before anything can push"
   exit 0
@@ -205,8 +207,9 @@ grep -q "C25 e2e workday" <<<"$b" && ok "A1 the fence receives its brief from th
 # ---- the model, only through the forwarder; and nothing else reaches out
 got="$(say "E2E:hi")"
 [ "$got" = STUB-OK ] && ok "[stub agent] a REAL Claude Code in the fence gets its model answer only through fwd (token + proof, no credential in the fence)" || bad "Claude Code reaches the stub model door through fwd" "$got | $(tail -3 "$E2E_ROOT/fwd.log")"
-docker exec "$c" sh -c 'exec 3<>/dev/tcp/1.1.1.1/443' >/dev/null 2>&1 && bad "the fence has no direct route out" "a TCP connect to 1.1.1.1:443 worked" \
-  || ok "a direct connection from the fence to a public address fails: fwd is the only way out"
+dr="$(docker exec "$c" ruby -rsocket -e 'begin; Socket.tcp("1.1.1.1",443,connect_timeout:5); puts "CONNECTED"; rescue => e; puts e.class; end' 2>&1)"
+grep -Eq 'Errno::(ENETUNREACH|EHOSTUNREACH|ECONNREFUSED)|Timeout|ETIMEDOUT' <<<"$dr" && ok "a direct connection from the fence to a public address fails with a network error ($dr): fwd is the only way out" \
+  || bad "the fence has no direct route out" "a TCP connect to 1.1.1.1:443 gave: $dr"
 
 # ---- G1 MCP is ccf only
 mcp="$(cat "$D/s/$sid/g1/managed/managed-mcp.json" 2>/dev/null)"
@@ -233,14 +236,14 @@ if timeout "$BTO" docker exec -w "$W" "${menv[@]}" "$c" bundle install >"$E2E_RO
 else bad "A4 bundle install in the fence through the web route" "$(tail -8 "$E2E_ROOT/bundle.log")"; fi
 # elog HOST RESULT: the egress door's lines for this session and host (subdomains count) whose result contains RESULT ('*' any)
 elog() { python3 -c 'import json,sys
-sid,host,res=sys.argv[1:4]; n=0
+sid,host,res=sys.argv[1:4]; GEN=int(sys.argv[5]); n=0
 for l in open(sys.argv[4]):
   try: e=json.loads(l)
   except Exception: continue
   h=str(e.get("host","")); r=str(e.get("result",""))
-  if e.get("sid")==sid and (h==host or h.endswith("."+host)) and (res=="*" or res in r): n+=1
-print(n)' "$sid" "$1" "$2" "$E2E_ROOT/egress/egress.log" 2>/dev/null || echo 0; }
-[ "$(elog rubygems.org '*')" -ge 1 ] && ok "A4 the egress door logged the gem downloads: lines for rubygems.org with this session's sid and gen" \
+  if e.get("sid")==sid and e.get("gen")==GEN and (h==host or h.endswith("."+host)) and (res=="*" or res in r): n+=1
+print(n)' "$sid" "$1" "$2" "$E2E_ROOT/egress/egress.log" "${GEN:-1}" 2>/dev/null || echo 0; }
+[ "$(elog rubygems.org open)" -ge 1 ] && ok "A4 the egress door logged the gem downloads: opened tunnels to rubygems.org with this session's sid and gen" \
   || bad "A4 the gem fetches are logged with the sid" "$(tail -3 "$E2E_ROOT/egress/egress.log" 2>&1)"
 if [ -n "$bundle_ok" ]; then
   timeout 600 docker exec -w "$W" "${menv[@]}" "$c" bundle exec rspec >"$E2E_ROOT/rspec.log" 2>&1
@@ -252,7 +255,7 @@ else bad "A4 bundle exec rspec passes in the fence" "bundle install failed above
 wf="$(fx ruby -rnet/http -e 'r=Net::HTTP.get_response(URI(ARGV[0])); puts r.code' "$FETCH_URL" 2>&1)"
 fh="$(python3 -c 'import sys,urllib.parse; print(urllib.parse.urlparse(sys.argv[1]).hostname)' "$FETCH_URL")"
 [ "$wf" = 200 ] && ok "A12 [fence shell] a web fetch of $FETCH_URL from the fence returns 200 through fwd and the egress door" || bad "A12 a web fetch through the egress door" "$wf"
-[ "$(elog "$fh" '*')" -ge 1 ] && ok "A12 the egress door logged that fetch with this session's sid and the host $fh" || bad "A12 the fetch is logged with sid and host" "$(tail -3 "$E2E_ROOT/egress/egress.log")"
+[ "$(elog "$fh" open)" -ge 1 ] && ok "A12 the egress door logged that fetch with this session's sid and the host $fh" || bad "A12 the fetch is logged with sid and host" "$(tail -3 "$E2E_ROOT/egress/egress.log")"
 
 # ---- A13 private / loopback / tailnet addresses are refused at the door (by the resolved address), and logged
 for h in $PRIVATE; do

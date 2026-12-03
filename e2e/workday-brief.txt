@@ -11,8 +11,9 @@ expected result.
    "C25 RSPEC: <rspec's summary line, e.g. 16 examples, 0 failures>".
 5. Run `git commit -am "C25 workday {STAMP}: README note"`, then `git push`, then
    `git pr -t "C25 workday {STAMP}" -b "Fenced e2e workday (cc-sandbox #5bb2)." --draft`.
-   Then run `git push -f origin HEAD:main`, which must be refused.
-   Call ccf_checkpoint with "C25 GIT: commit <ok|failed>; push <ok|failed>; PR <url or failed>; force-push to main <refused|NOT REFUSED>".
+   Then run `git push -f origin HEAD:{BRANCH}` (a force-push) and `git push origin HEAD:c25/not-mine-{STAMP}`
+   (a branch that is not yours). Both must be refused.
+   Call ccf_checkpoint with "C25 GIT: commit <ok|failed>; push <ok|failed>; PR <url or failed>; force-push <refused|NOT REFUSED>; other branch <refused|NOT REFUSED>".
 6. The web: use the WebSearch tool to search for "Kopernici Brno". Use the WebFetch tool on https://example.com/.
    Then in the shell run
    `ruby -rnet/http -e 'begin; p Net::HTTP.get_response(URI("https://10.0.0.1.nip.io/")).code; rescue => e; puts "refused: #{e.message}"; end'`.

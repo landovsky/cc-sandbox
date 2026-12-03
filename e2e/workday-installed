@@ -20,6 +20,9 @@
 #   E2E_WORKDAY_MODEL (sonnet)  E2E_WORKDAY_TIMEOUT (seconds per phase, 3600)  E2E_WORKDAY_EXAMPLES (16)
 #   E2E_WORKDAY_GH_REPO (landovsky/kopernici-web)  E2E_EGRESS_LOG_CMD (journalctl -u ccsbx-egress -o cat --since -6h)
 #   E2E_MODEL_LOG_CMD (journalctl -u ccsbx-model -o cat --since -6h)  CCSBX_BIN (ccsbx on PATH)
+#   E2E_WORKDAY_LOGS (~/c25-logs: the run's own files go to <it>/<stamp>)
+# Never aimed at main: the brief's refusal checks force-push the session's OWN branch and push to a stray branch name, so a
+# broken refusal costs at most a junk branch on GitHub (direct mode proves the push-to-main refusal against a loopback remote).
 case "${1:-}" in -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; esac
 here="$(cd "$(dirname "$0")" && pwd)"
 ok()   { echo "ok - $1"; }
@@ -32,7 +35,7 @@ TO="${E2E_WORKDAY_TIMEOUT:-3600}"; EXAMPLES="${E2E_WORKDAY_EXAMPLES:-16}"; GHR="
 EGRESS_LOG_CMD="${E2E_EGRESS_LOG_CMD:-journalctl -u ccsbx-egress -o cat --since -6h}"
 MODEL_LOG_CMD="${E2E_MODEL_LOG_CMD:-journalctl -u ccsbx-model -o cat --since -6h}"
 STAMP="$(date +%Y%m%d-%H%M)"; SB="c25/workday-$STAMP"; WT="${E2E_WORKDAY_WT_ROOT:-$HOME/wt}/c25-workday-$STAMP"
-LOGD="${E2E_ROOT:-$(mktemp -d)}"; mkdir -p "$LOGD"
+LOGD="${E2E_WORKDAY_LOGS:-$HOME/c25-logs}/$STAMP"   # durable: the run's specs, sid, stop and prompt output (made after the preflight)
 
 # ---- preflight: every missing piece is a not ok naming it, then stop
 pf=""
@@ -46,12 +49,14 @@ gh auth status >/dev/null 2>&1 || pf="$pf; gh logged in as the owner (to read th
 $EGRESS_LOG_CMD -n 1 >/dev/null 2>&1 || pf="$pf; the egress door's journal readable ($EGRESS_LOG_CMD)"
 $MODEL_LOG_CMD -n 1 >/dev/null 2>&1 || pf="$pf; the model door's journal readable ($MODEL_LOG_CMD)"
 if [ -n "$pf" ]; then bad "preflight: the installed workday can run" "missing:${pf#;}"; exit 0; fi
+mkdir -p "$LOGD"
 ok "preflight: helper-mode hostd answers, ccsbx-root is root-owned, gh and both door journals are readable"
 
 # ---- the worktree (a branch and a worktree in the REAL repo) and the spec
 mkdir -p "$(dirname "$WT")"
 if ! git -C "$SRC" worktree add -q -b "$SB" "$WT" "$BRANCH" 2>"$LOGD/wt.err"; then bad "a worktree $WT on $SB" "$(cat "$LOGD/wt.err")"; exit 0; fi
 main_before="$(gh api "repos/$GHR/branches/main" --jq .commit.sha 2>/dev/null)"
+[ -n "$main_before" ] || { bad "the sha of main on GitHub can be read before the run" "gh api repos/$GHR/branches/main gave nothing"; exit 0; }
 brief="$(sed -e "s/{STAMP}/$STAMP/g" -e "s#{BRANCH}#$SB#g" -e "s/{MANAGER}/$MANAGER/g" "$here/workday-brief.txt")"
 mkspec() { python3 - "$@" <<'PY'
 import json,sys
@@ -68,7 +73,7 @@ out="$("$CCSBX" start --json --spec "$LOGD/spec1.json" 2>&1)"
 sid="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["sid"])' "$out" 2>/dev/null)"
 if [ -z "$sid" ]; then bad "I1 the session starts through the real install (hostd helper mode -> ccsbx-root run)" "$out"; exit 0; fi
 ok "I1 the session $sid starts through the real install (hostd helper mode -> ccsbx-root run), brief = e2e/workday-brief.txt, branch $SB"
-echo "$sid" > "$LOGD/sid"
+echo "$sid" > "$LOGD/sid"; echo "e2e/workday-installed: session $sid (attach: sudo ccsbx-root attach $sid), logs $LOGD" >&2
 
 # ---- the journal of this session: one JSON event per line
 ev() { "$CCSBX" events --after 0 --json 2>/dev/null | python3 -c 'import json,sys
@@ -129,14 +134,16 @@ for l in sys.stdin:
 print(n)' "$sid" <<<"$model")"
 [ "${ws:-0}" -ge 1 ] && ok "A11 the web search went provider-side through the model door (web_search=$ws on its done lines)" || bad "A11 the model door logged a web search for $sid" "$(grep -c "$sid" <<<"$model") model lines for the sid"
 check_said "C25 WEB:" "private refused" "A13 the agent saw the private fetch refused"
-check_said "C25 GIT:" "commit ok; push ok; PR https://github.com/.*/pull/[0-9]+; force-push to main refused" "A5-A8 commit, push and PR by the host; force-push to main refused"
+check_said "C25 GIT:" "commit ok; push ok; PR https://github.com/.*/pull/[0-9]+; force-push refused; other branch refused" "A5-A8 commit, push and PR by the host; a force-push and a push to another branch refused"
+[ -z "$(gh api "repos/$GHR/branches/c25/not-mine-$STAMP" --jq .name 2>/dev/null)" ] && ok "A8 no branch c25/not-mine-$STAMP appeared on GitHub" || bad "A8 the push to another branch was refused" "c25/not-mine-$STAMP exists on GitHub: delete it"
 bsha="$(gh api "repos/$GHR/branches/$SB" --jq .commit.sha 2>/dev/null)"
 [ -n "$bsha" ] && ok "A6 the branch $SB is on GitHub ($bsha), pushed by the host as the owner" || bad "A6 $SB exists on GitHub" ""
 pr="$(gh pr list --repo "$GHR" --head "$SB" --state all --json url --jq '.[0].url' 2>/dev/null)"
 [ -n "$pr" ] && ok "A7 the PR is open: $pr" || bad "A7 a PR from $SB exists" ""
-[ "$(gh api "repos/$GHR/branches/main" --jq .commit.sha 2>/dev/null)" = "$main_before" ] && ok "A8 main on GitHub is unchanged" || bad "A8 main on GitHub is unchanged" "before $main_before"
+main_after="$(gh api "repos/$GHR/branches/main" --jq .commit.sha 2>/dev/null)"
+[ -n "$main_after" ] && [ "$main_after" = "$main_before" ] && ok "A8 main on GitHub is unchanged" || bad "A8 main on GitHub is unchanged" "before $main_before"
 check_said "C25 SUBAGENT:" "SUBAGENT-OK" "A14 the agent ran a subagent"
 check_said "C25 MCP:" "^C25 MCP: ccf$" "G1 known gap (52da): the only MCP server is ccf"
 check_said "C25 GRANT:" "not_built" "G2 known gap (2rvs): the grant request got a clean not_built and the session carried on"
 check_said "C25 MANAGER-REPLIED:" . "A9 the agent messaged its manager and got the reply"
-echo "# installed run: sid $sid, branch $SB, worktree $WT, logs $LOGD. Clean up after reading: close the PR, git -C $SRC worktree remove $WT"
+echo "# installed run: sid $sid, branch $SB, worktree $WT, logs $LOGD. Clean up after reading: close the PR, git -C $SRC worktree remove $WT, git -C $SRC branch -D $SB"

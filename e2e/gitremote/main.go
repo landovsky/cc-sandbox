@@ -4,8 +4,10 @@
 // stand in for GitHub in direct mode. This serves ONE bare repo through `git http-backend` (smart HTTP, push
 // enabled) over TLS on 127.0.0.1, using the Go standard library's built-in loopback test certificate
 // (net/http/httptest), so no key is generated anywhere. The certificate is written out for the owner's scratch
-// git config (http.sslCAInfo). The session's origin is a .invalid name that a url.<this>.insteadOf in that
-// scratch config maps here, so a push can never reach GitHub, even if the mapping were lost.
+// git config (http.sslCAInfo). The session's origin is the real https://github.com/landovsky/kopernici-web URL
+// (gitship accepts only GitHub origins); a url.<this>.insteadOf in that scratch config maps it here. What keeps
+// GitHub out: e2e/07-workday starts hostd only if that mapping resolves here (checked the way gitship runs git),
+// and the owner env hostd hands git holds no credential, so a lost mapping would fail at GitHub's auth.
 //
 // Usage:
 //

@@ -293,25 +293,25 @@ Checkpoint: the hub is native, `hub-probe` OK, `check` exits 0, and the live too
 
 **Before you start, all of these must be true.** If one is not, skip Phase 8 and tell the manager.
 - Phases 4, 5 and 7 are done: the new image, both doors (5f showed a forwarder), the native hub.
-- Main has the fixes for the four bugs C25 found last night: F1+F3 #2a3e and F4 #33cf (merged), and **F2 #6q45**. Without F2 the fence cannot read a linked worktree's git, and the agent's step 2 fails. Check with `git log --oneline main | grep -E '2a3e|33cf|6q45'`: three lines.
+- Main has the fixes for the bugs C25 found last night: F1+F3 #2a3e, F4 #33cf and F2 #6q45 (all merged on 2026-12-03). Check each one on its own: `for t in 2a3e 33cf 6q45; do printf '%s ' $t; git log --merges --oneline main | grep -c "#$t)"; done` must print a number ≥ 1 after each id.
 - **55b2 is yes:** the new fence digest is in `pins.toml` (and re-installed to `/etc/ccsbx/pins.toml`). The run uses `dev-default` + `subscription`. Under `e2e-*` the model is the stub, and a stub cannot follow a brief, so **if 55b2 is no, C25 cannot run today.** Do not try the stub instead.
-- **Needs #22rq (F5):** the installer passes `--hub-url` and the hub token file to hostd, and adds the step that mints the token. Without it, the installed hostd is not on the hub: a fenced worker's message to an unfenced manager gets `no_live_session`, and step A9 (message the manager, get the reply) is `not ok`. Check with `git log --oneline main | grep 22rq`, and `systemctl cat ccsbx-hostd | grep -o -- '--hub-url [^ ]*'` must print the hub. If #22rq is not in, you may still run, and A9 is the one expected `not ok`.
-- You decide what the run may change on GitHub: the run pushes a new branch `c25/workday-<stamp>` to `landovsky/kopernici-web` and opens a **draft** PR from it. The branch carries the local-only branch `test/rspec-c25` (the RSpec suite) with it. The run also adds a worktree under `~/wt` and that branch in `~/git/kopernici-web`.
+- **Needs #22rq (F5):** the installer passes `--hub-url` and the hub token file to hostd, and adds the step that mints the token. Without it, the installed hostd is not on the hub: a fenced worker's message to an unfenced manager gets `no_live_session`, and step A9 (message the manager, get the reply) is `not ok`. The check is on the live unit, not the log: `systemctl cat ccsbx-hostd | grep -o -- '--hub-url [^ ]*'` must print the hub. If #22rq is not in, you may still run, and A9 is the one expected `not ok`.
+- You decide what the run may change on GitHub: the run pushes a new branch `c25/workday-<stamp>` to `landovsky/kopernici-web` and opens a **draft** PR from it. The branch carries the local-only branch `test/rspec-c25` (the RSpec suite) with it. The run also adds a worktree under `~/wt` and that branch in `~/git/kopernici-web`. It never aims at `main`: to test the refusals, the agent force-pushes its OWN branch and pushes to a stray name `c25/not-mine-<stamp>`. If a refusal were broken, the worst case is that stray branch, and the run says so. It reads `main`'s sha before and after, and fails if the sha changed or can't be read.
 
 **Run** (one shell, in `~/git/cc-sandbox` on the pushed main):
 
 ```
 NODE=$(cc-tree add cc-sandbox:5bb2 --no-derive --title "C25 run $(date +%F)" "C25 e2e run" | awk '/^cc-sandbox:/{print $1;exit}'); echo "$NODE"
-E2E_WORKDAY_MODE=installed E2E_WORKDAY_NODE="$NODE" CCSBX_BIN="$(command -v ccsbx)" e2e/run 07-workday | tee ~/c25-run-$(date +%F).tap
+E2E_WORKDAY_MODE=installed E2E_WORKDAY_NODE="$NODE" CCSBX_BIN="$(command -v ccsbx)" e2e/07-workday | tee ~/c25-run-$(date +%F).tap
 ```
 
-While it runs, the agent messages its manager `cc-sandbox:2f3e` ("C25 workday <stamp>: may I finish?"). **Whoever holds that node must answer**, or the run waits until its timeout (1 h per phase, `E2E_WORKDAY_TIMEOUT`). Watch the agent with `sudo ccsbx-root attach <sid>` (the sid is in the first `ok` line). Leave the pane with tmux's detach, as in gate-m.md step 14.
+While it runs, the agent messages its manager `cc-sandbox:2f3e` ("C25 workday <stamp>: may I finish?"). **Whoever holds that node must answer**, or the run waits until its timeout (1 h per phase, `E2E_WORKDAY_TIMEOUT`). The script prints each line as it happens; the sid and the attach command come first, on stderr. Watch the agent with `sudo ccsbx-root attach <sid>`. Leave the pane with tmux's detach, as in gate-m.md step 14.
 
-**PASS looks like:** the last line is `# N passed, 0 skipped …, 0 failed`. Every line is `ok`, and none is a SKIP. The lines go preflight, I1 (start through the install), the restart (A15), then A1–A15, G1 and G2. G1 and G2 are the two known gaps, asserted, not skipped: MCP is ccf only, and a grant gets `not_built`. A `not ok` prints the evidence it saw under it.
+**PASS looks like:** every line is `ok`, none is `not ok` and none is a SKIP (`grep -c '^not ok' ~/c25-run-*.tap` prints 0). The lines go preflight, I1 (start through the install), the restart (A15), then A1–A15, G1 and G2. G1 and G2 are the two known gaps, asserted, not skipped: MCP is ccf only, and a grant gets `not_built`. A `not ok` prints the evidence it saw under it.
 
-**Logs:** the TAP file `~/c25-run-<date>.tap`. The last `#` line names the sid, the branch, the worktree and the log directory (the specs and the stop/prompt output). The rest is in the journals: `journalctl -u ccsbx-egress -u ccsbx-model -u ccsbx-hostd --since -2h | grep <sid>`, and `ccsbx events --after 0` for the agent's verbs.
+**Logs:** the TAP file `~/c25-run-<date>.tap`, and `~/c25-logs/<stamp>/` (the specs, the sid, the stop/prompt output). The last `#` line names the sid, the branch and the worktree. The rest is in the journals: `journalctl -u ccsbx-egress -u ccsbx-model -u ccsbx-hostd --since -2h | grep <sid>`, and `ccsbx events --after 0` for the agent's verbs.
 
-**Afterwards:** close the draft PR (`gh pr close <url> --delete-branch`), then `git -C ~/git/kopernici-web worktree remove ~/wt/c25-workday-<stamp>`, and `ccsbx stop <sid>` if it still runs. Send the TAP file to the manager.
+**Afterwards:** close the draft PR (`gh pr close <url> --delete-branch`), then `git -C ~/git/kopernici-web worktree remove ~/wt/c25-workday-<stamp>` and `git -C ~/git/kopernici-web branch -D c25/workday-<stamp>`, and `ccsbx stop <sid>` if it still runs. Send the TAP file to the manager.
 
 ## Undo, in one place
 

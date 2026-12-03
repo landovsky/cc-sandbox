@@ -24,6 +24,7 @@ test: vet
 	tests/fence-cleanup-test.sh
 	tests/e2e-lib-test.sh
 	tests/model-install-test.sh   # the model door installer/unit vs `ccsbx model --help` (FD2)
+	tests/mcp-install-test.sh     # the MCP endpoint installer/unit vs `ccsbx mcp --help` (mcp-layer-path step 1)
 	tests/hp-host-test.sh         # units/hp-host root jobs, stub docker/setpriv
 	tests/install-linux-test.sh   # ~40 s, no root: catches unit/installer flags drifting from the binaries' --help
 

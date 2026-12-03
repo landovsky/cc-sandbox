@@ -1,0 +1,380 @@
+// main.go is `ccsbx mcp`: serve, ls and add. It exists so the endpoint runs as a host service on hp
+// under its own uid (the doors' pattern, decision 2bv6) with every tunable reachable by a flag or a
+// CCSBX_MCP_* variable, and so the registry is read and written by the same code that serves it.
+
+package mcp
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/landovsky/cc-sandbox/internal/door"
+)
+
+// Usage is the `ccsbx mcp` help text.
+const Usage = `ccsbx mcp — the MCP endpoint: one address for every MCP server, a policy check on every tools/call
+(docs/mcp-layer-path.md, docs/mcp-endpoint.md)
+
+Usage:
+  ccsbx mcp serve --listen-local 127.0.0.1:PORT [flags]
+  ccsbx mcp ls  [--registry DIR]
+  ccsbx mcp add NAME --url URL [--registry DIR] [--force]
+  ccsbx mcp <subcommand> --help
+
+serve: a streamable-HTTP reverse proxy at /mcp/<name> for each registered server. A POST body must be
+one JSON-RPC message with no duplicate key (a batch or an ambiguous body is refused, 400). Only
+tools/call, the list/initialize/ping methods and notifications go upstream; any other method is
+refused. Every tools/call is first sent to the decider; anything but an explicit allow becomes a
+JSON-RPC error (-32001 "denied by policy: <reason>") and nothing goes upstream. The body is never
+changed. Upstream 401/403 become 502 (no auth challenge reaches the agent). Each call logs a
+"decision" line (it must be written, or the call is refused) and a "done" line: request_id, principal,
+uid, server, tool, result (ok, tool-error, rpc-error, unknown, cut, upstream-*), bytes_out, bytes_in,
+ms. Argument and result values are never logged.
+
+Callers on --listen-local are the unfenced hp agents: one principal, "hp-host" (D4); the log records
+the caller's uid from /proc/net/tcp.
+
+Flags: (serve; each also CCSBX_MCP_<NAME>, e.g. CCSBX_MCP_LISTEN_LOCAL; not --dev-allow-all)
+  --listen-local IP:PORT  loopback listener for unfenced hp callers (an IP literal)      (required)
+  --local-uids LIST       only these uids may use --listen-local, comma-separated; a caller whose uid
+                          can't be read is then refused                       (default: any uid)
+  --registry DIR          the registry, <DIR>/<name>.json                     (default /etc/ccsbx/mcp)
+  --policy-socket PATH    the policy server's unix socket (POST /v1/decide, /v1/report). Unset: every
+                          tools/call is DENIED (reason no_policy_server)     (default: unset, deny all)
+  --policy-timeout D      a decide slower than this is a deny (policy_unavailable)       (default 2s)
+  --dev-allow-all         allow every tools/call without asking anyone. Development only: flag only
+                          (no env var), refused with --policy-socket, logs "decider":"dev-allow-all"
+  --upstream-timeout D    wait for an upstream's reply headers                           (default 5m)
+  --log FILE              append the JSON lines here too (0600; group/other-readable refused); lines
+                          always go to stderr                                 (default: stderr only)
+
+ls: one line per registry file: NAME, SHAPE, TARGET, or NAME invalid: WHY. Never prints a key.
+  --registry DIR          (default /etc/ccsbx/mcp, or CCSBX_MCP_REGISTRY)
+
+add: write <DIR>/NAME.json (0644, atomically). Refuses to replace an existing file without --force.
+  --url URL               upstream: https://..., or http:// to a loopback IP literal       (required)
+  --registry DIR          (default /etc/ccsbx/mcp, or CCSBX_MCP_REGISTRY)
+  --force                 replace an existing entry
+
+Recipes:
+  try it locally:   ccsbx mcp add demo --url http://127.0.0.1:9000/mcp --registry /tmp/reg
+                    ccsbx mcp serve --listen-local 127.0.0.1:8095 --registry /tmp/reg --dev-allow-all
+                    claude mcp add --transport http demo http://127.0.0.1:8095/mcp/demo
+  what's registered: ccsbx mcp ls
+  who called what:   journalctl -u ccsbx-mcp | grep '"event":"done"'
+  what was denied:   journalctl -u ccsbx-mcp | grep '"result":"denied"'
+  install on hp:     units/mcp-install.sh --help (dry run by default)
+`
+
+func env(name, def string) string {
+	if v := os.Getenv("CCSBX_MCP_" + name); v != "" {
+		return v
+	}
+	return def
+}
+
+func helpAsked(args []string) bool {
+	for _, a := range args {
+		if a == "-h" || a == "--help" || a == "-help" {
+			return true
+		}
+	}
+	return false
+}
+
+// Main is `ccsbx mcp`. It returns the exit code (2 = usage/config error).
+func Main(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || helpAsked(args[:1]) {
+		fmt.Fprint(stdout, Usage)
+		if len(args) == 0 {
+			return 2
+		}
+		return 0
+	}
+	if helpAsked(args[1:]) {
+		fmt.Fprint(stdout, Usage)
+		return 0
+	}
+	switch args[0] {
+	case "serve":
+		return serve(args[1:], stderr)
+	case "ls":
+		return ls(args[1:], stdout, stderr)
+	case "add":
+		return add(args[1:], stdout, stderr)
+	}
+	fmt.Fprintf(stderr, "mcp: unknown subcommand %q (see ccsbx mcp --help)\n", args[0])
+	return 2
+}
+
+func envDur(name string, def time.Duration, bad *[]string) time.Duration {
+	v := os.Getenv("CCSBX_MCP_" + name)
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		*bad = append(*bad, "CCSBX_MCP_"+name+"="+v)
+		return def
+	}
+	return d
+}
+
+// ServeConfig is what serve builds from its flags; exported for tests.
+type ServeConfig struct {
+	ListenLocal     string
+	LocalUIDs       []int
+	Registry        string
+	PolicySocket    string
+	PolicyTimeout   time.Duration
+	DevAllowAll     bool
+	UpstreamTimeout time.Duration
+	LogPath         string
+}
+
+// ParseServe reads serve's flags and environment.
+func ParseServe(args []string, stderr io.Writer) (*ServeConfig, error) {
+	var bad []string
+	c := &ServeConfig{}
+	fs := flag.NewFlagSet("mcp serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&c.ListenLocal, "listen-local", env("LISTEN_LOCAL", ""), "")
+	uids := fs.String("local-uids", env("LOCAL_UIDS", ""), "")
+	fs.StringVar(&c.Registry, "registry", env("REGISTRY", DefaultDir), "")
+	fs.StringVar(&c.PolicySocket, "policy-socket", env("POLICY_SOCKET", ""), "")
+	fs.DurationVar(&c.PolicyTimeout, "policy-timeout", envDur("POLICY_TIMEOUT", 2*time.Second, &bad), "")
+	fs.BoolVar(&c.DevAllowAll, "dev-allow-all", false, "") // deliberately no env var
+	fs.DurationVar(&c.UpstreamTimeout, "upstream-timeout", envDur("UPSTREAM_TIMEOUT", 5*time.Minute, &bad), "")
+	fs.StringVar(&c.LogPath, "log", env("LOG", ""), "")
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	if len(bad) > 0 {
+		return nil, fmt.Errorf("unparsable environment: %s", strings.Join(bad, " "))
+	}
+	if fs.NArg() > 0 {
+		return nil, fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	if *uids != "" {
+		for _, u := range strings.Split(*uids, ",") {
+			n, err := strconv.Atoi(strings.TrimSpace(u))
+			if err != nil || n < 0 {
+				return nil, fmt.Errorf("--local-uids: %q is not a uid", u)
+			}
+			c.LocalUIDs = append(c.LocalUIDs, n)
+		}
+	}
+	if err := loopbackLiteral(c.ListenLocal); err != nil {
+		return nil, fmt.Errorf("--listen-local: %w", err)
+	}
+	if c.DevAllowAll && c.PolicySocket != "" {
+		return nil, errors.New("--dev-allow-all and --policy-socket exclude each other")
+	}
+	if c.PolicyTimeout <= 0 || c.UpstreamTimeout <= 0 {
+		return nil, errors.New("--policy-timeout and --upstream-timeout must be positive")
+	}
+	return c, nil
+}
+
+// Decider is the decider this config selects: deny-all unless told otherwise.
+func (c *ServeConfig) Decider() Decider {
+	switch {
+	case c.DevAllowAll:
+		return AllowAll{}
+	case c.PolicySocket != "":
+		return NewHTTPDecider(c.PolicySocket, c.PolicyTimeout)
+	}
+	return DenyAll{}
+}
+
+func loopbackLiteral(l string) error {
+	h, _, err := net.SplitHostPort(l)
+	if err != nil {
+		return fmt.Errorf("must be IP:PORT, got %q", l)
+	}
+	if !door.IsLoopback(h) {
+		return fmt.Errorf("must be a loopback IP literal, got %q", l)
+	}
+	return nil
+}
+
+// LocalAuth is the --listen-local principal: "hp-host", with the caller's uid when the socket table
+// shows it. With uids set, any other or unknown uid is refused.
+func LocalAuth(uids []int) AuthFunc {
+	return func(r *http.Request, _ []byte) (Principal, int, error) {
+		uid := -1
+		client, err1 := netip.ParseAddrPort(r.RemoteAddr)
+		la, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+		if err1 == nil && la != nil {
+			if server, err := netip.ParseAddrPort(la.String()); err == nil {
+				if !client.Addr().Unmap().IsLoopback() {
+					return Principal{}, http.StatusForbidden, errors.New("not a loopback caller")
+				}
+				uid = PeerUID(client, server)
+			}
+		}
+		if len(uids) > 0 {
+			ok := false
+			for _, u := range uids {
+				ok = ok || (uid >= 0 && u == uid)
+			}
+			if !ok {
+				return Principal{}, http.StatusForbidden, fmt.Errorf("uid %d is not in --local-uids", uid)
+			}
+		}
+		return Principal{Kind: "hp-host", UID: uid}, 0, nil
+	}
+}
+
+func serve(args []string, stderr io.Writer) int {
+	c, err := ParseServe(args, stderr)
+	if err != nil {
+		if !errors.Is(err, flag.ErrHelp) {
+			fmt.Fprintln(stderr, "mcp:", err)
+		}
+		return 2
+	}
+	logf := func(f string, a ...any) { fmt.Fprintf(stderr, f+"\n", a...) }
+	lg := &door.Logger{W: []io.Writer{stderr}}
+	if c.LogPath != "" {
+		f, err := door.OpenLogFile(c.LogPath)
+		if err != nil {
+			fmt.Fprintln(stderr, "mcp:", err)
+			return 2
+		}
+		defer f.Close()
+		lg.W = append(lg.W, f)
+	}
+	if _, err := os.Stat(c.Registry); err != nil {
+		logf("mcp: WARNING registry %s: %v (every server is 'not registered' until it exists)", c.Registry, err)
+	}
+	dec := c.Decider()
+	if c.DevAllowAll {
+		logf("mcp: WARNING --dev-allow-all: every tools/call is allowed without a policy check")
+	} else if c.PolicySocket == "" {
+		logf("mcp: no --policy-socket: every tools/call is denied (no_policy_server)")
+	}
+	tr := DefaultTransport()
+	tr.ResponseHeaderTimeout = c.UpstreamTimeout
+	ep := &Endpoint{Reg: Registry{Dir: c.Registry}, Decider: dec, Log: lg, Auth: LocalAuth(c.LocalUIDs), Transport: tr, Logf: logf}
+	ln, err := net.Listen("tcp", c.ListenLocal)
+	if err != nil {
+		fmt.Fprintln(stderr, "mcp:", err)
+		return 1
+	}
+	srv := &http.Server{Handler: ep, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	served := make(chan error, 1)
+	logf("mcp: endpoint on %s (registry %s, decider %s)", c.ListenLocal, c.Registry, dec.Name())
+	go func() { served <- srv.Serve(ln) }()
+	select {
+	case err := <-served:
+		fmt.Fprintln(stderr, "mcp:", err)
+		return 1
+	case <-ctx.Done():
+	}
+	sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	srv.Shutdown(sctx)
+	return 0
+}
+
+func ls(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("mcp ls", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("registry", env("REGISTRY", DefaultDir), "")
+	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
+		return 2
+	}
+	reg := Registry{Dir: *dir}
+	names, err := reg.Names()
+	if err != nil {
+		fmt.Fprintln(stderr, "mcp:", err)
+		return 1
+	}
+	rc := 0
+	for _, n := range names {
+		s, err := reg.Get(n)
+		if err != nil {
+			fmt.Fprintf(stdout, "%s\tinvalid: %v\n", n, err)
+			rc = 1
+			continue
+		}
+		fmt.Fprintf(stdout, "%s\t%s\t%s\n", s.Name, s.Shape(), s.Target())
+	}
+	return rc
+}
+
+func add(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		fmt.Fprintln(stderr, "mcp add: NAME first (see ccsbx mcp --help)")
+		return 2
+	}
+	name := args[0]
+	fs := flag.NewFlagSet("mcp add", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("registry", env("REGISTRY", DefaultDir), "")
+	u := fs.String("url", "", "")
+	force := fs.Bool("force", false, "")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintln(stderr, "mcp add: unexpected arguments:", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	s := &Server{Name: name, URL: *u}
+	if err := s.Validate(); err != nil {
+		fmt.Fprintln(stderr, "mcp add:", err)
+		return 2
+	}
+	if err := WriteServer(*dir, s, *force); err != nil {
+		fmt.Fprintln(stderr, "mcp add:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "registered %s (%s %s) in %s\n", s.Name, s.Shape(), s.Target(), *dir)
+	return 0
+}
+
+// WriteServer writes <dir>/<name>.json atomically, 0644.
+func WriteServer(dir string, s *Server, force bool) error {
+	p := filepath.Join(dir, s.Name+".json")
+	if _, err := os.Lstat(p); err == nil && !force {
+		return fmt.Errorf("%s exists (use --force to replace it)", p)
+	}
+	b, err := s.marshal()
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+s.Name+".*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), p)
+}

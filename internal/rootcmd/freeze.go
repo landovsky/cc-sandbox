@@ -248,17 +248,22 @@ func (e *env) freezeCmd() *cli.Command {
 // same systemd-run that just failed, so instead: with no commit running (the commit lock is free),
 // unpausing is safe, and the fence is thawed and the marker cleared; with a commit running, unpausing
 // would race it, so the pause stays and the earlier marker is put back for the commit's own thaw.
-// Called with the marker lock held.
+// Known limit of that branch: the earlier freeze has lost its watchdog, so --max no longer bounds it; if
+// the committer dies without thawing, the fence stays paused until a plain thaw (hostd's ThawLive at its
+// next start does one). Called with the marker lock held.
 func (e *env) unarmed(b Backend, rec *start.Record, sid string, spawnErr error, oldNonce string, oldGen int, oldUntil time.Time) error {
+	// the new nonce was never armed: put the earlier freeze's marker back (a plain thaw then also thaws
+	// its generation), or none
+	restore := func() {
+		if oldNonce == "" {
+			os.Remove(filepath.Join(e.freezeDir(), sid))
+		} else if werr := e.writeMarker(sid, oldNonce, oldGen, oldUntil); werr != nil {
+			e.logf("freeze %s: restoring the earlier marker: %v", sid, werr)
+		}
+	}
 	lf, err := e.commitLock(sid)
 	if err != nil {
-		if oldNonce != "" {
-			if werr := e.writeMarker(sid, oldNonce, oldGen, oldUntil); werr != nil {
-				e.logf("freeze %s: restoring the earlier marker: %v", sid, werr)
-			}
-		} else {
-			os.Remove(filepath.Join(e.freezeDir(), sid))
-		}
+		restore()
 		return fmt.Errorf("the thaw watchdog did not start (%v); nothing new was frozen, and a commit in progress keeps its freeze until its own thaw", spawnErr)
 	}
 	defer lf.Close()
@@ -268,7 +273,8 @@ func (e *env) unarmed(b Backend, rec *start.Record, sid string, spawnErr error, 
 	}
 	for _, g := range gens {
 		if err := b.Thaw(backend.Spec{Sid: rec.Sid, Gen: g}); err != nil {
-			return fmt.Errorf("the thaw watchdog did not start (%v), and thawing an earlier freeze failed: %v", spawnErr, err)
+			restore()
+			return fmt.Errorf("the thaw watchdog did not start (%v), and thawing an earlier freeze failed (run a plain thaw): %v", spawnErr, err)
 		}
 	}
 	os.Remove(filepath.Join(e.freezeDir(), sid))

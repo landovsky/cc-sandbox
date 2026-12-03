@@ -24,7 +24,7 @@ import (
 
 // Verbs is every verb there is. The config's `verbs` lists the ones that are on (and `status = "off"`
 // turns that one off by itself); nothing outside this list can be switched on.
-var Verbs = []string{"run", "stop", "renew", "gc", "attach", "exec-token", "status", "pod-create", "pod-load", "pod-stop", "pod-status", "relay-mint", "worktree-check", "freeze", "thaw"}
+var Verbs = []string{"run", "stop", "renew", "gc", "attach", "exec-token", "status", "pod-create", "pod-load", "pod-stop", "pod-status", "relay-mint", "worktree-check", "freeze", "thaw", "git-commit", "git-push", "git-pr"}
 
 // Config is the policy. TrustedUID is who must own the files root believes; it is 0 in production
 // and is never read from the file.
@@ -74,8 +74,12 @@ type Config struct {
 	DockerTokenHours   int      // lifetime of a docker session's token (1..12)
 	DockerAudiences    []string // the token's audiences
 	DockerSignerSocket string   // the signer's hostd socket, which root (--allow-root) may ask too
-	MinUID             int      // a session record must belong to a uid at least this large (never root or a system user)
-	TrustedUID         int
+	// the git verbs (FD3, SOLO-ONLY): GitCreds "token" (default: GitTokenFile, a scoped GitHub token,
+	// required) or "owner" (the owner's own git/gh configuration; only when written explicitly)
+	GitCreds, GitTokenFile string
+	Git, Gh                string // absolute, root-owned binaries; Gh "" turns git-pr off
+	MinUID                 int    // a session record must belong to a uid at least this large (never root or a system user)
+	TrustedUID             int
 }
 
 // DefaultConfigPath is where the installer puts the file.
@@ -92,6 +96,7 @@ func Defaults() Config {
 		K8sAudiences: []string{"ccsbx-model", "ccsbx-egress"}, SignerSocket: "/run/ccsbx-signer/launch.sock",
 		// fwd routes /<door>/<path>: the model route is the "model" door, so the base URL carries /model
 		ServiceUser: "ccsbx", BaseURL: "http://fwd:8080/model", MinUID: 1000,
+		GitCreds: "token", GitTokenFile: "/etc/ccsbx/github-token", Git: "/usr/bin/git", Gh: "/usr/bin/gh",
 		DockerDoorsNet: "ccsbx-doors", DockerDoorsSubnet: "172.31.250.0/24", DockerTokenHours: 12,
 		DockerAudiences: []string{"ccsbx-model", "ccsbx-egress"}, DockerSignerSocket: "/run/ccsbx-signer/sign.sock",
 	}
@@ -104,6 +109,7 @@ var configKeys = map[string]bool{
 	"k8s_machine": true, "revoke_doors": true, "k8s_hub_url": true, "k8s_doors": true, "hub_url": true, "hub_secret": true, "hub_user": true, "term_user": true, "signer_user": true, "k8s_ready_seconds": true, "k8s_side_image": true, "k8s_cpu": true, "k8s_ephemeral_mb": true, "k8s_worktree_mb": true,
 	"k8s_token_hours": true, "k8s_audiences": true, "signer_socket": true,
 	"docker_doors": true, "docker_fwd_image": true, "docker_doors_net": true, "docker_doors_subnet": true, "docker_token_hours": true, "docker_audiences": true, "docker_signer_socket": true,
+	"git_creds": true, "git_token_file": true, "git": true, "gh": true,
 }
 
 // LoadConfig reads and validates the file. The file and its directory must be owned by trustedUID
@@ -166,10 +172,14 @@ func LoadConfig(path string, trustedUID int) (*Config, error) {
 	}
 	for k, dst := range map[string]*string{"state_dir": &c.StateDir, "run_dir": &c.RunDir, "docker": &c.Docker, "tmux": &c.Tmux,
 		"tmux_socket": &c.TmuxSocket, "pins_file": &c.PinsFile, "seccomp_profile": &c.SeccompFile, "service_user": &c.ServiceUser, "kubectl": &c.Kubectl, "kubeconfig": &c.Kubeconfig, "k8s_conn": &c.K8sConn, "launch_user": &c.LaunchUser, "k8s_namespace": &c.K8sNamespace, "k8s_machine": &c.K8sMachine, "k8s_hub_url": &c.K8sHubURL, "hub_url": &c.HubURL, "hub_secret": &c.HubSecret, "hub_user": &c.HubUser, "term_user": &c.TermUser, "signer_user": &c.SignerUser, "k8s_side_image": &c.K8sSideImage, "signer_socket": &c.SignerSocket, "machine": &c.Machine, "base_url": &c.BaseURL, "fetch_url": &c.FetchURL,
-		"docker_fwd_image": &c.DockerFwdImage, "docker_doors_net": &c.DockerDoorsNet, "docker_doors_subnet": &c.DockerDoorsSubnet, "docker_signer_socket": &c.DockerSignerSocket} {
+		"docker_fwd_image": &c.DockerFwdImage, "docker_doors_net": &c.DockerDoorsNet, "docker_doors_subnet": &c.DockerDoorsSubnet, "docker_signer_socket": &c.DockerSignerSocket,
+		"git_creds": &c.GitCreds, "git_token_file": &c.GitTokenFile, "git": &c.Git, "gh": &c.Gh} {
 		if err := str(k, dst); err != nil {
 			return nil, err
 		}
+	}
+	if c.GitCreds != "token" && c.GitCreds != "owner" {
+		return nil, fmt.Errorf("config %s: git_creds must be \"token\" or \"owner\"", path)
 	}
 	if v, ok := top["status"]; ok {
 		sv, _ := v.(string)
@@ -342,6 +352,10 @@ func (c *Config) Enabled(v string) bool {
 		// listed; otherwise it is on wherever stop is, so a config written before the verb existed
 		// (the installer's explicit list) keeps working.
 		return !c.StatusOff && (c.enabled("status") || c.enabled("stop"))
+	}
+	if v == "git-commit" || v == "git-push" || v == "git-pr" {
+		// they act with a credential: on only when listed (the installer lists them)
+		return c.enabled(v)
 	}
 	if v == "freeze" || v == "thaw" {
 		// the host-commit freeze (FD3): on wherever stop is (removing the container is more than

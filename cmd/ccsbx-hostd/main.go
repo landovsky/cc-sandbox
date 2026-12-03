@@ -140,7 +140,8 @@ func app() *cli.App {
 				f.String("ccsbx-bin", "", "the ccsbx binary a replaced session's pane runs (default: ccsbx next to this binary)")
 				f.String("image", "ccsbx-fence:dev", "fence image, passed to the pane of a replaced session")
 				f.Bool("git", true, "answer the fence's git.commit / git.push / git.pr requests (FD3, SOLO-ONLY: the host pushes and opens the PR as the OWNER; the company path is the egress door with GitHub App tokens). false: they answer not_built")
-				f.String("git-token-file", "", "GitHub token for git.push and git.pr (fine-grained PAT, Contents RW + Pull requests RW on the session repos; root:ccsbx 0440, not readable by others), read on every use and given to git/gh only as environment. Empty: the owner's own git and gh config (direct mode, hostd runs as the owner)")
+				f.String("git-creds", "token", "direct mode: the credential of git.push / git.pr: token (--git-token-file, the owner's own git/gh config ignored) or owner (hostd's own user's git/gh config; only when written). Helper mode: ccsbx-root's git_creds decides, this flag does not apply")
+				f.String("git-token-file", "", "direct mode, --git-creds token: a scoped GitHub token (fine-grained PAT, Contents RW + Pull requests RW on the session repos; mode 0400/0600, no group or other access), read on every use and given to git/gh only as environment. Unset: push and PR fail no_credential")
 				f.String("gh", "", "gh binary for git.pr (absolute; default: gh found on PATH once at startup). Not found: git.pr answers not_built")
 				f.Bool("git-pr-draft", false, "open every PR as a draft (the fence may ask for a draft, never for less)")
 				f.String("git-author", "", "commit author/committer name of host commits (default ccsbx)")
@@ -633,11 +634,32 @@ func gitService(get func(string) string, num func(string) int, d *start.Daemon, 
 	if recs, err := d.Records(); err == nil {
 		gitship.ThawLive(fz, recs, logf) // a daemon that died mid-commit must not leave a fence frozen
 	}
+	cfg := gitship.Config{Records: d, RunRoot: runRoot, Freezer: fz,
+		Draft:          get("git-pr-draft") == "true",
+		CommitsPerHour: num("git-commits-per-hour"), PushesPerHour: num("git-pushes-per-hour"),
+		PRsPerHour: num("git-prs-per-hour"), PRsPerSession: num("git-prs-per-session"), FreezeMax: fmax,
+		Ops: gitship.Ops{Gh: gh, Author: get("git-author"), Email: get("git-email"), Timeout: to, Logf: logf}}
+	if mode == "helper" {
+		// hostd (the service user) cannot reach the owner's gitdir: root does the git work as the owner,
+		// with the credential ITS config names (git_creds / git_token_file); the --git-creds,
+		// --git-token-file and --gh flags do not apply
+		cfg.Root = gitship.HelperGit{Logf: logf}
+		return gitship.New(cfg)
+	}
+	switch get("git-creds") {
+	case "owner":
+		// direct mode only, and only when asked for: hostd's own user's git/gh configuration
+	default:
+		if get("git-token-file") == "" {
+			logf("--git-creds is token but --git-token-file is not set: a fence's git.push and git.pr will fail no_credential (set it, or --git-creds owner)")
+			cfg.Ops.TokenFile = "/nonexistent/ccsbx-github-token"
+		} else {
+			cfg.Ops.TokenFile = get("git-token-file")
+		}
+		cfg.OwnerEnv = []string{} // never the owner's own config in token mode
+	}
 	if gh == "" {
 		logf("gh is not found (--gh): a fence's git.pr is answered not_built")
 	}
-	return gitship.New(gitship.Config{Records: d, RunRoot: runRoot, Freezer: fz, Gh: gh, TokenFile: get("git-token-file"),
-		Author: get("git-author"), Email: get("git-email"), Draft: get("git-pr-draft") == "true",
-		CommitsPerHour: num("git-commits-per-hour"), PushesPerHour: num("git-pushes-per-hour"),
-		PRsPerHour: num("git-prs-per-hour"), PRsPerSession: num("git-prs-per-session"), Timeout: to, FreezeMax: fmax, Logf: logf})
+	return gitship.New(cfg)
 }

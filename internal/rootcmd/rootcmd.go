@@ -45,6 +45,7 @@ type Backend interface {
 	// Freeze pauses the generation's container (verified); Thaw unpauses it, idempotent.
 	Freeze(s backend.Spec) error
 	Thaw(s backend.Spec) error
+	Frozen(s backend.Spec) (bool, error)
 	Orphans(runDir, sessionsDir string) ([]backend.Orphan, error)
 	Reap(runDir string, o []backend.Orphan) error
 }
@@ -83,6 +84,8 @@ type Deps struct {
 	Strip   func(root *os.File, owner int, logf func(string, ...any)) (int, error)
 	Mounter Mounter
 	HomeOf  func(uid int) (string, error)
+	// OwnerGid is a user's primary gid (the git verbs drop to the session's owner).
+	OwnerGid func(uid int) (int, error)
 	// LivePodUID reads the UID of a session's pod from the API server (called after the drop to the
 	// launch user, who alone can read the launcher token).
 	LivePodUID func(conn *k8s.ConnConfig, namespace, sid string, gen int) (string, error)
@@ -121,10 +124,13 @@ type Deps struct {
 func App(cfg *Config, d *Deps, getenv func(string) string) *cli.App {
 	e := &env{cfg: cfg, d: d}
 	return &cli.App{
-		Name: "ccsbx-root", Summary: "the fixed-verb root door for the fence (U0): run stop renew gc attach exec-token pod-create pod-load pod-stop pod-status relay-mint worktree-check freeze thaw",
+		Name: "ccsbx-root", Summary: "the fixed-verb root door for the fence (U0): run stop renew gc attach exec-token pod-create pod-load pod-stop pod-status relay-mint worktree-check freeze thaw git-commit git-push git-pr",
 		Version: "dev", Getenv: getenv, EnvPrefix: "CCSBX_ROOT_",
 		Cmds: []*cli.Command{
 			e.runCmd(), e.stopCmd(), e.gcCmd(), e.attachCmd(), e.statusCmd(), e.relayMintCmd(), e.worktreeCheckCmd(), e.attachExecCmd(), e.podCreateCmd(), e.podLoadCmd(), e.podStopCmd(), e.podStatusCmd(), e.freezeCmd(), e.thawCmd(),
+			e.gitCmd("git-commit", "commit a frozen session's worktree as its owner (hooks off, host trailers)"),
+			e.gitCmd("git-push", "push a session's own branch as its owner (never main/base/default, never forced)"),
+			e.gitCmd("git-pr", "open a PR from a session's own branch as its owner"),
 			e.notWired("renew", "renew the machine's credentials (needs the signer, U0b)"),
 			e.notWired("exec-token", "mint an exec token for one session (needs the signer, U0b)"),
 		},
@@ -249,7 +255,7 @@ func Real(getenv func(string) string) *Deps {
 		Euid: os.Geteuid(), Getenv: getenv, LookupUser: lookupUser,
 		NewBackend: func(docker string, m Mounter) Backend { return &dockerBackend{docker: docker, mounter: m} },
 		DropPrivs:  dropPrivs, Exec: syscall.Exec, Stdin: os.Stdin,
-		OpenDir: OpenDir, Mounter: RealMounter(), HomeOf: homeOf, Strip: backend.StripSetid, SameMountNS: sameMountNS, LivePodUID: livePodUID, NewPod: realPod, Mint: realMint, MintFwd: realMintFwd, RevokeToken: realRevokeToken, Sleep: time.Sleep, Now: time.Now, HubListeners: procListeners, LocalAddrs: localAddrs, SelfPath: selfPath, Spawn: spawnWatchdog, AttachSession: realAttachSession,
+		OpenDir: OpenDir, Mounter: RealMounter(), HomeOf: homeOf, Strip: backend.StripSetid, SameMountNS: sameMountNS, LivePodUID: livePodUID, NewPod: realPod, Mint: realMint, MintFwd: realMintFwd, RevokeToken: realRevokeToken, Sleep: time.Sleep, Now: time.Now, HubListeners: procListeners, LocalAddrs: localAddrs, SelfPath: selfPath, Spawn: spawnWatchdog, OwnerGid: ownerGid, AttachSession: realAttachSession,
 	}
 }
 
@@ -259,6 +265,18 @@ func homeOf(uid int) (string, error) {
 		return "", err
 	}
 	return u.HomeDir, nil
+}
+
+func ownerGid(uid int) (int, error) {
+	u, err := user.LookupId(strconv.Itoa(uid))
+	if err != nil {
+		return 0, err
+	}
+	gid, err := strconv.Atoi(u.Gid)
+	if err != nil || gid <= 0 {
+		return 0, fmt.Errorf("uid %d has gid %q", uid, u.Gid)
+	}
+	return gid, nil
 }
 
 func lookupUser(name string) (int, int, error) {

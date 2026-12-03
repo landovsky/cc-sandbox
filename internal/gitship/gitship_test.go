@@ -333,7 +333,9 @@ func TestPushNeverWritesTheDefaultBranch(t *testing.T) {
 				git(t, f.dir, "--git-dir="+f.remote, "branch", c.def, "main")
 				git(t, f.dir, "--git-dir="+f.remote, "symbolic-ref", "HEAD", "refs/heads/"+c.def)
 			}
-			f.rec.Spec.Workdir.Branch, f.rec.Spec.Workdir.Base = c.branch, c.base
+			// the session's branch is its gitdir's HEAD (the host made the worktree on it)
+			git(t, f.dir, "--git-dir="+f.gitdir, "symbolic-ref", "HEAD", "refs/heads/"+c.branch)
+			f.rec.Spec.Workdir.Base = c.base
 			f.save()
 			before := remoteRef(t, f, "refs/heads/"+c.branch)
 			if r := f.do("p", `{"type":"git.push"}`); code(r) != "protected_branch" {
@@ -435,6 +437,22 @@ func TestTheTokenHelperAnswersOnlyGitHub(t *testing.T) {
 	}
 }
 
+// context (root review M2): records are hostd's; one naming a branch other than the worktree's own
+// HEAD is refused, so a forged record cannot publish another branch of the owner's.
+func TestPushRefusesARecordNamingAnotherBranch(t *testing.T) {
+	f := setup(t)
+	commitSomething(t, f)
+	git(t, f.repo, "branch", "wip-private", "main")
+	f.rec.Spec.Workdir.Branch = "wip-private"
+	f.save()
+	if r := f.do("p", `{"type":"git.push"}`); code(r) != "branch_mismatch" {
+		t.Fatalf("want branch_mismatch: %+v", r)
+	}
+	if remoteRef(t, f, "refs/heads/wip-private") != "" || remoteRef(t, f, "refs/heads/feature") != "" {
+		t.Fatal("something was pushed")
+	}
+}
+
 // --- pr ------------------------------------------------------------------------------------------
 
 func fakeGh(t *testing.T, f *fx) (bin, log string) {
@@ -520,7 +538,7 @@ func TestTokenReachesGhOnlyAsEnvironment(t *testing.T) {
 	// with a token there is no owner config, so the default-branch lookup would need the real
 	// GitHub: the repository is given as repo() would derive it, and gh is called directly
 	ri := &repoInfo{owner: "acme", name: "widget", branch: "feature", base: "main"}
-	r := f.svc.prWith(hostd.Request{Sid: sid, Gen: 1}, &f.rec, ri, "t", "b", false)
+	r := f.svc.cfg.Ops.prWith(&f.rec, ri, "t", "b", false)
 	if r.Status != "ok" {
 		t.Fatalf("pr: %+v", r)
 	}
@@ -532,7 +550,7 @@ func TestTokenReachesGhOnlyAsEnvironment(t *testing.T) {
 		t.Fatal("the token is in the reply")
 	}
 	os.Chmod(tok, 0o644)
-	if r := f.svc.prWith(hostd.Request{Sid: sid, Gen: 1}, &f.rec, ri, "t", "b", false); code(r) != "no_credential" {
+	if r := f.svc.cfg.Ops.prWith(&f.rec, ri, "t", "b", false); code(r) != "no_credential" {
 		t.Fatalf("a world-readable token file must not be used: %+v", r)
 	}
 }
@@ -605,5 +623,45 @@ func TestNoGitRunsPastTheFreezeWindow(t *testing.T) {
 	}
 	if git(t, f.wt, "rev-parse", "HEAD") != before || f.frz.frozen {
 		t.Fatal("committed past the window, or left frozen")
+	}
+}
+
+// context: helper mode — hostd (the service user) hands the work to ccsbx-root: freeze, git-commit
+// with the text on stdin (never argv), thaw; only fixed keys of root's answer reach the fence.
+func TestHelperModeCommitsThroughRootBetweenFreezeAndThaw(t *testing.T) {
+	f := setup(t)
+	log := filepath.Join(f.dir, "sudo.log")
+	sudo := filepath.Join(f.dir, "bin", "sudo")
+	os.MkdirAll(filepath.Dir(sudo), 0o755)
+	os.WriteFile(sudo, []byte(`#!/bin/sh
+{ printf 'ARGS<%s>\n' "$*"; printf 'STDIN<'; cat; printf '>\n'; } >> `+log+`
+echo '{"rid":"","id":"","status":"ok","result":{"sha":"abc","secret":"x"}}'
+`), 0o755)
+	f.reset(func(c *Config) { c.Root = HelperGit{Sudo: sudo, RootBin: "/usr/local/sbin/ccsbx-root"} })
+	r := f.do("c1", `{"type":"git.commit","message":"$(rm -rf /) --amend"}`)
+	if r.Status != "ok" || field(r, "sha") != "abc" || field(r, "secret") != "" {
+		t.Fatalf("reply: %+v", r)
+	}
+	out, _ := os.ReadFile(log)
+	if !strings.Contains(string(out), "ARGS<-n /usr/local/sbin/ccsbx-root git-commit -- "+sid+">") ||
+		!strings.Contains(string(out), `"message":"$(rm -rf /) --amend"`) {
+		t.Fatalf("root call: %s", out)
+	}
+	if got := strings.Join(f.frz.calls, ","); got != "freeze "+sid+" g1,thaw "+sid+" g1" {
+		t.Fatalf("root's commit must sit between freeze and thaw: %s", got)
+	}
+}
+
+// context: 3trd — in direct mode too, a push without a configured token is refused no_credential;
+// the owner's own git config (which would push with his full credentials) is not used by default.
+func TestDirectModeWithoutATokenIsNoCredential(t *testing.T) {
+	f := setup(t)
+	commitSomething(t, f)
+	f.reset(func(c *Config) { c.TokenFile = filepath.Join(f.dir, "missing-token") })
+	if r := f.do("p", `{"type":"git.push"}`); code(r) != "no_credential" {
+		t.Fatalf("want no_credential: %+v", r)
+	}
+	if remoteRef(t, f, "refs/heads/feature") != "" {
+		t.Fatal("pushed without the configured credential")
 	}
 }

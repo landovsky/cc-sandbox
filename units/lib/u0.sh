@@ -32,7 +32,13 @@ hub_secret = \"/etc/ccsbx/hub-admin.secret\"
 # written by install-linux.sh (U0). Root-owned: tomas can't widen it. Edit with sudoedit.
 allowed_roots = [${ALLOWED_ROOTS_TOML}]
 machine = "${MACHINE}"
-verbs = ["run", "stop", "status", "renew", "gc", "attach", "exec-token", "pod-create", "pod-load", "pod-stop", "pod-status", "relay-mint", "worktree-check", "freeze", "thaw"]
+verbs = ["run", "stop", "status", "renew", "gc", "attach", "exec-token", "pod-create", "pod-load", "pod-stop", "pod-status", "relay-mint", "worktree-check", "freeze", "thaw", "git-commit", "git-push", "git-pr"]
+# hostd's git work as the session owner (FD3, SOLO-ONLY). The credential is a scoped GitHub token
+# (fine-grained PAT: the session repos only, Contents RW + Pull requests RW), root-owned, 0400:
+# git_creds = "owner" (the owner's own git/gh config) only if written here on purpose.
+git_creds = "token"
+git_token_file = "/etc/ccsbx/github-token"
+gh = "/usr/bin/gh"
 # pod sessions (F2w) and the relay (M2b). Three users, none able to do another's job.
 launch_user = "ccsbx-launch"
 term_user = "ccsbx-term"

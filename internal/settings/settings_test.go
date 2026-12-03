@@ -148,9 +148,14 @@ func TestWebRouteKeepsTheModelAndReachesEveryTool(t *testing.T) {
 	t.Run("the model route's host is exempt from the proxy in both spellings, so the model call goes straight to fwd", func(t *testing.T) {
 		for _, k := range []string{"NO_PROXY", "no_proxy"} {
 			v, _ := env[k].(string)
-			if !slices.Contains(strings.Split(v, ","), "fwd") {
-				t.Errorf("env %s = %q, want it to list fwd", k, v)
+			for _, h := range []string{"fwd", "localhost", "127.0.0.1"} {
+				if !slices.Contains(strings.Split(v, ","), h) {
+					t.Errorf("env %s = %q, want it to list %s", k, v, h)
+				}
 			}
+		}
+		if env["NO_PROXY"] != env["no_proxy"] {
+			t.Errorf("NO_PROXY %v and no_proxy %v differ: a tool reading the other spelling would proxy differently", env["NO_PROXY"], env["no_proxy"])
 		}
 	})
 	t.Run("http_proxy is the fetch route too, in both spellings, so Ruby's HTTPS (bundler, gem) goes out by the web route", func(t *testing.T) {
@@ -165,8 +170,12 @@ func TestWebRouteKeepsTheModelAndReachesEveryTool(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(string(r.Settings), `"NO_PROXY": "model-door,`) {
-			t.Error("NO_PROXY does not name the model route's host")
+		var got map[string]any
+		if err := json.Unmarshal(r.Settings, &got); err != nil {
+			t.Fatal(err)
+		}
+		if v, _ := got["env"].(map[string]any)["NO_PROXY"].(string); !slices.Contains(strings.Split(v, ","), "model-door") {
+			t.Errorf("NO_PROXY = %q, want it to name the model route's host model-door", v)
 		}
 	})
 }

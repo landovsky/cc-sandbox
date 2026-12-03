@@ -332,8 +332,8 @@ t "signer: every flag in the unit's ExecStart is a flag ccsbx-signer has ($ssrc)
 d="$(fx sg)"; ins "$d" install --yes --machine hp-ubuntu >/dev/null 2>&1; sc="$d/rec/cmds"
 t "signer: the scope is written BY THE SIGNER (--write-scope, as ccsbx-keys); the CLI never reads machine.key" bash -c 'l="$(grep -- "--write-scope" "$1")"; grep -q "runuser -u ccsbx-keys" <<<"$l" && grep -q -- "--owners tomas" <<<"$l" && grep -q -- "--machines hp-ubuntu" <<<"$l" && ! grep -q "token pubkey\|--key-file" "$1"' _ "$sc"
 t "signer: --write-scope's flags are flags ccsbx-signer has ($ssrc)" bash -c 'for f in keys write-scope owners machines pairs init; do grep -qE "(^|[[:space:]])-{1,2}$f([[:space:]]|\$)" "$1" || { echo "no --$f"; exit 1; }; done' _ "$shelp"
-t "signer: the pairs come from each profile's OWN billings (dev-default api|stub, e2e-default stub), not a product" bash -c 'grep -- "--write-scope" "$1" | grep -q -- "--pairs dev-default:api\\|stub,e2e-default:stub"' _ "$sc"
-t "signer: no subscription anywhere in the scope until a profile allows it" bash -c '! grep -- "--write-scope" "$1" | grep -q subscription' _ "$sc"
+t "signer: the pairs come from each profile's OWN billings (dev-default api|subscription|stub, e2e-default stub), not a product" bash -c 'grep -- "--write-scope" "$1" | grep -qF -- "--pairs dev-default:api\|subscription\|stub\,e2e-default:stub"' _ "$sc"
+t "signer: subscription is in the scope only for dev-default (FD2), never for an e2e profile" bash -c 'l="$(grep -- "--write-scope" "$1")"; [ "$(grep -o subscription <<<"$l" | wc -l)" -eq 1 ] && grep -qF "dev-default:api\|subscription\|stub" <<<"$l" && ! grep -q "e2e-default:[^ ,]*subscription" <<<"$l"' _ "$sc"
 t "signer: the scope exists BEFORE the signer socket is enabled (else the service exits 2)" bash -c 'a="$(grep -n -- "--write-scope" "$1" | head -1 | cut -d: -f1)"; b="$(grep -n "enable --now ccsbx-signer.socket" "$1" | cut -d: -f1)"; [ -n "$a" ] && [ "$a" -lt "$b" ]' _ "$sc"
 t "signer: the machine key is made (--init) before the scope is written" bash -c 'a="$(grep -n -- "ccsbx-signer --keys /var/lib/ccsbx-keys --init" "$1" | head -1 | cut -d: -f1)"; b="$(grep -n -- "--write-scope" "$1" | head -1 | cut -d: -f1)"; [ -n "$a" ] && [ "$a" -lt "$b" ]' _ "$sc"
 t "signer: the unit has the reviewer's hardening (LimitCORE, ProtectProc, RestrictSUIDSGID, PrivateNetwork)" bash -c 'for k in LimitCORE=0 ProtectProc=invisible RestrictSUIDSGID=yes PrivateNetwork=yes; do grep -q "^$k" "$1" || exit 1; done' _ "$sig"
@@ -344,7 +344,7 @@ for bad_arg in "--pairs|bad prof" "--pairs|dev:subscription,x" "--machine|Bad_Ho
   d="$(fx sgbad)"; ins "$d" install --yes "${bad_arg%%|*}" "${bad_arg#*|}" >/dev/null 2>"$d/err"; rc=$?
   t "signer: ${bad_arg%%|*} '${bad_arg#*|}' is refused (exit 3), nothing changed" bash -c '[ '"$rc"' -eq 3 ] && [ ! -s "$1" ]' _ "$d/rec/cmds"
 done
-t "signer: plan prints the scope it will write" bash -c 'grep -q "signer scope:    owners=tomas machines=hp-ubuntu,future-two pairs=dev-default:api|stub,e2e-default:stub" <<<"$1"' _ "$(CCSBX_OWNER=tomas CCSBX_HUB_SECRET_FROM=/etc/hostname "$inst" plan --machine hp-ubuntu 2>&1)"
+t "signer: plan prints the scope it will write" bash -c 'grep -q "signer scope:    owners=tomas machines=hp-ubuntu,future-two pairs=dev-default:api|subscription|stub,e2e-default:stub" <<<"$1"' _ "$(CCSBX_OWNER=tomas CCSBX_HUB_SECRET_FROM=/etc/hostname "$inst" plan --machine hp-ubuntu 2>&1)"
 # check asks the signer to sign one in-scope claim (a stub signer on a unix socket in the fake root)
 d="$(fx sgchk)"; mkdir -p "$d/root/run/ccsbx-signer"
 cat > "$tmp/fake-signer.py" <<'PY'

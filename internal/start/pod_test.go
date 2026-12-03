@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/landovsky/cc-sandbox/internal/profile"
 	"os"
 	"path/filepath"
 	"strings"
@@ -163,15 +164,34 @@ func TestPodStart(t *testing.T) {
 			"a host workdir": func(s *LaunchSpec) {
 				s.Workdir = Workdir{Path: filepath.Join(curRoot, "wt"), Repo: "landovsky/cc-sandbox"}
 			},
-			"no repo":                    func(s *LaunchSpec) { s.Workdir = Workdir{} },
-			"a resume":                   func(s *LaunchSpec) { s.Resume = &Resume{Sid: "s0abcdefgh"} },
-			"a profile not approved":     func(s *LaunchSpec) { s.Profile = "e2e-default" },
-			"no billing":                 func(s *LaunchSpec) { s.Billing = "" },
-			"a billing the profile bars": func(s *LaunchSpec) { s.Billing = "subscription" },
+			"no repo":                func(s *LaunchSpec) { s.Workdir = Workdir{} },
+			"a resume":               func(s *LaunchSpec) { s.Resume = &Resume{Sid: "s0abcdefgh"} },
+			"a profile not approved": func(s *LaunchSpec) { s.Profile = "e2e-default" },
+			"no billing":             func(s *LaunchSpec) { s.Billing = "" },
 		} {
 			d, fr, _ := podDaemon(t)
 			if _, err := d.Start(podSpec(mod)); err == nil || len(fr.calls) != 0 || len(d.recordFiles(t)) != 0 {
 				t.Errorf("%s: %v calls %v", why, err, fr.calls)
+			}
+		}
+		{ // a billing the profile bars: dev-default allows every billing since FD2, so this profile is a copy without subscription
+			d, fr, _ := podDaemon(t)
+			load := d.ProfileLoader
+			d.ProfileLoader = func(n string) (*profile.Profile, error) {
+				var p *profile.Profile
+				var err error
+				if load != nil {
+					p, err = load(n)
+				} else {
+					p, err = profile.Load(d.ProfilesDir, n)
+				}
+				if err == nil {
+					p.Billing = []string{"api", "stub"}
+				}
+				return p, err
+			}
+			if _, err := d.Start(podSpec(func(s *LaunchSpec) { s.Billing = "subscription" })); code(err) != BillingUnavailable || len(fr.calls) != 0 {
+				t.Errorf("a billing the profile bars: %v calls %v", err, fr.calls)
 			}
 		}
 		d, fr, _ := podDaemon(t)

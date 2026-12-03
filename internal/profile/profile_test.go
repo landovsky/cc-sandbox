@@ -25,6 +25,16 @@ func TestProfiles(t *testing.T) {
 		}
 	})
 
+	t.Run("dev-default admits subscription billing, because the model door (FD2) serves dev sessions on the owner's subscription", func(t *testing.T) {
+		p, err := Load("../../profiles", "dev-default")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, b := p.Allows("hp-ubuntu", "subscription"); !b {
+			t.Fatal("a subscription session would be refused before it reaches the door")
+		}
+	})
+
 	t.Run("a profile name can't walk out of the profiles dir", func(t *testing.T) {
 		if _, err := Load(t.TempDir(), "../../etc/passwd"); err == nil {
 			t.Fatal("path traversal accepted")

@@ -24,6 +24,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -52,6 +53,7 @@ type vendor struct {
 	noS256     bool
 	noDCR      bool
 	refuseAll  bool
+	onRefresh  func()
 	tokenForms []url.Values
 }
 
@@ -147,6 +149,9 @@ func (v *vendor) token(w http.ResponseWriter, r *http.Request) {
 		}
 	case "refresh_token":
 		v.refreshes++
+		if v.onRefresh != nil {
+			v.onRefresh()
+		}
 		rt := f.Get("refresh_token")
 		if v.usedRT[rt] { // reuse: theft, revoke everything
 			v.refresh, v.access = "", map[string]bool{}
@@ -566,5 +571,61 @@ func TestOAuthRegistryEntries(t *testing.T) {
 	s := &Server{Name: "v", URL: "https://x.example/mcp", OAuth: true}
 	if s.Validate() != nil || s.Shape() != "url+oauth" {
 		t.Fatal(s.Validate(), s.Shape())
+	}
+}
+
+func TestASessionRevokedDuringARefreshGetsNothingOut(t *testing.T) {
+	// review of step 6, MUST: a refresh takes seconds; the revoke check must come after it, not only
+	// before (the stream watcher ticks every Recheck, here an hour)
+	r := newOAuthRig(t, allow)
+	if out, err := r.login(t, true, nil); err != nil {
+		t.Fatal(err, out)
+	}
+	var revoked atomic.Bool
+	r.ep.Recheck = time.Hour
+	r.ep.Auth = func(*http.Request, []byte) (Principal, int, error) {
+		return Principal{Kind: "session", SID: "s1", Gen: 1, UID: -1, live: func() bool { return !revoked.Load() }}, 0, nil
+	}
+	r.v.onRefresh = func() { revoked.Store(true) } // hostd revokes while the vendor answers the refresh
+	s := r.store(t)
+	s.ExpiresAt = time.Now().Add(time.Second).Unix()
+	WriteStore(r.dir, s)
+	before := r.v.mcpCalls
+	resp, body := r.post(t, callBody)
+	if r.v.mcpCalls != before || strings.Contains(body, `"done"`) {
+		t.Fatalf("a revoked generation's call reached the vendor: %d %s", resp.StatusCode, body)
+	}
+	if r.store(t).RefreshToken != r.v.refresh {
+		t.Fatal("the refresh itself must still be saved (the vendor rotated the token)")
+	}
+}
+
+func TestARefreshThatCannotBeSavedIsKeptInMemory(t *testing.T) {
+	// review of step 6, SHOULD: with a disk error after a rotating refresh, the file holds a spent
+	// refresh token; using it would trip the vendor's reuse detection and revoke the login
+	r := newOAuthRig(t, allow)
+	if out, err := r.login(t, true, nil); err != nil {
+		t.Fatal(err, out)
+	}
+	s := r.store(t)
+	s.ExpiresAt = time.Now().Add(time.Second).Unix()
+	WriteStore(r.dir, s)
+	os.Chmod(r.dir, 0o500) // no new files: the atomic write fails
+	t.Cleanup(func() { os.Chmod(r.dir, 0o700) })
+	if resp, body := r.post(t, callBody); resp.StatusCode != 200 || !strings.Contains(body, `"done"`) {
+		t.Fatalf("%d %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(r.errlog.String(), "REFRESHED BUT NOT SAVED") {
+		t.Fatal("an unsaved refresh must be logged loudly")
+	}
+	// the in-memory access token is expired too now: the next refresh must use the rotated token
+	r.ep.OAuth.unsaved["vend"].ExpiresAt = 1
+	if resp, body := r.post(t, callBody); resp.StatusCode != 200 || !strings.Contains(body, `"done"`) {
+		t.Fatalf("second refresh used the spent token from disk: %d %s", resp.StatusCode, body)
+	}
+	os.Chmod(r.dir, 0o700)
+	r.post(t, callBody)
+	if r.store(t).RefreshToken != r.v.refresh || len(r.ep.OAuth.unsaved) != 0 {
+		t.Fatal("once the disk works again the kept login is written")
 	}
 }

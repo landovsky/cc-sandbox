@@ -272,6 +272,10 @@ type Custody struct {
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
+	// unsaved holds a refreshed login whose store write failed: the vendor has rotated the refresh
+	// token, so the copy on disk is spent. It is used (and its write retried) until saved or until a
+	// new login replaces the file. Guarded by the server's lock.
+	unsaved map[string]*TokenStore
 }
 
 func (c *Custody) now() time.Time {
@@ -364,9 +368,13 @@ func (c *Custody) Token(srv *Server, rejected string) (string, error) {
 		s.Scope = tr.Scope
 	}
 	s.RefreshedAt = c.now().UTC().Format(time.RFC3339)
-	if err := WriteStore(c.Dir, s); err != nil && c.Logf != nil {
-		// the vendor may have rotated the refresh token: this call still works, the next refresh won't
-		c.Logf("mcp: oauth %s: REFRESHED BUT NOT SAVED (%v): the next refresh will need `ccsbx mcp login %s`", srv.Name, err, srv.Name)
+	if err := WriteStore(c.Dir, s); err != nil {
+		// the vendor may have rotated the refresh token: keep it in memory and retry the write on the
+		// next request; only a restart before then loses it
+		c.setUnsaved(srv.Name, s)
+		if c.Logf != nil {
+			c.Logf("mcp: oauth %s: REFRESHED BUT NOT SAVED (%v): kept in memory, write retried per request; a restart before it is saved means `ccsbx mcp login %s`", srv.Name, err, srv.Name)
+		}
 	}
 	if c.Logf != nil {
 		c.Logf("mcp: oauth %s: token refreshed (expires_in %ds, refresh token rotated: %t)", srv.Name, tr.ExpiresIn, tr.RefreshToken != "")
@@ -374,7 +382,47 @@ func (c *Custody) Token(srv *Server, rejected string) (string, error) {
 	return s.AccessToken, nil
 }
 
+// read returns the server's login: the unsaved refreshed copy while it is newer than the file
+// (whose write is retried here), else the file. Call with the server's lock held.
 func (c *Custody) read(srv *Server) (*TokenStore, error) {
+	s, err := c.readDisk(srv)
+	c.mu.Lock()
+	u := c.unsaved[srv.Name]
+	c.mu.Unlock()
+	if u == nil {
+		return s, err
+	}
+	var oe *OAuthError
+	if (s != nil && s.LoggedInAt != u.LoggedInAt) || (errors.As(err, &oe) && oe.Code == "no_login") {
+		// a new login replaced the file, or a logout deleted it: the file's state wins
+		c.setUnsaved(srv.Name, nil)
+		return s, err
+	}
+	if u.Resource != srv.URL {
+		return nil, &OAuthError{Code: "login_for_other_url", Login: true, Detail: "the login was made for another URL than the registry's"}
+	}
+	if werr := WriteStore(c.Dir, u); werr == nil {
+		c.setUnsaved(srv.Name, nil)
+	}
+	cp := *u
+	return &cp, nil
+}
+
+func (c *Custody) setUnsaved(name string, s *TokenStore) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if s == nil {
+		delete(c.unsaved, name)
+		return
+	}
+	if c.unsaved == nil {
+		c.unsaved = map[string]*TokenStore{}
+	}
+	cp := *s
+	c.unsaved[name] = &cp
+}
+
+func (c *Custody) readDisk(srv *Server) (*TokenStore, error) {
 	s, err := ReadStore(c.Dir, srv.Name, c.UID)
 	if errors.Is(err, ErrNoLogin) {
 		return nil, &OAuthError{Code: "no_login", Login: true, Detail: "no token store for this server"}
@@ -415,6 +463,9 @@ type tokenResponse struct {
 func (t *tokenResponse) expiresAt(now time.Time) int64 {
 	if t.ExpiresIn <= 0 {
 		return 0
+	}
+	if t.ExpiresIn > 366*24*3600 { // a vendor's huge number must not wrap into "always expired"
+		t.ExpiresIn = 366 * 24 * 3600
 	}
 	return now.Unix() + t.ExpiresIn
 }

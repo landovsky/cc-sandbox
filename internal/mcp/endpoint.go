@@ -400,6 +400,10 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.oauthFail(w, msg, &rec, write, name, err)
 			return
 		}
+		// a refresh can take seconds (--oauth-timeout): a generation revoked meanwhile gets nothing
+		if revokedNow() {
+			return
+		}
 	}
 	target, tr := srv.URL, e.Transport
 	if tr == nil {

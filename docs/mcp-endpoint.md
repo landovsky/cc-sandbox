@@ -187,7 +187,9 @@ a 401 or a `WWW-Authenticate` challenge, which would start an OAuth flow inside 
   4. The command prints the URL. It takes the redirect from its own listener or from a pasted
      address, whichever comes first (O1). Then it exchanges the code and writes the store.
 - **Endpoint.** For an oauth server, the endpoint takes the access token from the store after
-  the decision and the revocation check, and sends `Authorization: Bearer …`. The agent's own
+  the decision, and sends `Authorization: Bearer …`. The generation is checked again after the
+  token is fetched (a refresh can take seconds) and before a retry, so a revoke during a refresh
+  still stops the call. The agent's own
   `Authorization` header is dropped by the header allowlist, as before. Refresh rules are in O3.
 - **When there is no usable login**, the agent never gets a 401. This covers no login, an
   unreadable store, an expired token with no refresh token, a refused refresh, a fresh token the
@@ -252,9 +254,12 @@ and deletes Claude Code's own OAuth tokens.
   only per-session control.
 - A vendor whose refresh tokens expire when idle, or after a fixed lifetime, needs a new login
   at that point. There is no proactive refresh.
-- If a refresh succeeds but the store can't be written (disk full), the current call still
-  works. A rotated refresh token is then lost, and the next refresh needs a login. This is
-  logged loudly ("REFRESHED BUT NOT SAVED").
+- If a refresh succeeds but the store can't be written (disk full), the endpoint keeps the
+  refreshed login in memory, uses it, and retries the write on every request (review of step 6).
+  This is logged loudly ("REFRESHED BUT NOT SAVED"). A restart before the write succeeds loses
+  the rotated refresh token, and then a new login is needed.
+- A refresh answer that is malformed (for example, no `token_type`) is discarded whole, even if
+  it carried a rotated refresh token.
 - A 401 in the middle of an open SSE stream is not retried. Step-up auth (a 403
   `insufficient_scope`) is not supported: it becomes a 502 `upstream-auth`.
 - Each login registers a new client at the vendor (dynamic registration). Old clients are not

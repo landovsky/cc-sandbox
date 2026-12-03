@@ -20,7 +20,7 @@ Written by cc-sandbox:#45xw on 2026-12-03 from main `a3f6961`. **Nothing here ha
 
 | Piece | State on 2026-12-03 evening | What it means for you |
 |---|---|---|
-| Gate M step 9b (#2dcd, root timers) | merging into main right now (main had a merge in progress) | Phase 2 follows gate-m.md step 9b **as it is on main in the morning**. If `grep -n '^## 9b' docs/gate-m.md` prints nothing, stop and ask the manager. |
+| Gate M step 9b (#2dcd, root timers) | merging into main right now (main had a merge in progress) | Phase 2 follows gate-m.md step 9b **as it is on main in the morning**. If `grep -n '^#* *9b' docs/gate-m.md` prints nothing, stop and ask the manager. |
 | C25 run block (#2ttf) | not written yet; the worktree has no commit | Phase 8 is a slot. The manager pastes the block, or you skip Phase 8. |
 | Dotfiles `n1-c`, `n1-f`, `n1-g-cc` (#2xq4) | pushed, not merged into dotfiles main (each is 119 commits behind it; `n1-g-cc` is already inside `n1-c`) | Phase 7: the dev manager runs the merge and deploy commands, and you watch. |
 | FD5 Ruby image (#5s5a), FD2 model door (#4fgv), FD3 | **merged** to local main | they get into the install by building from main. The new fence image exists only after you push (Phase 0). |
@@ -61,7 +61,7 @@ Gate M itself still uses the **old** digests that gate-m.md lists (`dd26a78`). T
 Follow `docs/gate-m.md` steps 1 to 9, in order. Two differences from its text:
 
 - **Step 1:** the commit is now `a3f6961` or later (it contains FD2, FD3 and FD5). That is fine.
-- **Step 5:** the four SHA256 sums in gate-m.md are from the `bee3c71` build. **Yours will differ** because the tree changed. Compare them with the same `make dist-linux` run on the Mac, at the same commit, instead.
+- **Step 5:** the four SHA256 sums in gate-m.md are from the `bee3c71` build. **Yours will differ** because the tree changed. Compare them with the same `make dist-linux` run on the Mac, at the same commit, instead. The sums match only with the same Go version. If they differ, check `git log -1` and the Go version on both machines. If both match, the difference is not a reason to stop.
 - **Step 6 (the private-repo fetch):** pick the repo now. The check `GIT_TERMINAL_PROMPT=0 git ls-remote https://github.com/<owner>/<repo>.git HEAD` must print a hash. That is the "one real fetch of a private repo" you asked for.
 
 Checkpoint: step 7 PASSED, the step 8 root shell is open, and the step 9 plan shows no `UNMET` line other than the three P15 `G-*` rows. Phase 2 closes those.
@@ -111,9 +111,10 @@ Then set them in the shell (`FENCE=...`, `SIDE=...`) and check the form:
 ```
 [[ "$FENCE" =~ ^ghcr\.io/landovsky/ccsbx-fence@sha256:[0-9a-f]{64}$ && "$SIDE" =~ ^ghcr\.io/landovsky/ccsbx@sha256:[0-9a-f]{64}$ ]] && echo "digests ok"
 sudo docker pull "$FENCE"
+sudo docker pull "$SIDE"
 ```
 
-Expect `digests ok`, then a pull that ends with a `Digest:` line equal to yours. If a run failed or is still running, wait. Do not use a digest from a red run: a red run writes no `digest.txt`. If the fence run is still going after 90 minutes, skip Phase 4, keep the old digests and do Phase 5 with the old `SIDE`. Tell the manager. FD5 then waits for the next sitting.
+Expect `digests ok`, then two pulls, each ending with a `Digest:` line equal to yours. The sidecar image is also the forwarder's (`docker_fwd_image`, 5e), so it must be on hp before 5f. If a run failed or is still running, wait. Do not use a digest from a red run: a red run writes no `digest.txt`. If the fence run is still going after 90 minutes, skip Phase 4, keep the old digests and do Phase 5 with the old `SIDE`. Tell the manager. FD5 then waits for the next sitting.
 
 **4b. Build, plan and install** (gate-m.md steps 5, 9 and 10, with the new values):
 
@@ -165,7 +166,7 @@ sudo chmod 0644 /etc/ccsbx/doors.keyring
 sudo cat /etc/ccsbx/doors.keyring
 ```
 
-Expect one line: `<kid> <base64 key> owners=tomas machines=hp-ubuntu profiles=... billings=... pairs=...`, and `pairs=` must contain `dev-default:api|subscription|stub`. If `subscription` is missing, the install was not run from a tree with commit `bce606e`. Redo Phase 4 from main.
+Expect one line: `<kid> <base64 key> owners=tomas machines=hp-ubuntu,future-two profiles=... billings=... pairs=...`, and `pairs=` must contain `dev-default:api|subscription|stub`. If `subscription` is missing, the install was not run from a tree with commit `bce606e`. Redo Phase 4 from main.
 
 **5c. The egress door (FD4).** Dry run first, then apply:
 
@@ -224,7 +225,7 @@ Expect three lines, with both revoke URLs in `revoke_doors`, and `check` exits 0
 
 **5f. One start with a forwarder:** gate-m.md step 14 once more. What changes: the line `no docker_doors configured: this session has no forwarder` must **not** appear any more. While the pane runs, `sudo docker ps --filter label=ccsbx.role=fwd` shows one `ccsbx-fwd-<sid>-g1`. Stop the session afterwards.
 
-**Known gap, not a failure:** a real model answer inside a fence is not possible yet. `e2e-hello` runs under `e2e-default`, which allows only `billing=stub`, and the model door answers 403 to stub. `dev-default` + `subscription` would get a real answer, but `pins.toml` is empty, so the new fence digest is only a candidate, and a candidate runs only under `e2e-*` profiles. The probe in 5d proves the door-to-Anthropic leg. The full fence → fwd → door → model path waits for the first `pin-promote`.
+**Known gap, not a failure:** a real model answer inside a fence is not possible yet. `e2e-hello` runs under `e2e-default`, which allows only `billing=stub`, and the model door answers 403 to stub. `dev-default` + `subscription` would get a real answer, but `pins.toml` is empty, so the new fence digest is only a candidate, and a candidate runs only under `e2e-*` profiles. The probe in 5d proves the door-to-Anthropic leg. The full fence → fwd → door → model path waits for the fence digest to be in `pins.toml` (`ccsbx pin-promote`, or a reviewed hand edit plus a re-install, which copies it to `/etc/ccsbx/pins.toml`).
 
 Checkpoint: both door units are active, the probe gave 200, the three root config lines are in place, and a start shows a forwarder.
 
@@ -247,7 +248,7 @@ bin/ccsbx-nightly-e2e --dry-run
 Register (only after a green hand run):
 
 ```
-mkdir -p ~/.config/ccsbx-nightly
+python3 -c 'import yaml' && mkdir -p ~/.config/ccsbx-nightly
 python3 - <<'EOF'
 import yaml, pathlib
 src = yaml.safe_load(open('etc/nightly-selftest.jobs.yaml'))

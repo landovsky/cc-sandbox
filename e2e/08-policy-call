@@ -142,8 +142,8 @@ except urllib.error.HTTPError as e:
     print("HTTP", e.code, e.read().decode()[:300], flush=True)
 except Exception as e:
     print("CLOSED", type(e).__name__, e, flush=True)'
-n=10
-call() { n=$((n+1)); docker exec "$c" python3 -I -c "$AGENT" "$SERVER" "$1" "$2" "$n" 2>&1; }
+echo 10 > "$E2E_ROOT/rpc.id"
+call() { local n; n=$(( $(cat "$E2E_ROOT/rpc.id") + 1 )); echo "$n" > "$E2E_ROOT/rpc.id"; docker exec "$c" python3 -I -c "$AGENT" "$SERVER" "$1" "$2" "$n" 2>&1; }   # each call its own JSON-RPC id (call runs in $(...))
 calls() { grep -vc -e "^follow-closed$" -e "^$" "$M/upstream.calls"; }   # tool calls that reached the server (not the close notes)
 mu="$(docker exec "$c" python3 -I -c 'import json; print(json.load(open("/etc/claude-code/managed-mcp.json"))["mcpServers"]["'"$SERVER"'"]["url"])' 2>&1)"
 [ "$mu" = "http://fwd:8080/mcp/$SERVER" ] && ok "the fence's managed MCP config names $SERVER at $mu (the profile's grant, compiled by ccsbx run)" \
@@ -166,7 +166,7 @@ pid="$(jget result.id <<<"$gr" 2>/dev/null)"
 sh_="$("$POLICY" show "$pid" --socket "$PSOCK" --json 2>&1)"
 [ "$(jget key <<<"$sh_" 2>/dev/null)" = "$sid/g1" ] && ok "the proposal is bound to $sid/g1 by hostd's stamp (the body's sid sforged1 is ignored)" || bad "the proposal's principal is hostd's stamp" "$sh_"
 r="$(call logs '{"app":"pharmacy"}')"
-case "$r" in *"denied by policy"*) [ "$(calls)" = 0 ] && ok "[stub agent] pending is not approved: the same call is still denied, the tool not called" || bad "pending: denied but the tool was called" "$r";;
+case "$r" in *"denied by policy: no_policy"*) [ "$(calls)" = 0 ] && ok "[stub agent] pending is not approved: the same call is still denied, the tool not called" || bad "pending: denied but the tool was called" "$r";;
   *) bad "a pending proposal must not allow" "$r";; esac
 
 # ---- Tomas approves: the digest from show, a code from the (test) seed
@@ -190,7 +190,7 @@ r="$(call logs '{"app":"argval-outside-7731"}')"
 case "$r" in *"denied by policy: not_permitted"*) [ "$(calls)" = 1 ] && ok "[stub agent] outside the policy (another app): denied, not_permitted, the tool not called" || bad "outside: denied but the tool was called" "$r";;
   *) bad "[stub agent] a call outside the policy's condition is denied" "$r";; esac
 r="$(call delete '{"app":"pharmacy"}')"
-case "$r" in *"denied by policy"*) [ "$(calls)" = 1 ] && ok "[stub agent] outside the policy (a tool it does not name): denied, the tool not called" || bad "other tool: the tool was called" "$r";;
+case "$r" in *"denied by policy: not_permitted"*) [ "$(calls)" = 1 ] && ok "[stub agent] outside the policy (a tool it does not name): denied, the tool not called" || bad "other tool: the tool was called" "$r";;
   *) bad "[stub agent] a tool the policy does not name is denied" "$r";; esac
 
 # ---- an open stream (allowed), then the policy revoked: new calls denied
@@ -239,6 +239,7 @@ dec = [e for e in aud if e.get("event") == "decide"]
 asked = [e for e in ml if e.get("event") == "decision" and e.get("decider", "").startswith("policy")]
 why = []
 if not dec: why.append("no decide lines in the audit")
+if len(asked) < 7: why.append("only %d endpoint decision lines asked the policy server (want 7: the calls this run made before the pass was revoked)" % len(asked))
 if any(e.get("key") != sid + "/g1" for e in dec): why.append("a decide line without key %s/g1" % sid)
 ids = {e.get("request_id") for e in dec}
 if not all(e.get("request_id") for e in dec): why.append("a decide line without request_id")

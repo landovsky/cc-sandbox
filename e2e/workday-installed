@@ -100,7 +100,7 @@ mkspec "lid-c25-$STAMP-r" "$NODE" "$WT" "$PROFILE" "$BILLING" "$MODEL" "$MANAGER
 rout="$("$CCSBX" start --json --spec "$LOGD/spec2.json" 2>&1)"
 [ "$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("gen"))' "$rout" 2>/dev/null)" = 2 ] \
   && ok "A15 after a stop the session resumes as generation 2 of $sid" || bad "A15 the session resumes at generation 2" "$rout"
-t=120; until "$CCSBX" prompt "$sid" "You were restarted. Continue with brief step 12." >"$LOGD/prompt.log" 2>&1 || [ $t -le 0 ]; do sleep 10; t=$((t-10)); done
+t=120; until printf '%s' "You were restarted. Continue with brief step 12." | "$CCSBX" prompt --label "$NODE" >"$LOGD/prompt.log" 2>&1 || [ $t -le 0 ]; do sleep 10; t=$((t-10)); done
 waitfor "C25 workday $STAMP done" && ok "A15 the resumed agent finished: ccf_done 'C25 workday $STAMP done'" || bad "A15 the resumed agent calls ccf_done" "$(ev | tail -5)"
 [ -n "$(said "C25 RESUMED $STAMP")" ] && [ "$(ev | python3 -c 'import json,sys; print(sum(1 for l in sys.stdin if json.loads(l).get("gen")==2 and json.loads(l)["type"].startswith("ccf.")))')" -ge 1 ] \
   && ok "A15 its gen-2 verbs are in the journal (it continued, not started over)" || bad "A15 the resumed generation reports" "$(said "C25 RESUMED")"

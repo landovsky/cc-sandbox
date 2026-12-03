@@ -26,7 +26,7 @@
 #   E2E_POLICY_SOCKET (/run/ccsbx-policy/policy.sock)  E2E_MCP_LOG_CMD (journalctl -u ccsbx-mcp -o cat --since -2h)
 #   E2E_POLICY_LOG_CMD (journalctl -u ccsbx-policy -o cat --since -2h)  E2E_HOSTD_LOG_CMD (journalctl -u ccsbx-hostd -o cat --since -2h)
 #   CCSBX_BIN (ccsbx on PATH)
-case "${1:-}" in -h|--help) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; esac
+case "${1:-}" in -h|--help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; esac
 set -u
 ok()   { echo "ok - $1"; }
 bad()  { echo "not ok - $1"; [ -n "${2:-}" ] && echo "# ${2//$'\n'/$'\n'# }"; return 0; }
@@ -57,7 +57,8 @@ pf=""
 $MCP_LOG_CMD -n 1 >/dev/null 2>&1 || pf="$pf; the endpoint's journal readable ($MCP_LOG_CMD)"
 $POLICY_LOG_CMD -n 1 >/dev/null 2>&1 || pf="$pf; the policy server's journal readable ($POLICY_LOG_CMD)"
 $HOSTD_LOG_CMD -n 1 >/dev/null 2>&1 || pf="$pf; hostd's journal readable ($HOSTD_LOG_CMD)"
-$MCP_LOG_CMD 2>/dev/null | grep -q 'fenced endpoint on' || pf="$pf; the endpoint's fenced listener (appendix A4b step 2: 'fenced endpoint on' in its journal)"
+systemctl is-active --quiet ccsbx-mcp && journalctl -u ccsbx-mcp -o cat -b 2>/dev/null | grep -q 'fenced endpoint on' \
+  || pf="$pf; the endpoint's fenced listener (appendix A4b step 2: ccsbx-mcp active, 'fenced endpoint on' in its journal since boot)"
 if [ -n "$pf" ]; then bad "preflight: the installed policy call can run" "missing:${pf#;}"; exit 0; fi
 ok "preflight: helper-mode hostd, root-owned ccsbx-root and ccsbx-policy, $SERVER registered, the endpoint's fenced listener up, journals readable"
 
@@ -96,7 +97,7 @@ for l in sys.stdin:
 print(t)' "$1"; }
 waitsaid() { local t=$TO; while [ $t -gt 0 ]; do [ -n "$(said "$1")" ] && return 0; sleep 10; t=$((t-10)); done; return 1; }
 step() { # MARKER PROMPT: send the prompt (retried while the pane is not ready), wait for the marker, print what the agent said
-  local t=120; until "$CCSBX" prompt "$sid" "$2" >/dev/null 2>&1 || [ $t -le 0 ]; do sleep 10; t=$((t-10)); done
+  local t=120; until printf '%s' "$2" | "$CCSBX" prompt --label "$NODE" >/dev/null 2>&1 || [ $t -le 0 ]; do sleep 10; t=$((t-10)); done
   waitsaid "$1"; said "$1"; }
 waitsaid "PC0" || { bad "the agent reports PC0 ready within ${TO}s" "$(ev | tail -3)"; exit 0; }
 mcp_lines() { $MCP_LOG_CMD 2>/dev/null | python3 -c 'import json,sys
@@ -104,7 +105,7 @@ sid,ev=sys.argv[1:3]
 for l in sys.stdin:
   try: e=json.loads(l[l.index("{"):])
   except Exception: continue
-  if e.get("sid")==sid and e.get("event")==ev: print(json.dumps(e))' "$sid" "$1"; }
+  if e.get("sid")==sid and e.get("event")==ev: print(json.dumps(e, separators=(",",":")))' "$sid" "$1"; }   # compact: the greps below match "result":"ok"
 CALL="Call the MCP tool mcp__${SERVER}__${TOOL} exactly once with the arguments"
 ARGS="{\"app\":\"$APP\",\"since\":\"$SINCE\"}"
 

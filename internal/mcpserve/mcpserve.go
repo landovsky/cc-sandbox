@@ -36,6 +36,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/landovsky/cc-sandbox/internal/jsonstrict"
 	"io"
 	"regexp"
 	"sort"
@@ -108,7 +109,7 @@ func (s *Server) Validate() error {
 		}
 		entity, names := false, map[string]bool{}
 		for _, a := range t.Args {
-			if !toolNameRe.MatchString(a.Name) || names[a.Name] {
+			if !toolNameRe.MatchString(a.Name) || names[a.Name] || a.Name == "action" {
 				return fmt.Errorf("tool %s: argument %q", t.Name, a.Name)
 			}
 			names[a.Name] = true
@@ -173,10 +174,10 @@ func (s *Server) toolList() []any {
 	sort.Strings(names)
 	out = append(out, map[string]any{
 		"name":        "can",
-		"description": "Whether this server's identity may run ACTION on ENTITY, without doing it. verdict: yes | no | unverified (this server can't check). Use it to plan permissions that grant no more than you may do.",
-		"inputSchema": map[string]any{"type": "object", "additionalProperties": false, "required": []string{"action", "entity"},
-			"properties": map[string]any{"action": map[string]any{"type": "string", "enum": names},
-				"entity": map[string]any{"type": "object", "description": "the action's entity arguments"}}},
+		"description": "Whether this server's identity may run ACTION on the entity given by that action's entity arguments, without doing it. verdict: yes | no | unverified (this server can't check). Use it to plan permissions that grant no more than you may do.",
+		"inputSchema": map[string]any{"type": "object", "required": []string{"action"},
+			"properties":  map[string]any{"action": map[string]any{"type": "string", "enum": names}},
+			"description": "action, plus that action's entity arguments at the top level (e.g. {\"action\":\"logs\",\"app\":\"pharmacy\"})"},
 		"outputSchema": map[string]any{"type": "object", "required": []string{"verdict", "reason"},
 			"properties": map[string]any{"verdict": map[string]any{"type": "string", "enum": []string{"yes", "no", "unverified"}},
 				"reason": map[string]any{"type": "string"}, "as": map[string]any{"type": "string"}}},
@@ -265,27 +266,49 @@ func (s *Server) handle(ctx context.Context, m *rpcMsg) any {
 	case "tools/list":
 		return reply(map[string]any{"tools": s.toolList()})
 	case "tools/call":
-		var p struct {
-			Name      string          `json:"name"`
-			Arguments json.RawMessage `json:"arguments"`
+		// exact keys only: what a checker in front read is what runs here (jsonstrict)
+		params, err := jsonstrict.Object(m.Params, true, "name", "arguments", "_meta")
+		if err != nil {
+			return fail(-32602, "params: "+err.Error())
 		}
-		if err := json.Unmarshal(m.Params, &p); err != nil {
-			return fail(-32602, "params")
+		var name string
+		if json.Unmarshal(params["name"], &name) != nil || name == "" {
+			return fail(-32602, "params.name must be a tool name")
+		}
+		known := []string{"action"} // can's
+		t := s.tool(name)
+		if t != nil {
+			known = nil
+			for _, a := range t.Args {
+				known = append(known, a.Name)
+			}
+		} else if name == "can" {
+			for _, x := range s.Tools {
+				for _, a := range x.Args {
+					known = append(known, a.Name)
+				}
+			}
+		} else {
+			return fail(-32602, "unknown tool "+name)
 		}
 		args := map[string]any{}
-		if len(p.Arguments) > 0 && string(p.Arguments) != "null" {
-			dec := json.NewDecoder(bytesReader(p.Arguments))
-			dec.UseNumber()
-			if err := dec.Decode(&args); err != nil {
-				return reply(textResult("arguments must be an object", true))
+		if raw, ok := params["arguments"]; ok && string(bytes.TrimSpace(raw)) != "null" {
+			obj, err := jsonstrict.Object(raw, false, known...)
+			if err != nil {
+				return reply(textResult("arguments: "+err.Error(), true))
+			}
+			for k, v := range obj {
+				dec := json.NewDecoder(bytes.NewReader(v))
+				dec.UseNumber()
+				var x any
+				if dec.Decode(&x) != nil {
+					return reply(textResult("arguments: bad value", true))
+				}
+				args[k] = x
 			}
 		}
-		if p.Name == "can" {
+		if name == "can" {
 			return reply(s.can(ctx, args))
-		}
-		t := s.tool(p.Name)
-		if t == nil {
-			return fail(-32602, "unknown tool "+p.Name)
 		}
 		if err := checkArgs(t.Args, args, false); err != nil {
 			return reply(textResult(err.Error(), true))
@@ -302,9 +325,14 @@ func (s *Server) handle(ctx context.Context, m *rpcMsg) any {
 // can answers the standard `can` tool.
 func (s *Server) can(ctx context.Context, args map[string]any) any {
 	action, _ := args["action"].(string)
-	entity, _ := args["entity"].(map[string]any)
-	if len(args) != 2 || action == "" || entity == nil {
-		return textResult("can takes exactly {action, entity}", true)
+	if action == "" {
+		return textResult("can takes {action, <the action's entity arguments>}", true)
+	}
+	entity := map[string]any{}
+	for k, v := range args {
+		if k != "action" {
+			entity[k] = v
+		}
 	}
 	t := s.tool(action)
 	if t == nil {
@@ -401,9 +429,14 @@ loop:
 				write(map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32600, "message": "request too large"}})
 				continue
 			}
-			var m rpcMsg
-			if err := json.Unmarshal(line, &m); err != nil {
-				write(map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32700, "message": "parse error"}})
+			env, err := jsonstrict.Object(line, true, "jsonrpc", "id", "method", "params", "result", "error")
+			if err != nil {
+				write(map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32700, "message": "parse error: " + err.Error()}})
+				continue
+			}
+			m := rpcMsg{ID: env["id"], Params: env["params"]}
+			if raw, ok := env["method"]; ok && json.Unmarshal(raw, &m.Method) != nil {
+				write(map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32600, "message": "method must be a string"}})
 				continue
 			}
 			if m.Method == "" {
@@ -460,5 +493,3 @@ func readLine(r *bufio.Reader) (line []byte, over bool, err error) {
 		return line, over, e
 	}
 }
-
-func bytesReader(b []byte) io.Reader { return bytes.NewReader(b) }

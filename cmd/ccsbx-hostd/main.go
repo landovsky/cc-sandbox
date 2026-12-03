@@ -152,6 +152,8 @@ func app() *cli.App {
 				f.Int("git-prs-per-session", 3, "git.pr requests one session may make in its lifetime (per daemon run)")
 				f.String("git-freeze-max", "5m", "longest a fence stays frozen for a host commit (at most 10m): in helper mode ccsbx-root's watchdog thaws it then; every git process of the commit ends a tenth of this before")
 				f.String("git-timeout", "120s", "longest a push or a gh call may run (a Go duration)")
+				f.String("policy-socket", "", "the policy server's unix socket (ccsbx-policy, docs/policy-server.md): grant.request is proposed there, with sid/gen from the outbox path and the profile from the session record. Empty: grant.* answers error/not_built. Unreachable: error/policy_unavailable (fail closed)")
+				f.String("policy-timeout", "2s", "longest one call to the policy server may take (a Go duration); it runs inside the scan")
 				f.String("interval", "250ms", "time between scans")
 				f.Bool("once", false, "scan once and print the stats as a line, then exit")
 			},
@@ -221,6 +223,14 @@ func run(f *cli.Flags, _ []string, stdout, stderr io.Writer) int {
 		defer gs.Wait()
 	}
 	rt.Idle = j
+	if ps := get("policy-socket"); ps != "" {
+		pt, err := time.ParseDuration(get("policy-timeout"))
+		if err != nil || pt <= 0 {
+			fmt.Fprintf(stderr, "ccsbx-hostd: --policy-timeout %q is not a positive duration\n", get("policy-timeout"))
+			return 2
+		}
+		m.on("grant.", grantHandler(ps, pt, d))
+	}
 	if b := get("ccmsg-bin"); b != "" {
 		rt.Hub = msg.CcmsgHub{Bin: b} // an unfenced manager on this machine, through the session bus
 	} else {

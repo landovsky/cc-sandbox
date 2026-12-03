@@ -2036,3 +2036,76 @@ invariants = [13]
 backends = ["unit"]
 where = "any"
 
+
+# ---- policy server (docs/policy-server.md, cc-sandbox:#2g3s). The Block twins are the "this must be denied"
+# set of Tomas's note, open question 7. Unit level: the server over a real unix socket, callers by SO_PEERCRED.
+
+[[rule]]
+id = "policy-bound-to-session"
+title = "an approved policy is used only by the session generation it is bound to: another sid, the next gen, hp-host or a pending proposal get nothing"
+suite = "approvals"
+allow = "tests/twin-go.sh ./policy/server TestPolicyBoundToSessionAllow"
+block = "tests/twin-go.sh ./policy/server TestPolicyBoundToSessionBlock"
+invariants = [14]
+backends = ["unit"]
+where = "any"
+
+[[rule]]
+id = "policy-approve-needs-code"
+title = "approval needs a fresh TOTP code from Tomas's phone and the digest he was shown; a missing, wrong or replayed code, a wrong digest or a non-admin uid approves nothing, and wrong codes lock"
+suite = "approvals"
+allow = "tests/twin-go.sh ./policy/server TestApproveNeedsCodeAllow"
+block = "tests/twin-go.sh ./policy/server TestApproveNeedsCodeBlock"
+invariants = [14]
+backends = ["unit"]
+where = "any"
+
+[[rule]]
+id = "policy-caller-uids"
+title = "each caller gets only its verbs (hostd proposes, the endpoint decides, Tomas administers); a uid in no list, such as a fence, gets nothing"
+suite = "approvals"
+allow = "tests/twin-go.sh ./policy/server TestCallerUIDsAllow"
+block = "tests/twin-go.sh ./policy/server TestCallerUIDsBlock"
+invariants = [14]
+backends = ["unit"]
+where = "any"
+
+[[rule]]
+id = "policy-must-deny"
+title = "decide denies what the approved policy does not cover: another action or entity, a forbid (also one that errors), over-quota (charged only on allow, kept across a restart), revoked, expired, uncheckable arguments, a caller-filled tally, a policy naming its principal; no argument value reaches the audit"
+suite = "approvals"
+allow = "tests/twin-go.sh ./policy/server TestMustDenyAllow"
+block = "tests/twin-go.sh ./policy/server TestMustDenyBlock"
+invariants = [14]
+backends = ["unit"]
+where = "any"
+
+[[rule]]
+id = "policy-template-resource"
+title = "a template auto-approves only an exact match with the resource the task's starter bound (with a code); another resource or no bind waits for Tomas with a diff, or is rejected per profile"
+suite = "approvals"
+allow = "tests/twin-go.sh ./policy/server TestTemplateResourceAllow"
+block = "tests/twin-go.sh ./policy/server TestTemplateResourceBlock"
+invariants = [14]
+backends = ["unit"]
+where = "any"
+
+[[rule]]
+id = "grant-principal-from-hostd"
+title = "a grant.request is proposed with hostd's stamp (outbox sid/gen, record profile), never an identity from the body; no record or no policy text proposes nothing"
+suite = "approvals"
+allow = "tests/twin-go.sh ./cmd/ccsbx-hostd TestGrantPrincipalFromHostdAllow"
+block = "tests/twin-go.sh ./cmd/ccsbx-hostd TestGrantPrincipalFromHostdBlock"
+invariants = [14]
+backends = ["unit"]
+where = "any"
+
+[[rule]]
+id = "grant-fails-closed"
+title = "a policy server that is down, errors, answers garbage or hangs grants nothing: the session gets policy_unavailable"
+suite = "approvals"
+allow = "tests/twin-go.sh ./cmd/ccsbx-hostd TestGrantFailsClosedAllow"
+block = "tests/twin-go.sh ./cmd/ccsbx-hostd TestGrantFailsClosedBlock"
+invariants = [14]
+backends = ["unit"]
+where = "any"

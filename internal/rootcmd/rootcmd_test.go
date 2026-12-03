@@ -49,6 +49,9 @@ type fakeBackend struct {
 	thawErr     error
 	freezes     []backend.Spec
 	thaws       []backend.Spec
+	// beforeThaw runs inside Thaw before the unpause: the moment a newer freeze could land between the
+	// watchdog's nonce check and its unpause.
+	beforeThaw func()
 }
 
 // fakeMounter records every bind: which inode it was handed, where, and how.
@@ -121,6 +124,10 @@ func (f *fakeBackend) Freeze(s backend.Spec) error {
 }
 func (f *fakeBackend) Frozen(s backend.Spec) (bool, error) { return f.paused[s.Gen], f.freezeErr }
 func (f *fakeBackend) Thaw(s backend.Spec) error {
+	if h := f.beforeThaw; h != nil {
+		f.beforeThaw = nil
+		h()
+	}
 	f.thaws = append(f.thaws, s)
 	if f.thawErr != nil {
 		return f.thawErr

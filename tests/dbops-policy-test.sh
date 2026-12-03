@@ -65,17 +65,17 @@ key = base64.b32decode(s); msg = struct.pack(">Q", int(time.time()) // 30 + int(
 h = hmac.new(key, msg, hashlib.sha1).digest(); o = h[-1] & 15
 print("%06d" % ((struct.unpack(">I", h[o:o+4])[0] & 0x7fffffff) % 1000000))
 EOF
-  step=$((step+1)); }
+}
 # don't start within 5 s of a step boundary, so the three codes stay inside the skew window
 while [ $(( $(date +%s) % 30 )) -gt 24 ]; do sleep 1; done
-approve() { # approve FILE: propose for hp-host, approve with a code; prints the id
+approve() { # approve FILE: propose for hp-host, approve with a code; sets $pid (no subshell: $step must advance)
   local pr id dg c
   pr="$("$tmp/ccsbx-policy" propose-host --file "$1" --why "db-ops test" --socket "$PS")"
   id="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])' <<<"$pr" 2>/dev/null)"
   dg="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["digest"])' <<<"$pr" 2>/dev/null)"
   c="$(code)"; step=$((step+1))
   printf '%s\n' "$c" | "$tmp/ccsbx-policy" approve "$id" --digest "$dg" --socket "$PS" >"$tmp/approve.out" 2>&1 || { echo "approve failed: $(cat "$tmp/approve.out") $pr" >&2; return 1; }
-  echo "$id"; }
+  pid="$id"; }
 
 r="$(post '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}')"
 check "initialize reaches db-ops through the wrapper" '"name":"db-ops"' "$r"
@@ -91,12 +91,14 @@ c="$(code)"; step=$((step+1))
 out="$(printf '%s\n' "$c" | "$tmp/ccsbx-policy" template add db-readonly --profile dev-default --file "$tpl" --socket "$PS" 2>&1)"
 "$tmp/ccsbx-policy" template ls --socket "$PS" 2>&1 | grep -q db-readonly && ok "the sample template db-readonly is accepted by the policy server" || bad "template add" "$out"
 sed 's/?resource/Db::"app"/g' "$tpl" > "$tmp/filled.cedar"
-id1="$(approve "$tmp/filled.cedar")" && ok "the template filled with Db::\"app\" is approved" || bad "approve filled template"
+approve "$tmp/filled.cedar" && id1="$pid" && ok "the template filled with Db::\"app\" is approved" || bad "approve filled template"
 
 r="$(call query_readonly '{"name":"app","sql":"SELECT 1"}')"
 check "template bound to Db::\"app\": query_readonly on app is allowed and reaches db-ops (connect_failed: no DB here)" 'connect_failed' "$r"
 r="$(call can '{"action":"query_readonly","name":"app"}')"
-check "can on app is allowed and answered by db-ops" '\"allowed\":false' "$r"
+check "can on app is allowed by the template (resource Db::\"app\") and answered by db-ops: unverified, no DB here" 'unverified*connect_failed' "$r"
+r="$(call can '{"action":"query_readonly","name":"prod"}')"
+check "can on prod is another entity: denied" "denied by policy" "$r"
 r="$(call query_readonly '{"name":"prod","sql":"SELECT 1"}')"
 check "the same template: prod is another entity, denied (not_permitted)" "denied by policy: not_permitted" "$r"
 r="$(call query_readonly '{"NAME":"app","sql":"SELECT 1"}')"
@@ -104,20 +106,19 @@ check "a case variant of the entity key is no entity to the policy: denied" "den
 "$tmp/ccsbx-policy" revoke "$id1" --reason test --socket "$PS" >/dev/null 2>&1
 
 # the broad example: everything but Db::"prod"
-id2="$(approve "$here/dbops/cedar/db-any-but-prod.example.cedar")" && ok "the example policy (all but prod) is approved" || bad "approve example"
+approve "$here/dbops/cedar/db-any-but-prod.example.cedar" && ok "the example policy (all but prod) is approved" || bad "approve example"
 r="$(call query_readonly '{"name":"app","sql":"SELECT 1"}')"
 check "example: app is allowed" 'connect_failed' "$r"
 r="$(call query_readonly '{"name":"prod","sql":"SELECT 1"}')"
 check "example: the forbid on Db::\"prod\" denies prod" "denied by policy" "$r"
 r="$(call query_readonly '{"NAME":"prod","sql":"SELECT 1"}')"
-case "$r" in *'"code":-32602'*) ok "example: {\"NAME\":\"prod\"} slips past the forbid (no entity) but db-ops refuses it: exact keys only";;
+case "$r" in *'unknown argument'*'"isError":true'*) ok "example: {\"NAME\":\"prod\"} slips past the forbid (no entity) but db-ops refuses it: exact keys only";;
   *) bad "a case-variant entity key must be refused by db-ops" "$r";; esac
 r="$(call query_readonly '{"sql":"SELECT 1"}')"
-check "example: no entity at all is refused by db-ops" '"code":-32602' "$r"
+check "example: no entity at all is refused by db-ops" 'is required' "$r"
 
 # logs: no SQL text, no value
 grep -q '"tool":"query_readonly"' "$tmp/wrap.log" && ! grep -q 'SELECT' "$tmp/wrap.log" && ok "db-ops logged its calls (via the wrapper's stderr) without the SQL" || bad "db-ops log" "$(tail -3 "$tmp/wrap.log")"
 ! grep -q '"db":"prod"' "$tmp/wrap.log" && ok "no call on prod ever reached db-ops" || bad "prod reached db-ops" "$(grep prod "$tmp/wrap.log")"
-grep -q '"event":"decide".*Db::\\"prod\\"\|"resource":"Db::\\"prod\\""' "$ST/audit.jsonl" 2>/dev/null; # informative only
 echo "1..$n"
 exit $fail

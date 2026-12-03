@@ -9,7 +9,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -205,9 +204,9 @@ func check(args []string, out, errw io.Writer) int {
 		}
 		if *connect && has {
 			s := &server.Server{Cfg: cfg, Passwords: pw, Backend: server.PG{}}
-			ans := canOnce(s, n)
-			fmt.Fprintf(out, "  %s\n", ans)
-			if !strings.Contains(ans, `"allowed":true`) {
+			v := s.CanVerdict(context.Background(), n)
+			fmt.Fprintf(out, "  can query_readonly: %s as %s: %s\n", v.Verdict, v.As, v.Reason)
+			if v.Verdict != "yes" {
 				rc = 1
 			}
 		}
@@ -218,22 +217,6 @@ func check(args []string, out, errw io.Writer) int {
 		}
 	}
 	return rc
-}
-
-// canOnce runs can(query_readonly, name) through the real server code and returns its text.
-func canOnce(s *server.Server, name string) string {
-	req := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"can","arguments":{"action":"query_readonly","name":%q}}}`+"\n", name)
-	var buf strings.Builder
-	s.Serve(context.Background(), strings.NewReader(req), &buf)
-	var r struct {
-		Result struct {
-			Content []struct{ Text string } `json:"content"`
-		} `json:"result"`
-	}
-	if json.Unmarshal([]byte(buf.String()), &r) != nil || len(r.Result.Content) == 0 {
-		return strings.TrimSpace(buf.String())
-	}
-	return r.Result.Content[0].Text
 }
 
 func roleSQL(args []string, out, errw io.Writer) int {

@@ -6,4 +6,7 @@ __pycache__/
 /bin/ccsbx-signer
 /dist/
 /bin/ccsbx-hostd
+/bin/ccsbx-policy
+/bin/ccsbx-dbops
+/dbops/.ccsbx-dbops-test
 image-side/bin/

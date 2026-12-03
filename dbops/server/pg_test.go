@@ -69,9 +69,9 @@ func TestPGReadOnlyAllow(t *testing.T) {
 	if r.isErr || *r.res.Rows[0][1] != "u7@example.test" || r.res.Rows[0][2] != nil {
 		t.Fatalf("values come back as text, NULL as null: %+v", r)
 	}
-	a := callCan(t, s, "query_readonly", "app")
-	if !a.Allowed || a.Role == nil || !contains(a.Role.Readable, "public.users") || contains(a.Role.Readable, "public.secrets") {
-		t.Fatalf("can() must say yes and list exactly the readable tables: %+v", a)
+	v, why, as := callCan(t, s, "app")
+	if v != "yes" || as != "ccsbx_ro_app@appdb" || !strings.Contains(why, "public.users") || strings.Contains(why, "public.secrets") {
+		t.Fatalf("can() must say yes and list exactly the readable tables: %s %s %s", v, as, why)
 	}
 }
 
@@ -118,7 +118,7 @@ func TestPGReadOnlyBlock(t *testing.T) {
 		t.Errorf("a later call must start read-only again: %+v", r)
 	}
 	// time cap
-	if r := callTool(t, s, "query_readonly", map[string]string{"name": "app", "sql": "SELECT pg_sleep(5)"}); !r.isErr || r.err.Code != "timeout" {
+	if r := callTool(t, s, "query_readonly", map[string]string{"name": "app", "sql": "SELECT pg_sleep(5)"}); r.err == nil || r.err.Code != "timeout" {
 		t.Errorf("pg_sleep(5) under a 1 s cap must time out: %+v", r)
 	}
 	// row cap
@@ -131,11 +131,11 @@ func TestPGReadOnlyBlock(t *testing.T) {
 	}
 	// a role that may write is refused before the statement runs, even a SELECT
 	r = callTool(t, s, "query_readonly", map[string]string{"name": "bad", "sql": "INSERT INTO users (email) VALUES ('via-bad') RETURNING id"})
-	if !r.isErr || r.err.Code != "role_not_read_only" || !strings.Contains(r.err.Message, "may_write_tables") {
+	if r.err == nil || r.err.Code != "role_not_read_only" || !strings.Contains(r.err.Message, "may_write_tables") {
 		t.Errorf("a role with INSERT must be refused by the role check: %+v", r)
 	}
-	if a := callCan(t, s, "query_readonly", "bad"); a.Allowed || a.Reason != "role_not_read_only" {
-		t.Errorf("can() on a writer role must say no: %+v", a)
+	if v, why, _ := callCan(t, s, "bad"); v != "no" || !strings.Contains(why, "may_write_tables") {
+		t.Errorf("can() on a writer role must say no: %s %s", v, why)
 	}
 	// and the layers hold one by one: with the role check switched off, the writer role's INSERT still
 	// fails in the read-only transaction
@@ -145,7 +145,7 @@ func TestPGReadOnlyBlock(t *testing.T) {
 	}
 	// the app's own (owner) role is refused too: it owns the tables
 	r = callTool(t, s, "query_readonly", map[string]string{"name": "owner", "sql": "SELECT 1"})
-	if !r.isErr || r.err.Code != "role_not_read_only" || !strings.Contains(r.err.Message, "owns_objects") {
+	if r.err == nil || r.err.Code != "role_not_read_only" || !strings.Contains(r.err.Message, "owns_objects") {
 		t.Errorf("the owner role must be refused: %+v", r)
 	}
 	if after := admin(t, "SELECT count(*)::text || ':' || max(email) FROM users"); after != before {
@@ -159,11 +159,3 @@ func TestPGReadOnlyBlock(t *testing.T) {
 	}
 }
 
-func contains(xs []string, x string) bool {
-	for _, y := range xs {
-		if y == x {
-			return true
-		}
-	}
-	return false
-}

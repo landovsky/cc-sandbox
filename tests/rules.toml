@@ -2115,3 +2115,23 @@ block = "tests/twin-go.sh ./cmd/ccsbx-hostd TestGrantFailsClosedBlock"
 invariants = [14]
 backends = ["unit"]
 where = "any"
+
+[[rule]]
+id = "dbops-readonly-at-db"
+title = "db-ops query_readonly changes nothing: writes, COMMIT/ROLLBACK escapes, a second statement, SET TRANSACTION READ WRITE, DO blocks, temp tables, sequences and server files are refused by postgres itself; a role that may write is refused before any statement; rows, bytes and time are capped"
+suite = "doors"
+allow = "tests/dbops-pg-test.sh TestPGReadOnlyAllow"
+block = "tests/dbops-pg-test.sh TestPGReadOnlyBlock"
+invariants = [4, 9]
+backends = ["unit"]
+where = "any"
+
+[[rule]]
+id = "dbops-entity-arg-exact"
+title = "db-ops acts only on the database named by the exact argument the policy server reads as Db::\"<name>\": a case variant, an extra key, a non-string or unknown name runs nothing"
+suite = "doors"
+allow = "tests/twin-go.sh ./dbops/server TestEntityArgExactAllow"
+block = "tests/twin-go.sh ./dbops/server TestEntityArgExactBlock"
+invariants = [9]
+backends = ["unit"]
+where = "any"

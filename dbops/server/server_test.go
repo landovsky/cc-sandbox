@@ -12,25 +12,23 @@ import (
 	"testing"
 )
 
-// fake is a Backend with fixed facts and rows. It records every call, and whether a statement got
-// past the gate (ran).
+// fake is a Backend with fixed facts and rows. It records every call that got past the role gate.
 type fake struct {
 	mu    sync.Mutex
 	facts RoleFacts
 	cols  []string
 	rows  [][][]byte
-	calls []string // "query <name>" / "ran <name>" / "facts <name>"
+	calls []string // "ran <name>" / "facts <name>"
 	err   error
 }
 
 func goodFacts() RoleFacts {
-	return RoleFacts{Role: "ccsbx_ro_app", Database: "appdb", TxReadOnly: "on", Readable: []string{"public.users"}}
+	return RoleFacts{Role: "ccsbx_ro_app", Database: "appdb", ServerVersion: "16.4", TxReadOnly: "on", Readable: []string{"public.users"}}
 }
 
 func (f *fake) note(s string) { f.mu.Lock(); f.calls = append(f.calls, s); f.mu.Unlock() }
 
 func (f *fake) Query(ctx context.Context, c Conn, gate Gate, sql string) (*Result, error) {
-	f.note("query " + c.Name)
 	facts := f.facts
 	if err := gate(&facts); err != nil {
 		return nil, err
@@ -58,13 +56,7 @@ func (f *fake) Facts(ctx context.Context, c Conn) (*RoleFacts, error) {
 func (f *fake) ran() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var out []string
-	for _, c := range f.calls {
-		if strings.HasPrefix(c, "ran ") || strings.HasPrefix(c, "facts ") {
-			out = append(out, c)
-		}
-	}
-	return out
+	return append([]string(nil), f.calls...)
 }
 
 const testCfg = `{"defaults":{"max_rows":3,"max_bytes":100,"statement_timeout_ms":1000},
@@ -104,11 +96,12 @@ func rpc(t *testing.T, s *Server, lines ...string) map[string]map[string]json.Ra
 }
 
 type toolRes struct {
-	isErr bool
-	res   *Result
-	err   *DBError
-	rpc   *rpcErr
-	text  string
+	isErr  bool     // a tool error or a JSON-RPC error
+	rpcErr bool     // a JSON-RPC error
+	res    *Result  // a query's rows
+	err    *DBError // a query's DB error (nil for argument errors, which are plain text)
+	text   string
+	sc     map[string]any // structuredContent (can)
 }
 
 func callRaw(t *testing.T, s *Server, params string) toolRes {
@@ -118,24 +111,25 @@ func callRaw(t *testing.T, s *Server, params string) toolRes {
 		t.Fatalf("no reply to %s", params)
 	}
 	var out toolRes
-	if e, ok := r["error"]; ok {
-		out.rpc = &rpcErr{}
-		json.Unmarshal(e, out.rpc)
-		out.isErr = true
+	if _, ok := r["error"]; ok {
+		out.isErr, out.rpcErr, out.text = true, true, string(r["error"])
 		return out
 	}
 	var res struct {
-		Content []struct{ Text string } `json:"content"`
-		IsError bool                    `json:"isError"`
+		Content           []struct{ Text string } `json:"content"`
+		IsError           bool                    `json:"isError"`
+		StructuredContent map[string]any          `json:"structuredContent"`
 	}
 	if err := json.Unmarshal(r["result"], &res); err != nil || len(res.Content) != 1 {
 		t.Fatalf("bad result: %s", r["result"])
 	}
-	out.text, out.isErr = res.Content[0].Text, res.IsError
+	out.text, out.isErr, out.sc = res.Content[0].Text, res.IsError, res.StructuredContent
 	if res.IsError {
-		out.err = &DBError{}
-		json.Unmarshal([]byte(out.text), out.err)
-	} else {
+		var e DBError
+		if json.Unmarshal([]byte(out.text), &e) == nil && e.Code != "" {
+			out.err = &e
+		}
+	} else if out.sc == nil {
 		out.res = &Result{}
 		json.Unmarshal([]byte(out.text), out.res)
 	}
@@ -148,72 +142,68 @@ func callTool(t *testing.T, s *Server, tool string, args map[string]string) tool
 	return callRaw(t, s, string(b))
 }
 
-func callCan(t *testing.T, s *Server, action, name string) CanAnswer {
-	t.Helper()
-	r := callTool(t, s, "can", map[string]string{"action": action, "name": name})
-	var a CanAnswer
-	if r.rpc != nil || json.Unmarshal([]byte(r.text), &a) != nil {
-		t.Fatalf("can: %+v", r)
-	}
-	return a
+// canArgs is the can tool's input for db-ops: the action and the entity argument. Its shape is
+// mcpserve's (the flat form: the entity args at the top level, next to action).
+func canArgs(name string) string {
+	return fmt.Sprintf(`{"name":"can","arguments":{"action":"query_readonly","name":%q}}`, name)
 }
 
-// The policy server reads arguments.name as the Cedar resource Db::"<name>". A call this server reads
-// with the exact same key and value reaches the database it names.
+func callCan(t *testing.T, s *Server, name string) (verdict, reason, as string) {
+	t.Helper()
+	r := callRaw(t, s, canArgs(name))
+	if r.isErr || r.sc == nil {
+		t.Fatalf("can: %+v", r)
+	}
+	v, _ := r.sc["verdict"].(string)
+	why, _ := r.sc["reason"].(string)
+	a, _ := r.sc["as"].(string)
+	return v, why, a
+}
+
+// The policy server reads arguments.name as the Cedar resource Db::"<name>". A call with exactly that
+// key reaches the database it names, and nothing else does.
 func TestEntityArgExactAllow(t *testing.T) {
 	f := &fake{facts: goodFacts(), cols: []string{"n"}, rows: [][][]byte{{[]byte("1")}}}
 	s, _ := newTestServer(t, f)
-	r := callRaw(t, s, `{"name":"query_readonly","arguments":{"name":"app","sql":"SELECT 1"}}`)
-	if r.isErr || r.res.RowCount != 1 {
+	if r := callRaw(t, s, `{"name":"query_readonly","arguments":{"name":"app","sql":"SELECT 1"}}`); r.isErr || r.res.RowCount != 1 {
 		t.Fatalf("an exact call must run: %+v", r)
 	}
-	r = callRaw(t, s, `{"name":"can","arguments":{"action":"query_readonly","name":"prod"},"_meta":{"progressToken":1}}`)
-	if r.isErr {
-		t.Fatalf("can with _meta must run: %+v", r)
+	if v, _, as := callCan(t, s, "prod"); v != "yes" || as != "ccsbx_ro_prod@proddb" {
+		t.Fatalf("can on prod: %s as %s", v, as)
 	}
 	if got := f.ran(); len(got) != 2 || got[0] != "ran app" || got[1] != "facts prod" {
 		t.Fatalf("the backend must see exactly the named databases: %v", got)
 	}
 }
 
-// Any spelling the policy server would read differently from this server is refused before the
-// database is touched: a case variant (Go's encoding/json would fill Name from "NAME"), a duplicate
-// (Go keeps the last), an unknown key, or a non-string entity.
+// A spelling the policy server would read as another entity, or as none, never reaches a database:
+// a case variant of the key, an extra key, a non-string or missing entity, a name not configured.
+// (Duplicate keys and case variants of params' own keys are refused by the endpoint, E2, and by
+// mcpserve's parser.)
 func TestEntityArgExactBlock(t *testing.T) {
 	f := &fake{facts: goodFacts()}
 	s, _ := newTestServer(t, f)
 	bad := map[string]string{
 		"upper-case key the policy sees as no entity": `{"name":"query_readonly","arguments":{"NAME":"prod","sql":"SELECT 1"}}`,
-		"title-case key":                    `{"name":"query_readonly","arguments":{"Name":"prod","sql":"SELECT 1"}}`,
-		"both spellings":                    `{"name":"query_readonly","arguments":{"name":"app","Name":"prod","sql":"SELECT 1"}}`,
-		"duplicate key, last one differs":   `{"name":"query_readonly","arguments":{"name":"app","name":"prod","sql":"SELECT 1"}}`,
-		"unicode fold of sql (long s)":      `{"name":"query_readonly","arguments":{"name":"app","ſql":"SELECT 1"}}`,
-		"extra argument":                    `{"name":"query_readonly","arguments":{"name":"app","sql":"SELECT 1","db":"prod"}}`,
-		"entity as an array":                `{"name":"query_readonly","arguments":{"name":["prod"],"sql":"SELECT 1"}}`,
-		"entity as an object":               `{"name":"query_readonly","arguments":{"name":{"x":"prod"},"sql":"SELECT 1"}}`,
-		"entity as a number":                `{"name":"query_readonly","arguments":{"name":1,"sql":"SELECT 1"}}`,
-		"entity missing":                    `{"name":"query_readonly","arguments":{"sql":"SELECT 1"}}`,
-		"arguments key in another case":     `{"name":"query_readonly","Arguments":{"name":"prod","sql":"SELECT 1"}}`,
-		"duplicate arguments object":        `{"name":"query_readonly","arguments":{"name":"app","sql":"SELECT 1"},"arguments":{"name":"prod","sql":"SELECT 1"}}`,
-		"can with the entity in a case var": `{"name":"can","arguments":{"action":"query_readonly","NAME":"prod"}}`,
-		"tool name in another case":         `{"name":"Query_Readonly","arguments":{"name":"prod","sql":"SELECT 1"}}`,
-		"arguments not an object":           `{"name":"query_readonly","arguments":"name=prod"}`,
+		"title-case key":                  `{"name":"query_readonly","arguments":{"Name":"prod","sql":"SELECT 1"}}`,
+		"both spellings":                  `{"name":"query_readonly","arguments":{"name":"app","Name":"prod","sql":"SELECT 1"}}`,
+		"unicode fold of sql (long s)":    `{"name":"query_readonly","arguments":{"name":"app","ſql":"SELECT 1"}}`,
+		"extra argument":                  `{"name":"query_readonly","arguments":{"name":"app","sql":"SELECT 1","db":"prod"}}`,
+		"entity as an array":              `{"name":"query_readonly","arguments":{"name":["prod"],"sql":"SELECT 1"}}`,
+		"entity as an object":             `{"name":"query_readonly","arguments":{"name":{"x":"prod"},"sql":"SELECT 1"}}`,
+		"entity as a number":              `{"name":"query_readonly","arguments":{"name":1,"sql":"SELECT 1"}}`,
+		"entity missing":                  `{"name":"query_readonly","arguments":{"sql":"SELECT 1"}}`,
+		"tool name in another case":       `{"name":"Query_Readonly","arguments":{"name":"prod","sql":"SELECT 1"}}`,
+		"arguments not an object":         `{"name":"query_readonly","arguments":"name=prod"}`,
+		"a name in another case":          `{"name":"query_readonly","arguments":{"name":"PROD","sql":"SELECT 1"}}`,
+		"a name with a trailing space":    `{"name":"query_readonly","arguments":{"name":"prod ","sql":"SELECT 1"}}`,
+		"a name the config doesn't have":  `{"name":"query_readonly","arguments":{"name":"../prod","sql":"SELECT 1"}}`,
+		"can with the entity key in caps": `{"name":"can","arguments":{"action":"query_readonly","NAME":"prod"}}`,
 	}
 	for what, p := range bad {
-		if r := callRaw(t, s, p); r.rpc == nil {
-			t.Errorf("%s: must be refused as invalid params, got %+v", what, r)
+		if r := callRaw(t, s, p); !r.isErr {
+			t.Errorf("%s: must be refused, got %+v", what, r)
 		}
-	}
-	// a name that matches no configured database (case included) runs nothing
-	for _, n := range []string{"PROD", "prod ", "Prod", "prod\u0000", "../prod"} {
-		if r := callTool(t, s, "query_readonly", map[string]string{"name": n, "sql": "SELECT 1"}); !r.isErr || r.err.Code != "unknown_db" {
-			t.Errorf("name %q: want unknown_db, got %+v", n, r)
-		}
-	}
-	// top-level case variants: a "Method" the bridge or endpoint would read differently
-	got := rpc(t, s, `{"jsonrpc":"2.0","id":2,"Method":"tools/call","method":"tools/list"}`, `{"jsonrpc":"2.0","id":3,"id":4,"method":"ping"}`)
-	if got["null"] == nil || got["2"] != nil || got["3"] != nil || got["4"] != nil {
-		t.Errorf("ambiguous messages must be refused with id null: %v", got)
 	}
 	if r := f.ran(); len(r) != 0 {
 		t.Fatalf("nothing may reach the database: %v", r)
@@ -237,14 +227,14 @@ func TestRoleCheckGatesEveryQuery(t *testing.T) {
 		f := &fake{facts: facts}
 		s, _ := newTestServer(t, f)
 		r := callTool(t, s, "query_readonly", map[string]string{"name": "app", "sql": "SELECT 1"})
-		if !r.isErr || r.err.Code != "role_not_read_only" {
+		if !r.isErr || r.err == nil || r.err.Code != "role_not_read_only" {
 			t.Errorf("%s: want role_not_read_only, got %+v", what, r)
 		}
 		if len(f.ran()) != 0 {
 			t.Errorf("%s: the statement must not run", what)
 		}
-		if a := callCan(t, s, "query_readonly", "app"); a.Allowed || a.Reason != "role_not_read_only" || len(a.Problems) == 0 {
-			t.Errorf("%s: can() must say no and why: %+v", what, a)
+		if v, why, _ := callCan(t, s, "app"); v != "no" || !strings.Contains(why, "role_not_read_only") {
+			t.Errorf("%s: can() must say no and why: %s %s", what, v, why)
 		}
 	}
 	// a membership the config allows (pg_read_all_data) passes
@@ -276,28 +266,26 @@ func TestCapsTruncateInsteadOfHoldingEverything(t *testing.T) {
 	if l := s.Cfg.Limits("prod"); l.MaxRows != 50 || l.MaxBytes != 100 || l.StmtTimeoutMS != 1000 {
 		t.Fatalf("per-db caps override the defaults: %+v", l)
 	}
-	if r := callTool(t, s, "query_readonly", map[string]string{"name": "app", "sql": strings.Repeat("x", MaxSQLBytes+1)}); !r.isErr || r.err.Code != "sql_too_long" {
+	if r := callTool(t, s, "query_readonly", map[string]string{"name": "app", "sql": strings.Repeat("x", MaxSQLBytes+1)}); r.err == nil || r.err.Code != "sql_too_long" {
 		t.Fatalf("over-long sql: %+v", r)
 	}
 }
 
-func TestNoPasswordNoUnknownDBNoAction(t *testing.T) {
+func TestNoPasswordNoReachNoGuess(t *testing.T) {
 	f := &fake{facts: goodFacts()}
 	s, _ := newTestServer(t, f)
-	if r := callTool(t, s, "query_readonly", map[string]string{"name": "nopw", "sql": "SELECT 1"}); !r.isErr || r.err.Code != "no_credential" {
+	if r := callTool(t, s, "query_readonly", map[string]string{"name": "nopw", "sql": "SELECT 1"}); r.err == nil || r.err.Code != "no_credential" {
 		t.Errorf("a db with no password: %+v", r)
 	}
-	if a := callCan(t, s, "drop_table", "app"); a.Allowed || a.Reason != "unknown_action" {
-		t.Errorf("an action db-ops doesn't have: %+v", a)
+	if v, why, _ := callCan(t, s, "nopw"); v != "unverified" || !strings.Contains(why, "no_credential") {
+		t.Errorf("can on a db with no password can't check: %s %s", v, why)
 	}
-	if a := callCan(t, s, "query_readonly", "nope"); a.Allowed || a.Reason != "unknown_db" {
-		t.Errorf("unknown db: %+v", a)
+	if v, why, _ := callCan(t, s, "app"); v != "yes" || !strings.Contains(why, "3 rows") || !strings.Contains(why, "public.users") {
+		t.Errorf("can on a good db names caps and tables: %s %s", v, why)
 	}
-	if a := callCan(t, s, "query_readonly", "app"); !a.Allowed || a.Limits.MaxRows != 3 || a.Role.Readable[0] != "public.users" {
-		t.Errorf("a good db: %+v", a)
-	}
-	if len(f.ran()) != 1 {
-		t.Errorf("only the good can() reaches the backend: %v", f.ran())
+	f.err = &DBError{Code: "connect_failed", Message: "cannot reach"}
+	if v, why, _ := callCan(t, s, "app"); v != "unverified" || !strings.Contains(why, "connect_failed") {
+		t.Errorf("an unreachable db is unverified, never yes: %s %s", v, why)
 	}
 }
 
@@ -309,46 +297,34 @@ func TestLogHasNoSQLOrValues(t *testing.T) {
 	f.err = &DBError{Code: "sql_error", SQLState: "23505", Message: "Key (email)=(carol@secret.test) exists"}
 	callTool(t, s, "query_readonly", map[string]string{"name": "app", "sql": "SELECT 'dave@secret.test'"})
 	l := log.String()
-	if strings.Count(l, "\n") != 2 || !strings.Contains(l, `"sql_sha256"`) || !strings.Contains(l, `"rows":1`) {
-		t.Fatalf("want two log lines with a hash and counts: %s", l)
+	if strings.Count(l, "\n") != 2 || !strings.Contains(l, `"sql_sha256"`) || !strings.Contains(l, `"rows":1`) || !strings.Contains(l, `"sqlstate":"23505"`) {
+		t.Fatalf("want two log lines with a hash, counts and the sqlstate: %s", l)
 	}
 	if strings.Contains(l, "secret.test") || strings.Contains(l, "SELECT") {
 		t.Fatalf("a value or the SQL reached the log: %s", l)
 	}
 }
 
-func TestProtocol(t *testing.T) {
+func TestToolsFollowTheConvention(t *testing.T) {
 	s, _ := newTestServer(t, &fake{facts: goodFacts()})
-	got := rpc(t, s,
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`,
-		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
-		`{"jsonrpc":"2.0","id":"two","method":"tools/list"}`,
-		`{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"file:///etc/passwd"}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"ping"}`,
-		`[{"jsonrpc":"2.0","id":5,"method":"ping"}]`,
-		`{"jsonrpc":"2.0","id":1.5,"method":"ping"}`,
-	)
-	if !strings.Contains(string(got["1"]["result"]), `"protocolVersion":"2025-03-26"`) {
-		t.Errorf("initialize echoes a supported version: %s", got["1"]["result"])
+	if err := s.MCP().Validate(); err != nil {
+		t.Fatalf("mcpserve's convention: %v", err)
 	}
+	got := rpc(t, s, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
 	var tl struct {
 		Tools []struct {
 			Name        string
-			InputSchema map[string]any `json:"inputSchema"`
+			InputSchema struct {
+				Properties map[string]struct{ Enum []string }
+			} `json:"inputSchema"`
 		}
 	}
-	json.Unmarshal(got[`"two"`]["result"], &tl)
-	if len(tl.Tools) != 2 || tl.Tools[0].Name != "query_readonly" || tl.Tools[1].Name != "can" || tl.Tools[0].InputSchema["additionalProperties"] != false {
-		t.Errorf("tools/list: %s", got[`"two"`]["result"])
+	json.Unmarshal(got["1"]["result"], &tl)
+	if len(tl.Tools) != 2 || tl.Tools[0].Name != "query_readonly" || tl.Tools[1].Name != "can" {
+		t.Fatalf("tools/list: %s", got["1"]["result"])
 	}
-	if !strings.Contains(string(got["3"]["error"]), "-32601") {
-		t.Errorf("only tools: %s", got["3"]["error"])
-	}
-	if got["4"]["result"] == nil || got["null"] == nil {
-		t.Errorf("ping answers; a batch or a float id is refused with id null: %v", got)
-	}
-	if len(got) != 5 {
-		t.Errorf("one reply per request, none for the notification: %v", got)
+	if e := tl.Tools[0].InputSchema.Properties["name"].Enum; strings.Join(e, ",") != "app,nopw,prod" {
+		t.Fatalf("the entity's enum is the configured databases: %v", e)
 	}
 }
 
@@ -361,8 +337,7 @@ func TestConcurrentCallsKeepTheirIDs(t *testing.T) {
 		db := []string{"app", "prod"}[i%2]
 		lines = append(lines, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"query_readonly","arguments":{"name":%q,"sql":"SELECT %d"}}}`, i, db, i))
 	}
-	got := rpc(t, s, lines...)
-	if len(got) != 40 {
+	if got := rpc(t, s, lines...); len(got) != 40 {
 		t.Fatalf("want 40 replies, got %d", len(got))
 	}
 	if n := len(f.ran()); n != 40 {

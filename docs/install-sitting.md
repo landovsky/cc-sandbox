@@ -34,6 +34,7 @@ Written by cc-sandbox:#45xw on 2026-12-03 from main `a3f6961` (9b checked at `e2
 - [ ] 3. Gate M steps 10–14 (the install, the reboot, the ACCEPT), then `Arm!`
 - [ ] 4. Re-install with the new digests (FD2, FD3, FD5): steps 5, 9 and 10 again
 - [ ] 5. The doors: egress (FD4) and model (FD2), with the second setup-token
+- [ ] 5g. Pin the new fence on hp, then one real model answer (only if ❓ 55b2 = yes)
 - [ ] 6. Nightly self-test registration (C21)
 - [ ] 7. The dotfiles deploy (#2xq4), with the dev manager
 - [ ] 8. The C25 run (#2ttf)
@@ -225,9 +226,93 @@ Expect three lines, with both revoke URLs in `revoke_doors`, and `check` exits 0
 
 **5f. One start with a forwarder:** gate-m.md step 14 once more. What changes: the line `no docker_doors configured: this session has no forwarder` must **not** appear any more. While the pane runs, `sudo docker ps --filter label=ccsbx.role=fwd` shows one `ccsbx-fwd-<sid>-g1`. Stop the session afterwards.
 
-**Known gap, not a failure:** a real model answer inside a fence is not possible yet. `e2e-hello` runs under `e2e-default`, which allows only `billing=stub`, and the model door answers 403 to stub. `dev-default` + `subscription` would get a real answer, but `pins.toml` is empty, so the new fence digest is only a candidate, and a candidate runs only under `e2e-*` profiles. The probe in 5d proves the door-to-Anthropic leg. The full fence → fwd → door → model path waits for the fence digest to be in `pins.toml` (`ccsbx pin-promote`, or a reviewed hand edit plus a re-install, which copies it to `/etc/ccsbx/pins.toml`).
+**Known gap, not a failure:** a real model answer inside a fence is not possible yet. `e2e-hello` runs under `e2e-default`, which allows only `billing=stub`, and the model door answers 403 to stub. `dev-default` + `subscription` would get a real answer, but `pins.toml` is empty, so the new fence digest is only a candidate, and a candidate runs only under `e2e-*` profiles. The probe in 5d proves the door-to-Anthropic leg. Step 5g closes this gap if you answer ❓ 55b2 with yes.
 
 Checkpoint: both door units are active, the probe gave 200, the three root config lines are in place, and a start shows a forwarder.
+
+## 5g. Pin the new fence on hp, then one real model answer · ~25 min · only if ❓ 55b2 = yes
+
+If your answer to ❓ cc-sandbox:55b2 is no, skip this step. Then a fenced session gets a real model answer only after the full gate (hp AND future-two green).
+
+What this does: it promotes the new fence digest from *candidate* (which runs only under `e2e-*` profiles) to *production* (which also runs under `dev-default`). This takes the image gate H2 (invariant 26) one step: H2 asks for a green full suite on hp **and** future-two. future-two has no fence leg yet, so this pin uses `--hosts hp-ubuntu`, and `pins.toml` records that (`promoted = "hp-ubuntu"`).
+
+**Read this first: what the evidence is and what it is not.** There is no root-path run of the rule table yet. `ccsbx selftest --root` only sets a label (`evidence` is true only when you write `helper`). Every docker twin also forces `CCSBX_ROOT=direct` and runs `docker` itself (`tests/fence-test.sh:20`). So the evidence for this pin is two things together, and neither proves enough on its own:
+1. **The full rule table on the new digest, in direct mode** (`evidence=false`, written as `root=direct`; this run never claims `helper`). It shows that each rule's allow and block twin passes against this image.
+2. **The real root path on the same digest:** Gate M steps 12–14 re-run in 4d, plus 5f. They show that hostd → `ccsbx-root run` → fence + forwarder starts this image with the root checks on.
+
+`result.json` says `green` for hp only when (1) has `fail=0`, and (2) passed. **You** are the one who attests to that, not a tool. Its `pending` count goes into the commit message: pending twins are rules with no twin yet. The docker `doors` and `approvals` suites are all pending today.
+
+**5g-1. Run the rule table on the new digest.** Docker runs as you only before Gate M step 10, and after it only through `sudo`. Pick the case that applies:
+
+- **Preferred: the new `FENCE` digest is ready before Gate M step 10** (the Phase 0 runs finished during steps 1–9). Run it as you, at that point, before step 10. Then no repo code runs as root:
+  ```
+  FENCE=<the new fence digest, 4a>
+  docker pull "$FENCE"
+  CCSBX_TEST_IMAGE="$FENCE" dist/ccsbx selftest --backend docker --root direct --json > /tmp/st-docker.json; echo "exit=$?"
+  dist/ccsbx selftest --backend unit --root direct --json > /tmp/st-unit.json; echo "exit=$?"
+  ```
+- **Otherwise (after Gate M): through `sudo`.** This runs the repo's test scripts as root, the same kind of risk as Gate M step 7. Run it only on the tree you reviewed in step 1, with no agents running:
+  ```
+  sudo env PATH="$HOME/.local/go/bin:$PATH" GOTOOLCHAIN=local CCSBX_TEST_IMAGE="$FENCE" dist/ccsbx selftest --backend docker --root direct --json > /tmp/st-docker.json; echo "exit=$?"
+  dist/ccsbx selftest --backend unit --root direct --json > /tmp/st-unit.json; echo "exit=$?"
+  ```
+  (The unit backend needs no docker and runs as you.) Some twins check which uid did what. As root, such a twin can fail where it would pass as you. If a twin fails only in this mode, write it down and do not pin. Send its name to the manager.
+
+Expect both to end with `exit=0`. Then look at the counts:
+```
+python3 -c 'import json,sys; [print(f, json.load(open(f))["counts"]) for f in sys.argv[1:]]' /tmp/st-docker.json /tmp/st-unit.json
+```
+Expect `fail` to be 0 or missing in both. Any `fail` > 0: **stop, do not pin**, and send the red twins' names to the manager (`python3 -c 'import json; [print(r["id"], r["twin"]) for r in json.load(open("/tmp/st-docker.json"))["results"] if r["status"]!="pass" and r["status"]!="pending"]'`; the status words are those of `internal/rules`).
+
+**5g-2. The Claude Code version inside the image:**
+```
+CC=$(sudo docker run --rm --entrypoint claude "$FENCE" --version | awk '{print $1}'); echo "$CC"
+```
+Expect a version like `2.1.329`. If the output is something else, stop and send it to the manager.
+
+**5g-3. Build `result.json` and promote:**
+```
+printf '{"suite":"full","ref":"%s","hosts":{"hp-ubuntu":"green"}}\n' "$FENCE" > /tmp/pin-result.json
+dist/ccsbx pin-check --image "$FENCE" --profile dev-default --root helper; echo "exit=$?"
+dist/ccsbx pin-promote --ref "$FENCE" --cc "$CC" --result /tmp/pin-result.json --hosts hp-ubuntu
+dist/ccsbx pin-check --image "$FENCE" --profile dev-default --root helper; echo "exit=$?"
+git diff pins.toml
+```
+Expect: the first `pin-check` prints `ccsbx pin-check: refused: ... a candidate digest (not in pins.toml): only e2e-* profiles may run it` and `exit=2`. `pin-promote` prints `pinned <ref> in pins.toml`. The second `pin-check` prints `production` and `exit=0`. The diff is one new block `[[pin]] ref = ... cc = ... promoted = "hp-ubuntu"`. If `pin-promote` says `already pinned` or `not green on`, read the message and stop.
+
+**5g-4. Commit `pins.toml`.** It is a reviewed file. You are the reviewer here, and the counts go in the message:
+```
+git add pins.toml
+git commit -m "pins: promote $FENCE on hp-ubuntu only (❓ 55b2): rule table direct-mode docker+unit fail=0 (pending: <N docker>, <N unit>), root path 4d+5f passed; future-two not yet (H2 full gate open)"
+```
+
+**5g-5. Re-install, so that root reads the new pins** (`/etc/ccsbx/pins.toml` is root's copy and is never read from the repo). This is the same command as in 5e, so the 5e rules apply: hostd restart, and the two door lines again:
+```
+sudo units/install-linux.sh install --yes --image "$FENCE" --side-image "$SIDE" --revoke-doors http://127.0.0.1:8091,http://127.0.0.1:8092
+sudo systemctl restart ccsbx-hostd.service
+sudoedit /etc/ccsbx/ccsbx-root.toml        # add docker_doors and docker_fwd_image again (5e)
+sudo diff pins.toml /etc/ccsbx/pins.toml && echo "root has the pin"
+units/install-linux.sh check; echo "exit=$?"
+```
+Expect `root has the pin`, and `check` exits 0. (If Phase 7 has already re-run the install with `--hub-url`, add that flag here as well.)
+
+**5g-6. One real model answer** (dev-default + subscription, through fence → fwd → model door):
+```
+sed -e 's/"profile":"e2e-default","billing":"stub"/"profile":"dev-default","billing":"subscription"/' \
+    -e 's/lid-e2e-hello-1/lid-real-hi-1/g' -e 's/cc-sandbox:e2e-hello/cc-sandbox:real-hi/' \
+    tests/specs/e2e-hello.json > /tmp/real-hi.json
+grep -c '"billing":"subscription"' /tmp/real-hi.json
+ccsbx start --spec /tmp/real-hi.json --json; echo "exit=$?"
+SID=<the sid from the reply>
+sudo ccsbx-root attach "$SID"
+```
+Expect: `1`, then a StartReply and `exit=0`. In the pane, Claude Code answers the brief "say hi" with a real reply, not `STUB-OK` and not an auth error. Then, from another window: `sudo tail -n 3 /var/log/ccsbx-model/model.log` shows a `done` line with this `sid`, a model, and token counts, and no text. Leave the pane (outer tmux prefix and `d`), then `ccsbx stop "$SID"`.
+
+If the start is refused: `image_not_pinned` or `pins:` means root does not have the pin (5g-5). `profile_not_approved` means the signer scope has no `dev-default:subscription` (5b). If the pane shows a model error: `sudo journalctl -u ccsbx-model -n 30 --no-pager`. A 403 means the billing claim is not `subscription`. A 503 means the credential is missing or dead (5d).
+
+**Undo:** `git revert` the pins commit, then repeat 5g-5 (re-install, restart hostd, add the door lines again). The digest is then a candidate again, and `dev-default` starts are refused.
+
+Checkpoint: the pin is committed and in `/etc/ccsbx/pins.toml`, and one fenced session got a real answer through the model door.
 
 ## 6. Nightly self-test registration (C21) · ~10 min
 
@@ -293,7 +378,7 @@ Checkpoint: the hub is native, `hub-probe` OK, `check` exits 0, and the live too
 
 Two facts to check against the block before you run it:
 - `e2e/07-workday` runs `docker` directly as you (direct mode). After Gate M that fails for you, just like the nightlies in Phase 6. The block must say how it gets docker: helper mode, or `sudo`.
-- A real model under `dev-default` needs the fence digest in `pins.toml` (see 5f). Under `e2e-default` the model is the stub.
+- A real model under `dev-default` needs the fence digest in `pins.toml` (5g). Under `e2e-default` the model is the stub.
 
 ## Undo, in one place
 

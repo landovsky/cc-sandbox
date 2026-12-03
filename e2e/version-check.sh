@@ -13,7 +13,7 @@ e2e_require_head() {
   local head b v h full bad=""
   head="$(git -C "$repo" rev-parse -q --verify HEAD 2>/dev/null)" || { echo "e2e: cannot read HEAD of $repo"; return 1; }
   for b in "$@"; do
-    v="$("$b" version 2>/dev/null | head -1 | awk '{print $NF}')"; h="${v%-dirty}"; full=""
+    v="$("$b" version 2>/dev/null | head -1 | awk '{print $NF}')"; h="${v%-dirty}"; h="${h##*-g}"; full=""   # describe's tag form vX-N-g<sha>
     [[ "$h" =~ ^[0-9a-f]{7,40}$ ]] && full="$(git -C "$repo" rev-parse -q --verify "$h^{commit}" 2>/dev/null)"
     [ -n "$full" ] && [ "$full" = "$head" ] || bad="$bad $(basename "$b")=${v:-no-version}"
   done

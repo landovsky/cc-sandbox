@@ -61,7 +61,7 @@ systemctl is-active --quiet ccsbx-mcp && journalctl -u ccsbx-mcp -o cat -b 2>/de
 # the installed binaries are this checkout's HEAD (e2e/version-check.sh; E2E_ALLOW_STALE=1 to run anyway, and say so)
 here="$(cd "$(dirname "$0")" && pwd)"; . "$here/version-check.sh"
 if [ -x "$CCSBX" ]; then
-  vb=("$CCSBX"); for b in /usr/local/libexec/ccsbx/ccsbx-hostd "$PBIN"; do [ -x "$b" ] && vb+=("$b"); done
+  vb=("$CCSBX"); for b in /usr/local/bin/ccsbx /usr/local/sbin/ccsbx-root /usr/local/libexec/ccsbx/ccsbx-hostd "$PBIN"; do [ -x "$b" ] && vb+=("$b"); done
   v="$(e2e_require_head "$here/.." "${vb[@]}")" || pf="$pf; $v"
 fi
 if [ -n "$pf" ]; then bad "preflight: the installed policy call can run" "missing:${pf#;}"; exit 0; fi

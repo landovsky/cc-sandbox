@@ -50,7 +50,7 @@ $EGRESS_LOG_CMD -n 1 >/dev/null 2>&1 || pf="$pf; the egress door's journal reada
 $MODEL_LOG_CMD -n 1 >/dev/null 2>&1 || pf="$pf; the model door's journal readable ($MODEL_LOG_CMD)"
 # the installed binaries are this checkout's HEAD (e2e/version-check.sh; E2E_ALLOW_STALE=1 to run anyway, and say so)
 . "$here/version-check.sh"
-[ -x "$CCSBX" ] && { vb=("$CCSBX"); [ -x /usr/local/libexec/ccsbx/ccsbx-hostd ] && vb+=(/usr/local/libexec/ccsbx/ccsbx-hostd); v="$(e2e_require_head "$here/.." "${vb[@]}")" || pf="$pf; $v"; }
+[ -x "$CCSBX" ] && { vb=("$CCSBX"); for b in /usr/local/sbin/ccsbx-root /usr/local/libexec/ccsbx/ccsbx-hostd; do [ -x "$b" ] && vb+=("$b"); done; v="$(e2e_require_head "$here/.." "${vb[@]}")" || pf="$pf; $v"; }
 if [ -n "$pf" ]; then bad "preflight: the installed workday can run" "missing:${pf#;}"; exit 0; fi
 mkdir -p "$LOGD"
 ok "preflight: helper-mode hostd answers, ccsbx-root is root-owned, gh and both door journals are readable"

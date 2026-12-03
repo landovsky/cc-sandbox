@@ -568,7 +568,8 @@ Direct mode (`e2e/08-policy-call`: stub agent, fake tool, test seed) was green o
 This is the installed twin, `e2e/policy-call-installed`. It has **never run**.
 
 **Before you start, all of these must be true** (the script's preflight names what is missing):
-- **The profile is `dev-mcp`** (built in since #566a, so no rebuild): `dev-default`'s caps and mode, hp only, billing
+- **The profile is `dev-mcp`** (built in since #566a: no extra rebuild, as long as Phase 4 installed from a main that
+  has it; else a start says `profile "dev-mcp" is not approved in this build`): `dev-default`'s caps and mode, hp only, billing
   api or subscription, and `"mcp": ["ccf", "k8s-ops"]`. `dev-default` grants nothing. Every call still goes through
   the policy server. Phase 4's install put `dev-mcp:api|subscription` in the signer scope (the installer builds the pairs from
   `profiles/*.json`): its output line `signer scope:` lists it. `dev-mcp-db` adds db-ops, and a start of it is refused until
@@ -728,8 +729,8 @@ Authorization --key-prefix "Bearer "]` (the key file: `sudo install -o ccsbx-mcp
    Check `units/install-linux.sh check; echo "exit=$?"` → `exit=0`. Without the `docker_audiences` line, ccsbx-root
    refuses the file: `docker_doors has an mcp door but docker_audiences lacks ccsbx-mcp …`. That is the guard, not a bug.
    A later `install` drops these lines again (see the note under 5e).
-5. **A start still works.** 5f once more: a start shows a forwarder, and nothing in the pane mentions MCP. No profile
-   grants a server yet, so the fence's managed MCP is still `ccf` only.
+5. **A start still works.** 5f once more: a start shows a forwarder, and nothing in the pane mentions MCP. `dev-default`
+   grants no server, so its fence's managed MCP is still `ccf` only (`dev-mcp` / `dev-mcp-db` grant k8s-ops / db-ops).
 
 The first real grants are built in: `dev-mcp` (k8s-ops) and `dev-mcp-db` (k8s-ops, db-ops), #566a. Another grant
 means adding `"mcp": ["ccf", "<name>"]` to a profile, registering `<name>` (A4a), then a rebuild and a re-install

@@ -26,6 +26,8 @@ out="$(e2e_require_head "$r" "$(stub ccsbx "ccsbx $new-dirty")")" \
 if out="$(e2e_require_head "$r" "$(stub ccsbx "ccsbx $new")" "$(stub ccsbx-hostd "ccsbx-hostd $old")")"; then bad "an older commit's build is refused" "returned 0"
 else grep -q "ccsbx-hostd=$old" <<<"$out" && ! grep -q "ccsbx=" <<<"$out" && grep -q "make build" <<<"$out" \
   && ok "a build of an older commit is refused, naming only the stale binary and saying run make build" || bad "the refusal names the stale binary" "$out"; fi
+out="$(e2e_require_head "$r" "$(stub ccsbx "ccsbx v1.0-2-g$new")")" \
+  && ok "describe's tag form (v1.0-2-g<sha>, once a tag exists) of HEAD passes" || bad "tag-form HEAD build passes" "$out"
 out="$(e2e_require_head "$r" "$(stub ccsbx "ccsbx dev")")" && bad "an unversioned (go build) binary is refused" "returned 0" \
   || ok "an unversioned binary (plain go build: 'dev') is refused"
 out="$(e2e_require_head "$r" "$(stub ccsbx "ccsbx --output=$tmp/x")")"; rc=$?

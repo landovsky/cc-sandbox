@@ -30,6 +30,7 @@ test: vet
 	tests/policy-mcp-test.sh      # the real MCP endpoint asking the real policy server (two Go modules, one contract)
 	tests/fence-cleanup-test.sh
 	tests/e2e-lib-test.sh
+	tests/egress-install-test.sh  # egress-install.sh: exactly one of --keyring and --machines-dir (neither/both refused)
 	tests/model-install-test.sh   # the model door installer/unit vs `ccsbx model --help` (FD2)
 	tests/mcp-install-test.sh     # the MCP endpoint installer/unit vs `ccsbx mcp --help` (mcp-layer-path step 1)
 	tests/hp-host-test.sh         # units/hp-host root jobs, stub docker/setpriv

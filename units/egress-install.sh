@@ -34,7 +34,8 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-if [ -z "$KEYRING" ] && [ -z "$MDIR" ] || [ -n "$KEYRING" ] && [ -n "$MDIR" ]; then
+# grouped on purpose: sh reads `A && B || C && D` as `((A && B) || C) && D`, which let "neither" through
+if { [ -z "$KEYRING" ] && [ -z "$MDIR" ]; } || { [ -n "$KEYRING" ] && [ -n "$MDIR" ]; }; then
   echo "egress-install: give exactly one of --keyring and --machines-dir" >&2; exit 2
 fi
 case "$PORT" in ''|*[!0-9]*) echo "egress-install: --port must be a number" >&2; exit 2;; esac

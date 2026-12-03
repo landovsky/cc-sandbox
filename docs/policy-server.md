@@ -7,6 +7,7 @@ covers:
   - units/policy-install.sh
   - units/systemd/ccsbx-policy.service
   - cmd/ccsbx-hostd/grant.go
+  - tests/policy-install-test.sh
 last_verified: 2026-12-03   # written with the build (#2g3s); built and unit-tested, NOT installed on hp
 description: "Design of ccsbx-policy: its own uid and Go module, Cedar (cedar-go) policies an agent proposes through hostd, approved only with a TOTP code from Tomas's phone, stored bound to the session pass (sid, gen), every step audited; the decide API the MCP endpoint asks; templates, escalation, quotas, fail-closed."
 ---
@@ -42,7 +43,7 @@ MCP endpoint (uid ccsbx-mcp) ──decide / report─────────►
 | P2 Uid and transport | uid `ccsbx-policy`; one unix socket `/run/ccsbx-policy/policy.sock` (0666 in a 0755 dir), every method gated by the caller's uid from SO_PEERCRED | A unix socket has no route from the fence: the fence has no host mounts of `/run/ccsbx-policy`, and fwd has no `policy` door (fwd also refuses any `decide` path). SO_PEERCRED gives the caller's uid with no token to steal |
 | P3 Who may call what | `propose`: `--propose-uids` (hostd: `ccsbx`; direct mode `tomas`). `decide`, `report`: `--decide-uids` (`ccsbx-mcp`). `list`, `show`, `approve`, `deny`, `revoke`, `bind`, `template`: `--admin-uids` (`tomas`). Anything else: 403 | Each caller gets only the verbs it needs. hostd cannot approve; the endpoint cannot propose |
 | P4 Approval factor | **TOTP** (RFC 6238, 6 digits, 30 s) from Tomas's phone on every verb that **grants**: approve, bind, template add/remove, host policy. The seed sits only in the store (0600, uid `ccsbx-policy`); enrollment is an `Owner: tomas` step run as that uid. Verbs that only take away (deny, revoke) need no code | Unfenced sessions run as `tomas`, so a CLI as `tomas` alone is no proof of a human. A TOTP code needs the phone, which no session holds. **Not Telegram**: it is a hosted service (his note: self-hostable only), and the devops bot's token is readable by `tomas` sessions, which could edit the shown message so Tomas approves something other than what he reads |
-| P5 Store | Files under `/var/lib/ccsbx-policy`: one JSON per proposal (`p/<id>.json`), per template, per tally (`t/<principal>.json`), the TOTP seed and its last used step; every write is temp + fsync + rename, under one mutex | One process owns all state, and the volume is tens of proposals and one tally update per tool call. Redis (his note) would add a daemon, a uid, a network listener and no per-write fsync by default, for nothing a mutex doesn't give here. The store is behind one Go type, so a database later is a local change |
+| P5 Store | Files under `/var/lib/ccsbx-policy` (0700): `state.json` (proposals, templates, bindings, the TOTP last used step and wrong-code times), `tallies.json`, `totp.seed` (0600), `audit.jsonl`; every write is temp + fsync + rename + dir fsync, under one mutex. A corrupt file stops the start (no guessing) | One process owns all state, and the volume is tens of proposals and one tally update per tool call. Redis (his note) would add a daemon, a uid, a network listener and no per-write fsync by default, for nothing a mutex doesn't give here. The store is behind one Go type, so a database later is a local change |
 | P6 Audit | `audit.jsonl` (0600, append, fsync per line) plus stderr (journald): one line per propose, approve, deny, revoke, bind, template change, decide, report, failed code. Ids, principals, actions, decisions, reasons and digests; **never argument values or the TOTP code** | A line that can't be written refuses the call (as the doors do, inv 17): nothing is granted or allowed without a trace |
 | P7 Fail closed | Server down, socket missing, timeout, non-200, bad JSON = **deny** (the endpoint) / `policy_unavailable` (hostd) | Outage impact: every policy-gated MCP tool call is refused and grant requests get an error until it is back. Sessions keep running; non-MCP work (model, git, egress) does not depend on it |
 
@@ -53,9 +54,12 @@ MCP endpoint (uid ccsbx-mcp) ──decide / report─────────►
   endpoint's verified session pass (aud `ccsbx-mcp`). Unfenced callers on `127.0.0.1` are the one
   shared principal `Host::"hp-host"` (D4).
 - Cedar entities: `Session::"<sid>/g<gen>"` with attributes `sid`, `gen`, `profile`;
-  `Host::"hp-host"` with `uid`; actions `Action::"mcp__<server>__<tool>"`; resource
+  `Host::"hp-host"` with `uid`; actions `Action::"mcp__<server>__<tool>"`; resource: the entity
+  the tool acts on when the server has a mapping (`--entities db-ops=Pharmacy:pharmacy` makes
+  `{"pharmacy":"123"}` the resource `Pharmacy::"123"`, a child of the tool), else
   `Tool::"<server>/<tool>"`; `context.args` is the tool's arguments as a Cedar record,
-  `context.tally` the session's counters, plus the endpoint's per-call facts (`bytes_out`).
+  `context.tally` the session's counters (`calls["<action>"]`, `total_calls`, `bytes_in`,
+  `bytes_out`), plus the endpoint's per-call facts (`bytes_out`).
 - **Binding is storage, not text.** A proposal is stored under its `(sid, gen)`; decide evaluates
   only the approved, unexpired policies stored under the asking principal. So a policy cannot be
   used by another session, on purpose or by accident. To keep the render honest, a proposed
@@ -68,14 +72,18 @@ MCP endpoint (uid ccsbx-mcp) ──decide / report─────────►
 
 | Method | Caller | Body → answer |
 |---|---|---|
-| `POST /v1/propose` | hostd | `{v, principal:{sid,gen,profile}, policy:"<cedar>", why, template?}` → `{id, state: pending\|approved\|rejected, reason, digest}`. Parsed and checked (static `permit`/`forbid` only, bare principal scope, ≤ 16 KB, ≤ 32 statements); exact template match → `approved` (auto); else escalation per profile: `human` → `pending`, `reject` → `rejected` (`no_template_match`) |
+| `POST /v1/propose` | hostd (session), admin (hp-host) | `{v, principal:{kind,sid,gen,profile}, policy:"<cedar>", why, template?}` → `{id, state: pending\|approved\|rejected, reason, digest}`. Parsed and checked (static `permit`/`forbid` only, bare principal scope, ≤ 16 KB, ≤ 32 statements); exact template match → `approved` (auto); else escalation per profile: `human` → `pending`, `reject` → `rejected` (`no_template_match`) |
+| `POST /v1/status` | hostd | `{id, principal}` → its state; another session's id is 404 |
 | `GET /v1/proposals[?state=]`, `GET /v1/proposals/<id>` | admin | the list; one proposal with its human-readable render and, when its profile has a template, a line diff against the template filled in for that session |
 | `POST /v1/approve` | admin + TOTP | `{id, digest, code}`: the digest must be the one `show` displayed (sha256 of the canonical text) → the approved summary echoed back |
 | `POST /v1/deny`, `POST /v1/revoke` | admin | `{id, reason}` |
-| `POST /v1/templates`, `DELETE /v1/templates/<name>` | admin + TOTP | a template: `{name, profile, policy}`; the text may contain the token `?resource` |
+| `GET /v1/templates`; `POST /v1/templates`, `POST /v1/templates/remove` | admin; add/remove + TOTP | a template: `{name, profile, policy}`; the text may contain the token `?resource` |
 | `POST /v1/bind` | admin + TOTP | `{sid, gen, template, resource:"Type::\"id\""}`: the human who starts the task names the resource, never the agent |
 | `POST /v1/decide` | endpoint | `{v, principal:{kind,sid,gen,profile,uid}, action, resource:{server,tool}, arguments, context, request_id}` → `{decision: allow\|deny, reason, policy_id?}`. Reasons are stable codes safe to show the agent: `no_policy`, `not_permitted`, `forbidden`, `quota`, `expired`, `arguments_not_checkable`, `bad_request`. Agreed with the endpoint session (45d462, #4x62) |
 | `POST /v1/report` | endpoint | `{v, request_id, principal, bytes_in}` after an allowed call → 204 |
+
+Any Cedar evaluation error denies: a `forbid` whose condition errors (an argument that is not
+there) would otherwise be skipped and let a `permit` through.
 
 `decide` never changes a policy. It does charge the tally: under the store's mutex it reads the
 counters into `context.tally`, asks Cedar, and **only on allow** adds one call (total and per
@@ -148,9 +156,15 @@ Everything else (store, factor, transport, module split) is reversible.
 of a terminal on the same host; template changes by a second person; a replicated store;
 signed approvals; Cedar's analyser proving "no permit reaches a never action" in CI.
 
-## 8. Tests
+## 8. Tests and how to run it
 
-`policy/server` unit tests and rule twins in `tests/rules.toml` (suite `approvals`), including
-the "this must be denied" set (his open question 7): another session's policy, an expired one,
-a forbid that wins, an over-quota call, a principal named in the policy text, a reused or wrong
-code, a non-admin approve, an agent-named resource, the server down.
+Rule twins in `tests/rules.toml`, suite `approvals` (`ccsbx selftest --backend unit --suites
+approvals --where any`): `policy-bound-to-session`, `policy-approve-needs-code`,
+`policy-caller-uids`, `policy-must-deny`, `policy-template-resource` (the server over a real unix
+socket) and `grant-principal-from-hostd`, `grant-fails-closed` (hostd). The Block halves are the
+"this must be denied" set (his open question 7). `make test` runs the `policy/` module's tests
+and `tests/policy-install-test.sh`; `e2e/07-workday` G2 runs a real `ccsbx-policy serve` behind
+direct-mode hostd. `ccsbx-policy --help` has the recipes; `make dist-policy` builds the binary
+the installer takes (kept apart from `dist-linux`, so the root install's checksum gate is
+unchanged). The installed C25 run (`e2e/workday-installed`) still expects `not_built`: true until
+the hostd drop-in is applied.

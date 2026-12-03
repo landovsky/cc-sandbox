@@ -5,6 +5,8 @@
 #   make dist    linux/darwin x amd64/arm64 into dist/
 #   make dist-linux   the installer's binaries (ccsbx ccsbx-root ccsbx-hostd ccsbx-signer, those whose cmd/ exists) for
 #                linux/$(LINUX_ARCH) into dist/, with a SHA256SUMS that lists exactly them (install-linux.sh gate "bins")
+#   make dist-policy  ccsbx-policy (the policy server, its own Go module policy/) for linux/$(LINUX_ARCH) into dist/;
+#                apart from dist-linux so the root install's SHA256SUMS gate is untouched (units/policy-install.sh --bin)
 #   make e2e     build, then e2e/run: one TAP stream in a scratch realm (e2e/run --help; skips are listed)
 GO      ?= $(HOME)/.local/go/bin/go
 VERSION ?= $(shell git describe --always --dirty 2>/dev/null || echo dev)
@@ -14,13 +16,17 @@ TARGETS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 LINUX_ARCH ?= $(shell $(GO) env GOARCH)
 INSTALL_BINS = ccsbx ccsbx-root ccsbx-hostd ccsbx-signer
 
-.PHONY: vet test build dist dist-linux e2e
+.PHONY: vet test build dist dist-linux dist-policy e2e
+# policy/ is its own Go module (cedar-go, pinned in policy/go.sum): the zero-module rule is for the main module only
 vet:
 	@test ! -e go.sum || (echo "go.sum present: ccsbx must have zero third-party modules" && exit 1)
 	$(GO) vet ./...
+	cd policy && $(GO) vet ./...
 
 test: vet
 	HOME=$$(mktemp -d) $(GO) test ./...
+	cd policy && HOME=$$(mktemp -d) $(GO) test ./...
+	tests/policy-install-test.sh  # the policy server's installer/unit vs `ccsbx-policy serve --help`
 	tests/fence-cleanup-test.sh
 	tests/e2e-lib-test.sh
 	tests/model-install-test.sh   # the model door installer/unit vs `ccsbx model --help` (FD2)
@@ -31,6 +37,7 @@ build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o bin/ccsbx ./cmd/ccsbx
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o bin/ccsbx-hostd ./cmd/ccsbx-hostd
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o bin/ccsbx-signer ./cmd/ccsbx-signer
+	cd policy && CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o ../bin/ccsbx-policy ./cmd/ccsbx-policy
 	@for t in $(TARGETS); do \
 	  CGO_ENABLED=0 GOOS=$${t%/*} GOARCH=$${t#*/} $(GO) build -trimpath -ldflags "$(LDFLAGS)" ./... || exit 1; \
 	done
@@ -47,6 +54,11 @@ dist-linux:
 	  else echo "dist-linux: cmd/$$b does not exist yet, so the installer's binaries gate will refuse (a file of that name left in dist/ is NOT listed)"; fi; \
 	done; cd dist && sha256sum $$built > SHA256SUMS && cat SHA256SUMS
 	@echo "dist-linux: SHA256SUMS lists only what this run built. It sits next to the binaries, so it guards against accidents, not against a writer of dist/: compare it with a build you trust (CI, a second machine) before 'install --yes'."
+
+dist-policy:
+	@mkdir -p dist
+	cd policy && CGO_ENABLED=0 GOOS=linux GOARCH=$(LINUX_ARCH) $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o ../dist/ccsbx-policy ./cmd/ccsbx-policy
+	cd dist && sha256sum ccsbx-policy
 
 e2e: build
 	CCSBX_BIN=$(CURDIR)/bin/ccsbx e2e/run

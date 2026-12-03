@@ -51,6 +51,7 @@ and immutable records. Superseded notes and raw evidence stay in the repo but ar
 | [`docs/cc-unified-model-cc-flow.md`](docs/cc-unified-model-cc-flow.md) | Unified model v2.4, doc 3: CC Flow / cc-tree as a client of the fence. |
 | [`docs/cc-unified-model-tiers.md`](docs/cc-unified-model-tiers.md) | Unified model v2.4, doc 2: the tier profiles (what each tier of session may reach). |
 | [`docs/cc-unified-model.md`](docs/cc-unified-model.md) | Unified model v2.4, doc 1: the threats, the security contract and its invariants for fenced agent sessions. |
+| [`docs/policy-server.md`](docs/policy-server.md) | Design of ccsbx-policy: its own uid and Go module, Cedar (cedar-go) policies an agent proposes through hostd, approved only with a TOTP code from Tomas's phone, stored bound to the session pass (sid, gen), every step audited; the decide API the MCP endpoint asks; templates, escalation, quotas, fail-closed. |
 
 ### reference — how a built piece works or what contract it honours, true of the code today
 
@@ -89,6 +90,7 @@ and immutable records. Superseded notes and raw evidence stay in the repo but ar
 | Doc | Description |
 |---|---|
 | [`docs/gate-m.md`](docs/gate-m.md) | Gate M (#4x65) in one sitting on hp: copy-paste steps, the output to expect and what to do when it differs. |
+| [`docs/install-sitting.md`](docs/install-sitting.md) | One ordered checklist for one morning sitting on hp (~2.5 h): Gate M, the re-install with new digests, both doors with the second setup-token, the nightly registration, the dotfiles deploy, C25. |
 
 ### hitl — what waits on Tomas right now (decisions and actions), dropped when answered
 

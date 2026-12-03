@@ -30,5 +30,6 @@ t "the unit's store and socket dirs are the ones the env file names" bash -c 'gr
 t "the unit has no network and no capabilities" bash -c 'grep -qx "PrivateNetwork=yes" "$1" && grep -qx "RestrictAddressFamilies=AF_UNIX" "$1" && grep -qx "CapabilityBoundingSet=" "$1" && grep -qx "UMask=0077" "$1"' _ "$unit"
 t "the installer names both Owner: tomas steps (TOTP enroll, hostd drop-in)" bash -c 'grep -q "totp enroll" "$1" && grep -q "CCSBX_POLICY_SOCKET=/run/ccsbx-policy/policy.sock" "$1"' _ "$tmp/dry"
 t "hostd has the --policy-socket flag the drop-in's CCSBX_POLICY_SOCKET sets" bash -c '"$1" run --help 2>&1 | grep -q -- "policy-socket"' _ "$tmp/ccsbx-hostd"
+t "policies can name db-ops' entity: the env file maps db-ops=Db:name (docs/db-ops.md)" grep -qx "  CCSBX_POLICY_ENTITIES=db-ops=Db:name" "$tmp/dry"
 echo "1..$n"
 exit $fail

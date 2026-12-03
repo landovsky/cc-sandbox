@@ -511,7 +511,7 @@ hostd's rights (tracking a fenced identity, reading hostd's frames), and the rev
   by more than one live entry (which of them is the manager is not for it to guess): `msg.dropped`.
 - **A spoke principal's deliver** may reach its own machine's sessions and any FENCED session (the receiving
   hostd verifies and scopes it); focus, rename, drop and read stay on its own machine.
-- **Minting hostd's credential** (once, as the hub admin, on the hub host; the file is root-owned, 0640, group
+- **Minting hostd's credential** (once, as the hub admin, on the hub host; on an installed machine the file is `/etc/ccsbx/hostd-hub.token`, minted into place before `install-linux.sh --hub-url`, which requires it (docs/install-sitting.md Phase 7); the file is root-owned, 0640, group
   ccsbx): `curl -X POST -H "authorization: Bearer $ADMIN" -d '{"role":"spoke","machine":"<machine>","name":"ccsbx","trees":["cc-sandbox"]}' http://127.0.0.1:4011/v1/principals`
   (`name` is only ever `ccsbx`; the id is `spoke:<machine>/ccsbx`). The same call without `name` mints the
   owner's `spoke:<machine>`. Without `trees` the hub drops every node and nothing can be scoped or addressed;

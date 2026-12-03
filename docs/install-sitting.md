@@ -271,7 +271,19 @@ Your decision on 2026-12-03 was: deploy `n1-c`, `n1-f` and `n1-g-cc` at one gate
 2. **DEV-MANAGER SLOT: merge and deploy** cc-tree / cc-tree-web (`n1-c` + `n1-f`), and move the hub from the docker container to the native release under your user unit (B9), on `100.101.219.96:4011`.
 3. **The hub unit gets the claims file** (do not read or print the unit): `SB_NODE_CLAIMS_FILE=$HOME/.local/state/session-bus/node-claims/claims.json`. The hub creates the directory itself.
 4. **Check that the hub is native and yours:** `ss -ltnpH 'sport = :4011'` must show only your processes, with no `docker-proxy`. Then `sudo docker stop session-bus`, if the container is still running, after the dev manager's OK.
-5. **Re-run the install with the hub.** This is the repeat of 5e:
+5. **Mint hostd's hub token (you, on hp, as the hub admin).** With `--hub-url` the installer also puts hostd on the hub (C25 F5: without it hostd answers a fenced worker's message to an unfenced manager with `no_live_session`, so C25 A9 cannot pass). hostd needs its OWN principal, `spoke:hp-ubuntu/ccsbx`, in `/etc/ccsbx/hostd-hub.token`. The install refuses with `--hub-url` until that file is there. You mint it because you hold the admin secret (`~/.config/session-bus/secret`, the hub's `SB_SECRET`). The token goes straight from the hub into the root-owned file. It is never in a file of yours, never on a command line (`printf` is a shell builtin, and `curl -K -` reads the header from stdin), and never on the screen.
+   ```
+   sudo -v
+   TREES='["cc-sandbox"]'      # every tree whose nodes a fenced session uses; C25: add the tree of the block's node (E2E_WORKDAY_NODE)
+   tok="$(printf 'header = "authorization: Bearer %s"\n' "$(head -1 ~/.config/session-bus/secret)" \
+     | curl -sS -K - -X POST -H 'content-type: application/json' \
+         -d '{"role":"spoke","machine":"hp-ubuntu","name":"ccsbx","trees":'"$TREES"'}' \
+         http://100.101.219.96:4011/v1/principals | jq -er .token)" \
+     && printf '%s\n' "$tok" | sudo install -m 0600 -o root -g root /dev/stdin /etc/ccsbx/hostd-hub.token; unset tok
+   sudo stat -c '%U:%G %a %s' /etc/ccsbx/hostd-hub.token; sudo head -c5 /etc/ccsbx/hostd-hub.token; echo
+   ```
+   Expect `root:root 600 <size>`, and the size is more than 16. Then `sbp1.` (the first five characters only). If `jq` fails (it prints nothing, or an error), the hub refused: read `curl`'s output without `| jq ...`. A 401 means the admin secret is wrong. A 404 means the hub has no principals yet, so the step 2 deploy did not happen: **stop**. Without `trees` the hub drops every node and nothing can be scoped. Minting again replaces only this principal's old token, and hostd re-reads the file after a 401.
+6. **Re-run the install with the hub, then restart hostd.** This is the repeat of 5e. The installer makes the token file `root:ccsbx 0640` (hostd reads it but cannot rewrite it). It adds `--hub-url http://100.101.219.96:4011 --hub-token-file /etc/ccsbx/hostd-hub.token` to hostd's unit. Only the path goes in the unit, never the token.
    ```
    sudo units/install-linux.sh install --yes --image "$FENCE" --side-image "$SIDE" --revoke-doors http://127.0.0.1:8091,http://127.0.0.1:8092 --hub-url http://100.101.219.96:4011
    sudo systemctl restart ccsbx-hostd.service
@@ -279,19 +291,26 @@ Your decision on 2026-12-03 was: deploy `n1-c`, `n1-f` and `n1-g-cc` at one gate
    sudo units/hub-probe --owner "$USER" --hub http://100.101.219.96:4011
    units/install-linux.sh check; echo "exit=$?"
    ```
-   Expect: the install passes the B9 gate (no `UNMET`). `hub-probe` prints `POST 201`, `DELETE 200` and `hub secret OK`. `check` exits 0, and its note "no hub_url" is gone. A 401 or 403 from `hub-probe` means the secret does not match. **Stop**, fix `~/.config/session-bus/secret`, then re-run the install.
-6. **The live tools still work:** `ccq` lists the sessions, `CCMSG_DRY_RUN=1 ccmsg cc-sandbox:2f3e x` resolves the node, and cc-tree-web opens.
-7. **Optional, not today unless the dev manager asks:** the per-machine spoke principal for owner sessions. It is behind a flag that is off by default. The steps and the rollback are in runbook "Moving a machine's owner sessions onto its spoke principal".
+   Expect: the install passes the B9 gate and the token gate (no `UNMET`). `hub-probe` prints `POST 201`, `DELETE 200` and `hub secret OK`. `check` exits 0, its note "no hub_url" is gone, and it prints `ok    hostd's unit has --hub-url and --hub-token-file (it joins the hub)` and `ok    /etc/ccsbx/hostd-hub.token is root:ccsbx 640`. A 401 or 403 from `hub-probe` means the secret does not match. **Stop**, fix `~/.config/session-bus/secret`, then re-run the install. An `UNMET: hostd's hub token ...` means step 5 did not write the file: do step 5 again. (The restart matters: `enable --now` does not restart a running hostd, so without it the old unit, which has no hub, stays live.)
+7. **Check that hostd is on the hub:**
+   ```
+   systemctl cat ccsbx-hostd | grep -o -- '--hub-[a-z-]* [^ ]*'
+   sleep 30; sudo journalctl -u ccsbx-hostd --since "-2 min" --no-pager | grep -E 'hub[: ]|hub-url'
+   ```
+   Expect two lines first: `--hub-url http://100.101.219.96:4011` and `--hub-token-file /etc/ccsbx/hostd-hub.token`. Then exactly one journal line, `hub: tracking fenced sessions on http://100.101.219.96:4011 as spoke:hp-ubuntu/ccsbx`. hostd tracks every 20 s and logs each new hub error once, as a `hub: ...` line. So after 30 s, **any second `hub:` line is a failure**: a 401, or a message that the token was refused, means the token is wrong or is the owner's `spoke:hp-ubuntu` and not `spoke:hp-ubuntu/ccsbx`, so redo step 5 and restart hostd. A line `--hub-url is not set` means the unit has no hub: redo step 6. *From the code, not run:* with a fenced session live (gate-m.md step 14), `ccq` lists it with the key `ccsbx:<sid>`.
+8. **The live tools still work:** `ccq` lists the sessions, `CCMSG_DRY_RUN=1 ccmsg cc-sandbox:2f3e x` resolves the node, and cc-tree-web opens.
+9. **Optional, not today unless the dev manager asks:** the per-machine spoke principal for owner sessions. It is behind a flag that is off by default. The steps and the rollback are in runbook "Moving a machine's owner sessions onto its spoke principal".
 
-If anything in 2–6 breaks a live tool: the dev manager rolls back (runbook §9). The cc-sandbox side needs nothing, because a re-run of the install without `--hub-url` puts it back.
+If anything in 2–8 breaks a live tool: the dev manager rolls back (runbook §9). The cc-sandbox side needs nothing, because a re-run of the install without `--hub-url` puts it back. That also takes hostd off the hub, and `/etc/ccsbx/hostd-hub.token` stays unused until the next `--hub-url` install. To end it for good, revoke it at the hub: `DELETE /v1/principals/spoke:hp-ubuntu/ccsbx`.
 
-Checkpoint: the hub is native, `hub-probe` OK, `check` exits 0, and the live tools work.
+Checkpoint: the hub is native, `hub-probe` OK, `check` exits 0 with hostd's two hub lines `ok`, the journal shows hostd tracking as `spoke:hp-ubuntu/ccsbx` with no error after it, and the live tools work.
 
 ## 8. The C25 run (#2ttf) · slot
 
 **C25-BLOCK SLOT:** task #2ttf (session 029098) writes the run block. It is not merged yet. Paste it here, or follow the manager's message.
 
-Two facts to check against the block before you run it:
+Three facts to check against the block before you run it:
+- **hostd must be on the hub** (Phase 7, steps 5–7), or C25 A9 fails: the agent messages its unfenced manager, and hostd answers `no_live_session`. Check: `systemctl cat ccsbx-hostd | grep -c -- '--hub-token-file /etc/ccsbx/hostd-hub.token'` prints `1`, and the step 7 journal check is clean. If Phase 7 was skipped, A9 cannot pass today. Say so in the run report rather than read it as a fence failure. The token's `trees` must include the tree of the block's nodes (step 5).
 - `e2e/07-workday` runs `docker` directly as you (direct mode). After Gate M that fails for you, just like the nightlies in Phase 6. The block must say how it gets docker: helper mode, or `sudo`.
 - A real model under `dev-default` needs the fence digest in `pins.toml` (see 5f). Under `e2e-default` the model is the stub.
 

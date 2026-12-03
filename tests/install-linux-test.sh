@@ -29,6 +29,7 @@ fx() {                                   # fx NAME → a fresh fake root with su
   for b in ccsbx-root ccsbx-hostd ccsbx-signer ccsbx; do echo "bin $b" > "$d/dist/$b"; done
   (cd "$d/dist" && sha256sum ccsbx-root ccsbx-hostd ccsbx-signer ccsbx > SHA256SUMS)
   printf 'hub-secret-value-not-printed\n' > "$d/hubsecret"
+  mkdir -p "$d/root/etc/ccsbx"; printf 'sbp1.hostd-token-not-printed\n' > "$d/root/etc/ccsbx/hostd-hub.token"   # minted by the hub admin, before
   printf 'id\tstate\twhat\taction\nA5\tdone\trunners\tmoved\nB-x\tdropped\tx\tgone\n' > "$d/p15.tsv"
   echo "$d"
 }
@@ -484,7 +485,7 @@ plan="$(ins "$d" plan -v 2>&1)"
 t "r3: plan -v does not print the secret either" bash -c '! grep -q hub-secret-value-not-printed <<<"$1"' _ "$plan"
 for bad in "/nonexistent-hub-secret"; do
   d="$(fx r3b)"; HUBSRC="$bad" ins "$d" install --yes >/dev/null 2>"$d/err"; rc=$?
-  t "r3: hub secret source '${bad:-unset}' is refused (exit 3), nothing changed" bash -c '[ "$1" -eq 3 ] && [ ! -e "$2/rec/cmds" ] && [ ! -e "$2/root/etc/ccsbx" ]' _ "$rc" "$d"
+  t "r3: hub secret source '${bad:-unset}' is refused (exit 3), nothing changed" bash -c '[ "$1" -eq 3 ] && [ ! -e "$2/rec/cmds" ] && [ -z "$(find "$2/root/etc/ccsbx" -mindepth 1 ! -name hostd-hub.token)" ]' _ "$rc" "$d"
 done
 d="$(fx r3c)"; : > "$d/empty"; HUBSRC="$d/empty" ins "$d" install --yes >/dev/null 2>&1; rc=$?
 t "r3: an empty secret file is refused (exit 3)" test "$rc" -eq 3
@@ -502,7 +503,7 @@ d="$(fx side)"; ins "$d" install --yes >/dev/null 2>&1; rc=$?
 t "side: the digest is written to ccsbx-root.toml as k8s_side_image" bash -c '[ "$1" -eq 0 ] && grep -qx "k8s_side_image = \"ghcr.io/landovsky/ccsbx@sha256:b\{64\}\"" "$2/root/etc/ccsbx/ccsbx-root.toml"' _ "$rc" "$d"
 for bad in "" "ghcr.io/landovsky/ccsbx:latest" "ghcr.io/landovsky/ccsbx@sha256:abc" "ghcr.io/landovsky/ccsbx-fence@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "ghcr.io/other/ccsbx@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "ghcr.io/landovsky/ccsbx@sha256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"; do
   d="$(fx sideb)"; SIDEIMG="$bad" ins "$d" install --yes >/dev/null 2>"$d/err"; rc=$?
-  t "side: --side-image '${bad:-unset}' is refused (exit 3), nothing changed" bash -c '[ "$1" -eq 3 ] && [ ! -e "$2/rec/cmds" ] && [ ! -e "$2/root/etc/ccsbx" ]' _ "$rc" "$d"
+  t "side: --side-image '${bad:-unset}' is refused (exit 3), nothing changed" bash -c '[ "$1" -eq 3 ] && [ ! -e "$2/rec/cmds" ] && [ -z "$(find "$2/root/etc/ccsbx" -mindepth 1 ! -name hostd-hub.token)" ]' _ "$rc" "$d"
 done
 d="$(fx sidec)"; ins "$d" install --yes --side-image ghcr.io/landovsky/ccsbx@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc >/dev/null 2>&1
 t "side: the --side-image option overrides the environment" grep -q 'sha256:c\{64\}' "$d/root/etc/ccsbx/ccsbx-root.toml"
@@ -671,6 +672,50 @@ t "nohub: check passes the file test when the secret is absent, and says the ref
 d="$(fx nh6)"; HUBURL="" HUBSRC="" ins "$d" install --yes >/dev/null 2>&1; : > "$d/root/etc/ccsbx/hub-admin.secret"
 out="$(CCSBX_ROOT_PREFIX="$d/root" CCSBX_EXEC="record:$d/x" CCSBX_OWNER=tomas "$inst" check 2>&1)"
 t "nohub: check FAILS when a no-hub config sits next to a hub-admin.secret (a stale secret)" grep -q "^FAIL  /etc/ccsbx/hub-admin.secret exists but ccsbx-root.toml has no hub_url" <<<"$out"
+
+echo "# C25 F5: with --hub-url the installed hostd joins the hub (--hub-url, --hub-token-file); without it the unit is as before"
+tokf=/etc/ccsbx/hostd-hub.token
+d="$(fx f5)"; ins "$d" install --yes >"$d/out" 2>&1; rc=$?; hu="$d/root/etc/systemd/system/ccsbx-hostd.service"
+t "F5: with --hub-url hostd's ExecStart ENDS with --hub-url <that url> --hub-token-file $tokf, so a message to an unfenced manager can go through the hub" \
+  bash -c '[ "$1" -eq 0 ] && grep "^ExecStart=" "$2" | grep -q -- "--revoke-door \"\" --hub-url http://100.64.0.9:4011 --hub-token-file /etc/ccsbx/hostd-hub.token$"' _ "$rc" "$hu"
+t "F5: the token never reaches the unit, the install's output or a recorded command (only its path does)" \
+  bash -c '! grep -rq hostd-token-not-printed "$1/root/etc/systemd" "$1/out" "$1/rec/cmds"' _ "$d"
+t "F5: the token file is made root:ccsbx 0640 (hostd reads it, cannot rewrite it), before hostd is (re)enabled" \
+  bash -c 'c="$(grep -n "^chown root:ccsbx /etc/ccsbx/hostd-hub.token$" "$1" | cut -d: -f1)"; m="$(grep -n "^chmod 0640 /etc/ccsbx/hostd-hub.token$" "$1" | cut -d: -f1)"; h="$(grep -n "enable --now ccsbx-hostd" "$1" | cut -d: -f1)"; [ -n "$c" ] && [ -n "$m" ] && [ "$c" -lt "$h" ] && [ "$m" -lt "$h" ]' _ "$d/rec/cmds"
+t "F5: the token file is the hub admin's, not the install's: it is not a managed path, so the first backup does not list it as absent" \
+  bash -c '! grep -qx /etc/ccsbx/hostd-hub.token "$1/root/var/backups/ccsbx-install/original/ABSENT"' _ "$d"
+chmod 0640 "$d/root$tokf"
+out="$(CCSBX_ROOT_PREFIX="$d/root" CCSBX_EXEC="record:$d/x" CCSBX_OWNER=tomas "$inst" check 2>&1)"
+t "F5: check reports that hostd's unit joins the hub and looks at the token file's owner and mode" \
+  bash -c 'grep -q "^ok    hostd.s unit has --hub-url and --hub-token-file" <<<"$1" && grep -q "^\(ok\|FAIL\)  /etc/ccsbx/hostd-hub.token is" <<<"$1"' _ "$out"
+t "F5: …and fails it when it is not root:ccsbx 640 (here it is the test user's)" bash -c 'grep -q "^FAIL  /etc/ccsbx/hostd-hub.token is .* (want root:ccsbx 640" <<<"$1"' _ "$out"
+d="$(fx f5n)"; HUBURL="" HUBSRC="" ins "$d" install --yes >"$d/out" 2>&1; rc=$?; hu="$d/root/etc/systemd/system/ccsbx-hostd.service"
+t "F5: without --hub-url the unit is as today: it ends at --revoke-door, no --hub-url, no --hub-token-file, no placeholder" \
+  bash -c '[ "$1" -eq 0 ] && grep "^ExecStart=" "$2" | grep -q -- "--revoke-door \"\"$" && ! grep "^ExecStart=" "$2" | grep -q -- "--hub-" && ! grep -q "@[A-Z_]*@" "$2"' _ "$rc" "$hu"
+t "F5: …the token file is neither required nor touched (no chown/chmod of it), and the output says hostd is not on the hub" \
+  bash -c '! grep -q hostd-hub.token "$1/rec/cmds" && grep -q "hostd is not on the hub" "$1/out"' _ "$d"
+out="$(CCSBX_ROOT_PREFIX="$d/root" CCSBX_EXEC="record:$d/x" CCSBX_OWNER=tomas "$inst" check 2>&1)"
+t "F5: …and check notes it instead of failing" bash -c 'grep -q "^note  hostd.s unit has no --hub-url" <<<"$1" && ! grep -q "^FAIL.*hostd-hub.token" <<<"$1"' _ "$out"
+d="$(fx f5m)"; rm "$d/root$tokf"; ins "$d" install --yes >/dev/null 2>"$d/err"; rc=$?
+t "F5: --hub-url with no minted token is refused (exit 3), nothing changed, and the message says where to mint it" \
+  bash -c '[ "$1" -eq 3 ] && [ ! -e "$2/rec/cmds" ] && grep -q "hostd-hub.token is missing" "$2/err" && grep -q "install-sitting.md Phase 7" "$2/err"' _ "$rc" "$d"
+for case in empty not-sbp1 the-hub-secret a-symlink over-4KiB; do
+  d="$(fx f5b)"; f="$d/root$tokf"
+  case "$case" in
+    empty) : > "$f" ;;
+    not-sbp1) printf 'sbp1x.not-a-principal-token\n' > "$f" ;;
+    the-hub-secret) printf 'hub-secret-value-not-printed\n' > "$f" ;;
+    a-symlink) rm "$f"; printf 'sbp1.hostd-token-not-printed\n' > "$d/elsewhere"; ln -s "$d/elsewhere" "$f" ;;
+    over-4KiB) { printf 'sbp1.'; head -c 5000 /dev/zero | tr '\0' a; echo; } > "$f" ;;
+  esac
+  ins "$d" install --yes >/dev/null 2>"$d/err"; rc=$?
+  t "F5: a token file that is $case (not a root-owned regular file whose first line is sbp1.…) is refused (exit 3), nothing changed, nothing printed" \
+    bash -c '[ "$1" -eq 3 ] && [ ! -e "$2/rec/cmds" ] && grep -q "hostd.s hub token" "$2/err" && ! grep -qE "not-printed|aaaaaaaa" "$2/err"' _ "$rc" "$d"
+done
+t "F5: the gate checks the owner is root outside the test hook (the any-owner relaxation needs CCSBX_ROOT_PREFIX)" \
+  bash -c 'grep -q "\${PREFIX:+any-owner}" "$1"' _ "$inst"
+d="$(fx f5u)"; ins "$d" install --yes >/dev/null 2>&1; : > "$d/rec/cmds"; ins "$d" uninstall --yes >/dev/null 2>&1
+t "F5: uninstall removes hostd's hub token (and says to revoke it at the hub)" grep -qx "rm -f /etc/ccsbx/hostd-hub.token" "$d/rec/cmds"
 
 echo "# the test harness itself"
 t "a failed mktemp -d can't turn fx into rm -rf of a top-level dir (tmp is checked)" grep -q '\[ -d "\$tmp" \] || exit 2' "$0"

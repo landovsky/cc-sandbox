@@ -142,7 +142,18 @@ u0_hostd() {
   note "ccsbx-root's run directory (it makes it itself, root-owned 0755; made here so hostd's unit can bind it read-write)"
   cmd install -d -o root -g root -m 0755 /var/lib/ccsbx-run
   note "hostd's unit gets the same roots as ccsbx-root ($WORKTREE_ROOT, as --worktree-root) and the fence image ($IMAGE, by digest) and machine name ($MACHINE)"
-  put /etc/systemd/system/ccsbx-hostd.service 0644 root:root < <(sed -e "s|@WORKTREE_ROOT@|$WORKTREE_ROOT|g" -e "s|@IMAGE@|$IMAGE|g" -e "s|@MACHINE@|$MACHINE|g" -e "s|@REVOKE_DOOR@|\"$REVOKE_DOORS\"|g" "$UNITS_DIR/systemd/ccsbx-hostd.service")
+  local hub_flags=""
+  if [ "$HUB_ON" = 1 ]; then
+    hub_flags=" --hub-url $HUB_URL --hub-token-file $HOSTD_HUB_TOKEN"
+    note "hostd joins the hub (C25 F5): --hub-url $HUB_URL --hub-token-file $HOSTD_HUB_TOKEN (its own spoke:$MACHINE/ccsbx principal;"
+    note "  the unit holds only the path). The file was minted by the hub admin (gate above); it is made root:ccsbx 0640: hostd reads it, cannot rewrite it"
+    cmd chown root:ccsbx "$HOSTD_HUB_TOKEN"
+    cmd chmod 0640 "$HOSTD_HUB_TOKEN"
+  else
+    note "no --hub-url: hostd's unit has no --hub-url / --hub-token-file, so hostd is not on the hub (a message to an unfenced manager is no_live_session)"
+    [ ! -e "$(pth "$HOSTD_HUB_TOKEN")" ] || note "  $HOSTD_HUB_TOKEN is left as it is (unused without --hub-url; revocable at the hub; a re-install with --hub-url uses it again)"
+  fi
+  put /etc/systemd/system/ccsbx-hostd.service 0644 root:root < <(sed -e "s|@WORKTREE_ROOT@|$WORKTREE_ROOT|g" -e "s|@IMAGE@|$IMAGE|g" -e "s|@MACHINE@|$MACHINE|g" -e "s|@REVOKE_DOOR@|\"$REVOKE_DOORS\"|g" -e "s| @HUB_FLAGS@\$|$hub_flags|" "$UNITS_DIR/systemd/ccsbx-hostd.service")
   note "the bearer token for hostd's loopback API: made once (0600, ccsbx), never replaced"
   if [ "$MODE" != install ] || [ ! -e "$(pth /var/lib/ccsbx/listen.token)" ]; then
     cmd runuser -u ccsbx -- sh -c 'umask 077; head -c 32 /dev/urandom | base64 > /var/lib/ccsbx/listen.token'
@@ -188,6 +199,19 @@ tmux_check() {
   sock="$(pth /run/ccsbx/tmux.sock)"; own="$(stat -c '%U:%a' "$sock" 2>/dev/null || echo missing)"
   [ "$own" = "ccsbx:600" ] && ok "the tmux socket is ccsbx:600" || bad "the tmux socket is $own (want ccsbx:600)"
 }
+# hostd's place on the hub (C25 F5): the INSTALLED unit says whether it has one. With --hub-token-file the file must be
+# root:ccsbx 0640 (hostd reads it, cannot rewrite it; hostd itself refuses group-writable or other-readable).
+hostd_hub_check() {
+  local unit own
+  unit="$(grep '^ExecStart=' "$(pth /etc/systemd/system/ccsbx-hostd.service)" 2>/dev/null)"
+  if grep -q -- "--hub-token-file $HOSTD_HUB_TOKEN" <<<"$unit"; then
+    grep -q -- "--hub-url http://" <<<"$unit" && ok "hostd's unit has --hub-url and --hub-token-file (it joins the hub)" || bad "hostd's unit has --hub-token-file but no --hub-url"
+    own="$(stat -c '%U:%G %a %F' "$(pth "$HOSTD_HUB_TOKEN")" 2>/dev/null || echo missing)"
+    [ "$own" = "root:ccsbx 640 regular file" ] && ok "$HOSTD_HUB_TOKEN is root:ccsbx 640" || bad "$HOSTD_HUB_TOKEN is $own (want root:ccsbx 640 regular file; mint it: install-sitting.md Phase 7)"
+  else
+    note_check "hostd's unit has no --hub-url: hostd is not on the hub (a fenced session's message to an unfenced manager is no_live_session until the install is re-run with --hub-url)"
+  fi
+}
 u0_check() {
   echo "-- U0 root paths"
   local u; u="$(real_user)"
@@ -210,6 +234,7 @@ u0_check() {
   if snap list lxd >/dev/null 2>&1; then bad "snap lxd is still installed"; else ok "snap lxd is gone"; fi
   if systemctl is-enabled lxd-installer.socket >/dev/null 2>&1; then bad "lxd-installer.socket is still enabled"; else ok "lxd-installer.socket not enabled"; fi
   expect "ccsbx-hostd is active" systemctl is-active --quiet ccsbx-hostd.service
+  hostd_hub_check
   tmux_check
   local f own
   f=/etc/ccsbx/pins.toml; own="$(stat -c '%U:%a' "$(pth "$f")" 2>/dev/null || echo missing)"
@@ -285,6 +310,8 @@ u0_uninstall() {
   else note "no sops.meta: sops was not there, nothing to restore"; fi
   note "5. the owner's group ccsbx-clients membership"
   try gpasswd -d "$(real_user)" ccsbx-clients
+  note "6. hostd's hub token (made by the hub admin, not by the install): removed; revoke it at the hub too (DELETE /v1/principals/spoke:$MACHINE/ccsbx)"
+  try rm -f "$HOSTD_HUB_TOKEN"
   try systemctl daemon-reload
   note "NOT undone, on purpose: docker/lxd membership and the lxd snap (re-add with gpasswd -a $(real_user) docker if you want invariant 14 waived again);"
   note "  users ccsbx, ccsbx-keys, ccsbx-launch, ccsbx-term (and /var/lib/ccsbx-launch with its kubeconfig) and group ccsbx-clients; /var/lib/ccsbx; /etc/ccsbx and $LIBEXEC (now empty)"

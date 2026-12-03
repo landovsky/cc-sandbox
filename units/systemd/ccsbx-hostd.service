@@ -2,8 +2,11 @@
 # Why: the daemon runs unprivileged so a bug in it is not root; it asks ccsbx-root for the few things that need it.
 # It runs as uid ccsbx, can reach the signer's socket (group ccsbx) but never the key directory,
 # and reaches docker only through `sudo -n /usr/local/sbin/ccsbx-root <verb>`.
-# --ccmsg-bin is deliberately UNSET: hostd as uid ccsbx cannot use the owner's bus sockets, so messages to an
-# unfenced manager wait for the hub spoke (B10/B11/M2b). Every flag also reads CCSBX_<FLAG>; unknown flags are fatal.
+# --ccmsg-bin is deliberately UNSET: hostd as uid ccsbx cannot use the owner's bus sockets, so a message to an
+# unfenced manager goes through the hub (B10/B11/M2b). The last ExecStart placeholder (the hub flags) is filled in at install: with the installer's --hub-url it is
+# `--hub-url <url> --hub-token-file /etc/ccsbx/hostd-hub.token` (hostd's own spoke:<machine>/ccsbx principal, root:ccsbx 0640,
+# minted by the hub admin; only its PATH is here, never the token), without it nothing, and hostd answers such a message
+# no_live_session (C25 F5). Every flag also reads CCSBX_<FLAG>; unknown flags are fatal.
 # The command line is `ccsbx-hostd run ...` with exactly the flags the U3a/G builder adds on n1-g (review R1):
 # Helper mode (PR #12): --run-dir reads outboxes/CLOSED under ccsbx-root's run dir through group ccsbx (hostd must not need
 # wt/, gd/, quarantine/ or home/); --pins is the ROOT-OWNED copy /etc/ccsbx/pins.toml written by the installer (no --profiles: profiles are embedded);
@@ -33,7 +36,7 @@ Type=simple
 User=ccsbx
 Group=ccsbx
 SupplementaryGroups=ccsbx-clients
-ExecStart=/usr/local/libexec/ccsbx/ccsbx-hostd run --state /var/lib/ccsbx --local-socket /run/ccsbx-api/hostd.sock --socket-group ccsbx-clients --signer /run/ccsbx-signer/sign.sock --listen 127.0.0.1:7480 --listen-token-file /var/lib/ccsbx/listen.token --tmux-socket /run/ccsbx/tmux.sock --run-dir /var/lib/ccsbx-run --pins /etc/ccsbx/pins.toml --worktree-root @WORKTREE_ROOT@ --image @IMAGE@ --machine @MACHINE@ --signer-socket /run/ccsbx-signer/sign.sock --revoke-door @REVOKE_DOOR@
+ExecStart=/usr/local/libexec/ccsbx/ccsbx-hostd run --state /var/lib/ccsbx --local-socket /run/ccsbx-api/hostd.sock --socket-group ccsbx-clients --signer /run/ccsbx-signer/sign.sock --listen 127.0.0.1:7480 --listen-token-file /var/lib/ccsbx/listen.token --tmux-socket /run/ccsbx/tmux.sock --run-dir /var/lib/ccsbx-run --pins /etc/ccsbx/pins.toml --worktree-root @WORKTREE_ROOT@ --image @IMAGE@ --machine @MACHINE@ --signer-socket /run/ccsbx-signer/sign.sock --revoke-door @REVOKE_DOOR@ @HUB_FLAGS@
 StateDirectory=ccsbx
 StateDirectoryMode=0750
 RuntimeDirectory=ccsbx-api

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# hp-notify — tell devops on Telegram that a ccsbx hp-host root job failed. Run by ccsbx-hp-notify@.service
+# AS TOMAS (User=tomas), never root; refuses root.
+# Why: these jobs left tschedule, whose notify: on_error used to page. The notify token is in tomas's
+# ~/.config/environment.d/tschedule.conf; this process reads it as tomas (not PID 1 via EnvironmentFile=).
+#
+# Usage: hp-notify UNIT [--help]      e.g. hp-notify ccsbx-memstore-backup.service
+set -euo pipefail
+case "${1:-}" in ''|-h|--help) sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; [ -n "${1:-}" ]; exit $?;; esac
+[ "$(id -u)" != 0 ] || { echo "hp-notify: refusing to run as root" >&2; exit 1; }
+f="$HOME/.config/environment.d/tschedule.conf"
+if [ -r "$f" ]; then
+  while IFS= read -r l || [ -n "$l" ]; do
+    case "$l" in ""|"#"*) ;; [A-Za-z_]*=*) export "${l%%=*}=${l#*=}" ;; esac
+  done <"$f"
+fi
+export PATH="$HOME/.local/bin:$HOME/.dotfiles/bin:/usr/local/bin:/usr/bin:/bin"
+exec notify-tomas-telegram devops "❌ hp root job $1 failed. sudo journalctl -u $1 -n 50"

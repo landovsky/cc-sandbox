@@ -20,7 +20,7 @@ case "\$1" in
   ps) [ -z "\${FAKE_PS_FAIL:-}" ] || exit 1
       printf '%s\n' '{"ID":"a1","Names":"x","State":"running"}' '{"ID":"b2","Names":"y \\"q\\"","State":"exited"}' ;;
   run) [ -z "\${FAKE_DUMP_FAIL:-}" ] || { echo "dump broke" >&2; exit 1; }; head -c 300000 /dev/urandom ;;
-  inspect) echo healthy ;;
+  inspect) if [ -e "$T/unhealthy" ]; then echo starting; else echo healthy; fi ;;
   exec) printf 'n.group_id\n"assistant"\n"global"\nns, kind, c\n"assistant", "entities", 3\n42\n' ;;
 esac
 exit 0
@@ -51,8 +51,8 @@ if FAKE_PS_FAIL=1 CCSBX_DOCKER_PS_OUT="$out" "$H/docker-ps-dump" 2>/dev/null; th
 [ -z "$(find "$T/run" -name '.ccsbx-docker-ps.*')" ] && ok "no temp file left after a failure" || bad "temp file left after failure"
 
 echo "-- memstore backup: the memory graph's only off-box backup"
-repo="$T/repo"; mkdir -p "$repo/data/neo4j"
-export MEMSTORE_OWNER="$(id -un)" MEMSTORE_REPO="$repo" MEMSTORE_PUSH="$bin/push" MEMSTORE_RETRY_DELAY=0 \
+repo="$T/repo"; mkdir -p "$repo/data/neo4j" "$repo/data/neo4j-logs"
+export MEMSTORE_OWNER="$(id -un)" MEMSTORE_REPO="$repo" MEMSTORE_PUSH="$bin/push" MEMSTORE_RETRY_DELAY=0 MEMSTORE_HEALTH_WAIT=0 \
        MEMSTORE_OWNER_PATH="$bin:/usr/local/bin:/usr/bin:/bin"
 : >"$calls"
 if "$H/memstore" backup 2>"$T/err"; then ok "a good night exits 0"; else bad "backup failed: $(tail -3 "$T/err")"; fi
@@ -84,6 +84,20 @@ rm -f "$T/push-fails"
 if "$H/memstore" backup 2>/dev/null; then bad "symlinked data dir accepted"; else ok "a symlinked data dir is refused (docker would follow it as root)"; fi
 grep -q '^docker stop' "$calls" && bad "neo4j stopped before the refusal" || ok "refused before neo4j is touched"
 rm "$repo/data/neo4j"; mv "$repo/data/real" "$repo/data/neo4j"
+: >"$calls"; mv "$repo/data/neo4j-logs" "$repo/data/l"; ln -s /etc "$repo/data/neo4j-logs"
+if "$H/memstore" backup 2>/dev/null; then bad "symlinked logs dir accepted"; else ok "a symlinked logs mount is refused too (the neo4j entrypoint chowns its mounts as root)"; fi
+grep -q '^docker stop' "$calls" && bad "neo4j stopped despite the logs symlink" || ok "refused before neo4j is touched"
+rm "$repo/data/neo4j-logs"; mv "$repo/data/l" "$repo/data/neo4j-logs"
+
+: >"$calls"; rm -f "$repo"/backups/*; touch "$T/unhealthy"
+if "$H/memstore" backup 2>"$T/err"; then bad "neo4j left unhealthy but the job exits 0"; else ok "neo4j not healthy after the dump fails the job, so devops is paged (tomas can't start it after Gate M)"; fi
+grep -q '^push' "$calls" && ok "the dump is still pushed first (the backup itself is good)" || bad "no push when neo4j is unhealthy"
+rm -f "$T/unhealthy"
+
+orig="$HOME/git/claude-memory-store/scripts/backup-memory-store.sh"
+if [ -r "$orig" ]; then
+  if diff <(grep -oE 'age1[0-9a-z]{58}' "$orig") <(grep -oE 'age1[0-9a-z]{58}' "$H/memstore") >/dev/null; then ok "age recipients match claude-memory-store's backup script (a drift would make dumps unreadable for a key)"; else bad "age recipients differ from $orig"; fi
+else echo "skip recipients check: $orig not here"; fi
 
 echo "-- memstore daily-report and hc-sweep"
 : >"$calls"

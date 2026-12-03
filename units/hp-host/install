@@ -6,10 +6,10 @@
 #
 # Usage: units/hp-host/install [install|uninstall|tschedule-off|tschedule-on] [ARGS] [--apply] [--help]
 #   install (default)   dry run: print every command, change nothing. With --apply:
-#                       1. /usr/local/libexec/ccsbx-hp-host/{docker-ps-dump,memstore,memstore-offbox-push} root:root 0755
+#                       1. /usr/local/libexec/ccsbx-hp-host/{docker-ps-dump,memstore,memstore-offbox-push,hp-notify} root:root 0755
 #                       2. the units below into /etc/systemd/system (root:root 0644), daemon-reload
-#                       3. tschedule-off claude-memory-store/nightly-backup and /daily-report (as you, no sudo)
-#                       4. enable --now the four timers; run the dump once and show /run/ccsbx-docker-ps.json
+#                       3. enable --now the four timers
+#                       4. tschedule-off claude-memory-store/nightly-backup and /daily-report (as you); the dump once
 #   uninstall           the reverse (timers off, units and libexec removed, tschedule-on for both jobs,
 #                       /run/ccsbx-docker-ps.json removed). Also dry run unless --apply.
 #   tschedule-off PROJECT/JOB...   stop a tschedule job from running WITHOUT editing its jobs.yaml: a drop-in
@@ -57,7 +57,7 @@ OWNER="${CCSBX_HP_OWNER:-$(id -un)}"
 LIBEXEC="${CCSBX_HP_LIBEXEC:-/usr/local/libexec/ccsbx-hp-host}"
 UNITDIR="${CCSBX_HP_UNITDIR:-/etc/systemd/system}"
 USER_UNITDIR="${CCSBX_HP_USER_UNITDIR:-$HOME/.config/systemd/user}"
-SCRIPTS=(docker-ps-dump memstore memstore-offbox-push)
+SCRIPTS=(docker-ps-dump memstore memstore-offbox-push hp-notify)
 UNITS=(ccsbx-docker-ps-dump.service ccsbx-docker-ps-dump.timer ccsbx-hp-notify@.service
        ccsbx-memstore-backup.service ccsbx-memstore-backup.timer
        ccsbx-memstore-daily-report.service ccsbx-memstore-daily-report.timer
@@ -107,10 +107,10 @@ case "$sub" in
     step "2. units -> $UNITDIR"
     for u in "${UNITS[@]}"; do run sudo install -m 0644 -o root -g root "$HERE/$u" "$UNITDIR/$u"; done
     run sudo systemctl daemon-reload
-    step "3. the tschedule jobs that moved stop running as $OWNER"
-    tschedule_off "${MOVED[@]}"
-    step "4. timers on; the dump once"
+    step "3. timers on (before the tschedule jobs go off: if this fails, they still run)"
     run sudo systemctl enable --now "${TIMERS[@]}"
+    step "4. the tschedule jobs that moved stop running as $OWNER; the dump once"
+    tschedule_off "${MOVED[@]}"
     run sudo systemctl start ccsbx-docker-ps-dump.service
     run ls -l /run/ccsbx-docker-ps.json
     run head -c 600 /run/ccsbx-docker-ps.json

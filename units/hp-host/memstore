@@ -25,6 +25,7 @@
 #   MEMSTORE_DUMP_UID=7474:7474 (the dump container's user: never root, so the bind mount can't be abused)
 #   MEMSTORE_OWNER_PATH  PATH for the tomas side (default = tschedule's job PATH)
 #   MEMSTORE_PUSH=/usr/local/libexec/ccsbx-hp-host/memstore-offbox-push   MEMSTORE_RETRY_DELAY=60
+#   MEMSTORE_HEALTH_WAIT=60 (neo4j not healthy after the dump = the job fails, even if the push succeeded)
 # Recipes:
 #   sudo systemctl start ccsbx-memstore-backup.service; journalctl -u ccsbx-memstore-backup -n 30
 #   sudo systemctl start ccsbx-memstore-daily-report.service     # sends the report to Telegram now
@@ -45,6 +46,7 @@ DUMP_UID="${MEMSTORE_DUMP_UID:-7474:7474}"
 OWNER_PATH="${MEMSTORE_OWNER_PATH:-$OWNER_HOME/.local/bin:$OWNER_HOME/.dotfiles/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
 PUSH="${MEMSTORE_PUSH:-/usr/local/libexec/ccsbx-hp-host/memstore-offbox-push}"
 RETRY_DELAY="${MEMSTORE_RETRY_DELAY:-60}"
+HEALTH_WAIT="${MEMSTORE_HEALTH_WAIT:-60}"   # s to wait for neo4j healthy after the dump; not healthy = job fails
 # Same recipients as scripts/backup-memory-store.sh (Tomas's box key + SOPS master key). Public keys.
 AGE_RECIPIENTS=(
   -r age1wacvjyph0lrmmug3arnfyex4myg9h6wa9aj2lcv5v06zrxs6h9cq3nmy98
@@ -67,21 +69,33 @@ as_owner() {
 
 # cypher-shell inside the container; the password comes from the container's NEO4J_AUTH (user/pass).
 cy() {
-  docker exec "$CONTAINER" sh -c \
+  docker exec -u neo4j "$CONTAINER" sh -c \
     'NEO4J_PASSWORD="${NEO4J_AUTH#*/}" exec cypher-shell -u "${NEO4J_AUTH%%/*}" --format plain "$1"' _ "$1"
 }
 
-neo4j_started=1
+# The container's bind sources live in tomas's repo and docker re-resolves them as root on every start:
+# refuse to start/dump when one is a symlink. This narrows, but cannot close, the race (tomas owns the
+# parents); the fix is moving them to a root-owned /srv path (docs/gate-m.md 9b, known exposure).
+mounts_ok() {
+  local d
+  for d in "$REPO/data" "$REPO/data/neo4j" "$REPO/data/neo4j-logs"; do
+    as_owner test -d "$d" -a ! -L "$d" || { log "bind source $d is missing or a symlink"; return 1; }
+  done
+}
+neo4j_started=1 neo4j_down=0
 start_neo4j() {
   [ "$neo4j_started" = 1 ] && return 0
-  log "starting neo4j back up…"
-  docker start "$CONTAINER" >/dev/null 2>&1 || log "WARN: docker start $CONTAINER returned nonzero"
   neo4j_started=1
-  for _ in $(seq 1 30); do
+  if ! mounts_ok; then neo4j_down=1; log "ERROR: NOT starting neo4j: a bind source changed while it was stopped"; return 0; fi
+  log "starting neo4j back up…"
+  docker start "$CONTAINER" >/dev/null 2>&1 || log "ERROR: docker start $CONTAINER returned nonzero"
+  for _ in $(seq 1 $((HEALTH_WAIT / 2))); do
     [ "$(docker inspect -f '{{.State.Health.Status}}' "$CONTAINER" 2>/dev/null)" = healthy ] && return 0
     sleep 2
   done
-  log "WARN: neo4j did not report healthy within 60s"
+  [ "$(docker inspect -f '{{.State.Health.Status}}' "$CONTAINER" 2>/dev/null)" = healthy ] && return 0
+  neo4j_down=1
+  log "ERROR: neo4j did not report healthy within ${HEALTH_WAIT}s"
 }
 
 backup_once() {
@@ -89,9 +103,7 @@ backup_once() {
   stamp="$(date +%Y%m%d-%H%M%S)"
   enc="$REPO/backups/neo4j-${stamp}.dump.age"
   as_owner mkdir -p "$REPO/backups"
-  # The bind-mount source is tomas's dir: refuse a symlink there (docker would follow it as root).
-  as_owner test -d "$REPO/data/neo4j" -a ! -L "$REPO/data/neo4j" -a ! -L "$REPO/data" \
-    || die "$REPO/data/neo4j is missing or a symlink"
+  mounts_ok || die "refusing to stop neo4j: a bind source is missing or a symlink"
   docker image inspect "$IMAGE" >/dev/null 2>&1 || die "image $IMAGE not present (no pull from a root job)"
 
   trap start_neo4j EXIT
@@ -99,12 +111,13 @@ backup_once() {
   neo4j_started=0
   docker stop "$CONTAINER" >/dev/null || die "could not stop $CONTAINER"
 
+  mounts_ok || die "a bind source changed while neo4j was stopped; not dumping, neo4j NOT restarted"
   log "dumping database via ephemeral $IMAGE (user $DUMP_UID) into age as $OWNER …"
   err="$(mktemp)"
   set +e
   docker run --rm -i --user "$DUMP_UID" --network none --cap-drop ALL --security-opt no-new-privileges \
       -v "$REPO/data/neo4j:/data" "$IMAGE" neo4j-admin database dump neo4j --to-stdout 2>"$err" \
-    | as_owner age "${AGE_RECIPIENTS[@]}" -o "$enc"
+    | as_owner /usr/bin/age "${AGE_RECIPIENTS[@]}" -o "$enc"
   rc=("${PIPESTATUS[@]}")
   set -e
   start_neo4j
@@ -119,8 +132,9 @@ backup_once() {
   [ "$bytes" -gt 100000 ] || { as_owner rm -f "$enc"; die "encrypted dump suspiciously small ($bytes bytes)"; }
   log "encrypted: $(basename "$enc") ($((bytes / 1024)) KiB)"
 
-  as_owner sh -c 'cd "$1" && shift && exec direnv exec . env BACKUP_OFFBOX=1 "$@"' _ "$REPO" "$PUSH" "$enc" \
+  as_owner sh -c 'cd "$1" && shift && exec /usr/bin/direnv exec . env BACKUP_OFFBOX=1 "$@"' _ "$REPO" "$PUSH" "$enc" \
     || die "off-box push failed — local encrypted dump kept at $enc"
+  [ "$neo4j_down" = 0 ] || die "backup pushed, but neo4j is NOT healthy after the dump: sudo docker start $CONTAINER"
   log "backup complete: $(basename "$enc")"
 }
 

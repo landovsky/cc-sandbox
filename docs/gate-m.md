@@ -204,7 +204,7 @@ units/hp-host/install
 units/hp-host/install --apply
 ```
 
-The first command is a dry run. Expect `DRY RUN (nothing changes; add --apply)` and four sections: `== 1.` scripts to `/usr/local/libexec/ccsbx-hp-host`, `== 2.` nine units to `/etc/systemd/system`, `== 3.` drop-ins for `tschedule-claude-memory-store-nightly-backup` and `-daily-report`, `== 4.` timers. `--apply` asks for your sudo password once. Expect `ls -l` to show `-rw-r--r-- 1 root root ... /run/ccsbx-docker-ps.json`, followed by JSON lines like `{"Command":...,"Names":...}`, then `N containers in the dump` (N = the number of lines in `docker ps -a`), the four `ccsbx-*` timers with their next run, and `DONE. Next: ...`.
+The first command is a dry run. Expect `DRY RUN (nothing changes; add --apply)` and four sections: `== 1.` scripts to `/usr/local/libexec/ccsbx-hp-host`, `== 2.` nine units to `/etc/systemd/system`, `== 3.` the four timers, `== 4.` drop-ins for `tschedule-claude-memory-store-nightly-backup` and `-daily-report`, then the dump once. `--apply` asks for your sudo password once. Expect `ls -l` to show `-rw-r--r-- 1 root root ... /run/ccsbx-docker-ps.json`, followed by JSON lines like `{"Command":...,"Names":...}`, then `N containers in the dump` (N = the number of lines in `docker ps -a`, minus its header), the four `ccsbx-*` timers with their next run, and `DONE. Next: ...`.
 
 The job that moves out of tschedule is turned off by a drop-in, not by editing `jobs.yaml`: the tschedule timer still fires, but its service is skipped. `tschedule status` then shows the job's last run getting old, which is expected. Undo with `units/hp-host/install tschedule-on PROJECT/JOB --apply`. The healthcheck and cleanup-migration-anchors jobs stay in tschedule because they work without docker.
 
@@ -214,9 +214,16 @@ Smoke test the backup. This **stops neo4j for about 10 s**, the same as the nigh
 sudo systemctl start ccsbx-memstore-backup.service; sudo journalctl -u ccsbx-memstore-backup -n 30 --no-pager
 ```
 
-Expect, in order: `stopping neo4j`, `dumping database via ephemeral neo4j:5-community (user 7474:7474)`, `starting neo4j back up`, `encrypted: neo4j-<stamp>.dump.age (~72000 KiB)`, `verified s3://memory-store/neo4j/<today>.age`, `backup complete`. Then check that neo4j is back: `docker inspect -f '{{.State.Health.Status}}' claude-memory-store-neo4j-1` should print `healthy`. If the run fails, look at the journal for `neo4j-admin stderr follows`. The most likely cause is the image refusing to run as `--user 7474:7474`. The backup unit retries once, and neo4j is restarted after each attempt, so a failure is safe. Send the journal to the manager and do not close G-memstore-tschedule. The fallback is to run `sudo systemctl start ccsbx-memstore-backup.service` by hand tomorrow morning, after a fix.
+Expect, in order: `stopping neo4j`, `dumping database via ephemeral neo4j:5-community (user 7474:7474)`, `starting neo4j back up`, `encrypted: neo4j-<stamp>.dump.age (~72000 KiB)`, `verified s3://memory-store/neo4j/<today>.age`, `backup complete`. **Mandatory:** check that neo4j is back with `docker inspect -f '{{.State.Health.Status}}' claude-memory-store-neo4j-1`. It must print `healthy`; if it doesn't, run `docker start claude-memory-store-neo4j-1` before step 10. The job also fails (and pages devops) when neo4j isn't healthy after the dump. If the run fails, look at the journal for `neo4j-admin stderr follows`. The most likely cause is the image refusing to run as `--user 7474:7474`. The unit retries once and tries to start neo4j after each attempt. It doesn't start neo4j if a bind mount turned into a symlink while neo4j was stopped; then the journal says `NOT starting neo4j`. Send the journal to the manager and do not close G-memstore-tschedule. The fallback is to run `sudo systemctl start ccsbx-memstore-backup.service` by hand tomorrow morning, after a fix.
 
-**Restic** (the units come from the HP guardian, `~/.dotfiles/hp-guardian/hitl/`):
+**Restic** (the units come from the HP guardian, `~/.dotfiles/hp-guardian/hitl/`). Those files and `~/git/assistant/scripts/restic-hp.sh`, which the installer copies to a root-owned location, are yours to write. Step 1 doesn't check them, so check them before running them as root:
+
+```
+git -C ~/.dotfiles status --short hp-guardian/hitl; git -C ~/.dotfiles log -1 --format='%h %s' -- hp-guardian/hitl
+git -C ~/git/assistant status --short scripts/restic-hp.sh; git -C ~/git/assistant log -1 --format='%h %s' -- scripts/restic-hp.sh
+```
+
+Expect no `status` lines (no uncommitted changes) and the guardian's commits on top (`74cde10` or later for `hitl`). If anything is modified, stop and ask the manager. Then:
 
 ```
 sudo bash ~/.dotfiles/hp-guardian/hitl/units/install-restic-hp.sh
@@ -237,6 +244,8 @@ units/p15 check; echo "exit=$?"
 ```
 
 Expect `p15: every row is done or dropped` and `exit=0`. If step 9's plan showed these rows as `UNMET`, run it again now: it should show none.
+
+Known exposure (not new with 9b, a decision for later): the neo4j container's bind mounts (`data/neo4j`, `data/neo4j-logs`) are in your repo, and docker resolves them again as root on every container start, including dockerd's own restart after a crash or a reboot. Someone writing as you could swap one for a symlink, and the root neo4j entrypoint would `chown` whatever it points at. The backup checks for symlinks before stopping, dumping and starting, which narrows the window but can't close it. The real fix is moving both directories to a root-owned path (for example `/srv/claude-memory-store/`) and recreating the container from a reviewed compose file. That is a claude-memory-store change.
 
 Known limits: `scripts/review-memory-store.sh` isn't scheduled anywhere, so after step 10 run it with `sudo` when you need it. Failures of the root memory-store jobs page devops through `ccsbx-hp-notify@`. A dump timer that fails is not paged, because the guardian already alerts when `/run/ccsbx-docker-ps.json` is more than 300 s old. shellcheck was not run on `units/hp-host` because it isn't installed on hp.
 

@@ -125,14 +125,17 @@ type PlanResult struct {
 	ReplacedURL map[string]string
 }
 
-// normURL is the comparison form of a server URL: lowercase scheme and host, no default port, no
-// query, fragment or userinfo, no trailing slash. A query or userinfo may carry a key.
-func normURL(raw string) (norm string, secret bool) {
+// normURL returns the comparison form of a server URL (lowercase scheme and host, no default port,
+// escaped path without a trailing slash, the exact query), whether it carries a secret-looking part
+// (a query or userinfo), whether it has userinfo, and a display form that never shows a path or
+// query: vendors put keys there (/mcp/<key>/sse).
+func normURL(raw string) (key, show string, secret, userinfo bool) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
-		return "", false
+		return "", "", false, false
 	}
-	secret = u.RawQuery != "" || u.User != nil
+	userinfo = u.User != nil
+	secret = u.RawQuery != "" || userinfo
 	host := strings.ToLower(u.Hostname())
 	port := u.Port()
 	if (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") {
@@ -141,7 +144,14 @@ func normURL(raw string) (norm string, secret bool) {
 	if port != "" {
 		host += ":" + port
 	}
-	return strings.ToLower(u.Scheme) + "://" + host + strings.TrimRight(u.Path, "/"), secret
+	origin := strings.ToLower(u.Scheme) + "://" + host
+	path := strings.TrimRight(u.EscapedPath(), "/")
+	key = origin + path + "?" + u.RawQuery
+	show = origin
+	if path != "" || u.RawQuery != "" {
+		show += "/\u2026"
+	}
+	return key, show, secret, userinfo
 }
 
 // BuildPlan classifies every server in claudeJSON against the registry reg (only the servers in
@@ -157,6 +167,7 @@ func BuildPlan(claudeJSON, credJSON []byte, reg Registry, granted map[string]str
 		return nil, fmt.Errorf("claude.json: not JSON: %w", err)
 	}
 	p := &PlanResult{ReplacedURL: granted}
+	skippedNames := map[string]bool{} // unreadable entries count as staying: their name keeps its login and allowlist slot
 	classify := func(scope string, m map[string]json.RawMessage) {
 		names := make([]string, 0, len(m))
 		for n := range m {
@@ -167,6 +178,7 @@ func BuildPlan(claudeJSON, credJSON []byte, reg Registry, granted map[string]str
 			var ce claudeEntry
 			if err := json.Unmarshal(m[n], &ce); err != nil {
 				p.Skipped = append(p.Skipped, scope+": "+n)
+				skippedNames[n] = true
 				continue
 			}
 			p.Entries = append(p.Entries, classifyEntry(scope, n, ce, reg, granted))
@@ -190,6 +202,9 @@ func BuildPlan(claudeJSON, credJSON []byte, reg Registry, granted map[string]str
 		} else {
 			stays[e.Name] = true
 		}
+	}
+	for n := range skippedNames {
+		stays[n] = true
 	}
 	for n := range stays {
 		p.AlsoAllow = append(p.AlsoAllow, n)
@@ -222,14 +237,15 @@ func BuildPlan(claudeJSON, credJSON []byte, reg Registry, granted map[string]str
 
 func classifyEntry(scope, name string, ce claudeEntry, reg Registry, granted map[string]string) Entry {
 	e := Entry{Scope: scope, Name: name}
-	var secretURL bool
+	var secretURL, userinfo bool
+	var entryKey string
 	switch {
 	case ce.URL != "":
 		e.Transport = ce.Type
 		if e.Transport == "" {
 			e.Transport = "http"
 		}
-		e.Target, secretURL = normURL(ce.URL)
+		entryKey, e.Target, secretURL, userinfo = normURL(ce.URL)
 		if e.Target == "" {
 			e.Target = "(unparsable url)"
 		}
@@ -249,10 +265,16 @@ func classifyEntry(scope, name string, ce claudeEntry, reg Registry, granted map
 		e.Why = "the endpoint has a server of this name, but this entry runs its own command: compare them, then replace it by hand"
 	case srv.URL == "":
 		e.Why = "the endpoint's " + name + " is a wrapped local server, this entry is a remote URL: not the same server"
+	case e.Transport != "http":
+		e.Why = "this entry's transport is " + e.Transport + ", the endpoint speaks streamable http: not replaced automatically"
+	case srv.OAuth && (len(ce.Headers) > 0 || len(ce.Env) > 0):
+		e.Why = "this entry carries its own headers or env, the endpoint's " + name + " is a different (OAuth) identity: compare, then replace by hand"
+	case userinfo:
+		e.Why = "this entry's url carries userinfo: replace by hand"
 	default:
-		want, _ := normURL(srv.URL)
-		if e.Target != want {
-			e.Why = "the endpoint's " + name + " goes to " + want + ", this entry to " + e.Target + ": not the same server"
+		wantKey, wantShow, _, _ := normURL(srv.URL)
+		if entryKey != wantKey {
+			e.Why = "the endpoint's " + name + " goes to " + wantShow + ", this entry to " + e.Target + ": not the same server (host, path or query differ)"
 		} else {
 			e.Replaced = true
 			e.Why = "replaced by " + granted[name]
@@ -379,6 +401,9 @@ func grants(args []string, stdout, stderr io.Writer) int {
 	cj := fs.String("claude-json", filepath.Join(home, ".claude.json"), "")
 	cred := fs.String("credentials", filepath.Join(home, ".claude", ".credentials.json"), "")
 	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
+		if err == nil {
+			fmt.Fprintln(stderr, "mcp grants: unexpected argument (ccsbx mcp --help)")
+		}
 		return 2
 	}
 	reg := Registry{Dir: *dir}
@@ -420,6 +445,10 @@ func grants(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(stderr, "mcp grants:", err)
 		return 1
+	}
+	if *plan && *emit != "" {
+		fmt.Fprintln(stderr, "mcp grants: give --plan or --emit-jq, not both")
+		return 2
 	}
 	if *emit != "" {
 		prog, err := p.JQ(*emit)

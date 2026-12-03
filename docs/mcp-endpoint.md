@@ -286,9 +286,11 @@ uses the same flags and defaults (`--registry`, the loopback endpoint `127.0.0.1
   working. A registry file that doesn't load is named on stderr and left out (exit 1).
 - `ccsbx mcp grants --plan` reads `~/.claude.json` and Claude Code's credentials file
   (`~/.claude/.credentials.json`) **read-only** and prints, per project: `REPLACED` (same name
-  **and** same URL as the registry, compared without query, userinfo, default port or trailing
-  slash), `STAYS` with the reason (no endpoint equivalent; same name but another URL; a hand-run
-  stdio entry named like an endpoint server), and what would be deleted with a replaced entry:
+  **and** the same URL as the registry: host, path and query, ignoring only case, a default port
+  and a trailing slash; plain `http` transport; and, for an OAuth server, an entry with no headers
+  or env of its own), `STAYS` with the reason (no endpoint equivalent; same name but another URL or
+  query; an `sse` entry; an entry with its own account; a hand-run stdio entry named like an endpoint
+  server). A URL is shown as its origin only, because vendors put keys in paths, and what would be deleted with a replaced entry:
   header names, env names, a query string or userinfo in the URL, and the OAuth logins Claude Code
   stored (`mcpOAuth`, keys `NAME|hash`). Values are never printed: the tests plant a canary in
   every header, env, query and token and fail if it appears.
@@ -306,40 +308,56 @@ something is preceded by a backup, and the deletes come last, after a new sessio
 endpoint.
 
 ```
-# 0. stop every unfenced Claude Code session on hp except the one you run this from: they rewrite
-#    ~/.claude.json while they run, and would put deleted entries back or overwrite the edit.
+# 0. run all of this from a plain terminal (ssh), with NO unfenced Claude Code running on hp, this agent's
+#    session included: a running one rewrites ~/.claude.json and the credentials file (token refresh) and
+#    would put deleted entries back or overwrite the edit. Needs jq 1.7+ (jq --version).
 # 1. BACKUP first. Keep it until a week of normal use has passed; it holds secrets, so 0700/0600.
 B=~/mcp-grants-backup-$(date +%F-%H%M); mkdir -m 700 "$B"
 cp -p ~/.claude.json ~/.claude/.credentials.json "$B"/
-sudo cp -p /etc/claude-code/managed-settings.json "$B"/managed-settings.json.orig   # skip if it does not exist
-sudo cp -p /etc/claude-code/managed-mcp.json "$B"/managed-mcp.json.orig             # skip if it does not exist
-sudo chown -R "$USER" "$B"; chmod 600 "$B"/*; ls -l "$B"
-cmp ~/.claude.json "$B"/.claude.json && cmp ~/.claude/.credentials.json "$B"/.credentials.json && echo backup-ok
+M=/etc/claude-code     # hp's managed files: managed-settings.json and managed-mcp.json
+for f in managed-settings.json managed-mcp.json; do
+  if sudo test -e "$M/$f"; then sudo cp -p "$M/$f" "$B/$f.orig" || echo "STOP: cannot back up $f"; else echo "$f does not exist (fine)"; fi
+done
+sudo chown -R "$USER" "$B"; chmod -R go-rwx "$B"; ls -la "$B"
+cmp ~/.claude.json "$B"/.claude.json && cmp ~/.claude/.credentials.json "$B"/.credentials.json && echo backup-ok   # STOP if not backup-ok
 # 2. read the plan. Everything under STAYS keeps working as it does now.
 ccsbx mcp grants --plan
 # 3. render the fragment; name the staying servers from the end of the plan in --also-allow
 ccsbx mcp grants --also-allow graphiti,dub-local > "$B"/fragment.json; cat "$B"/fragment.json
+jq -e '.mcpServers and .allowedMcpServers' "$B"/fragment.json >/dev/null && echo fragment-ok   # STOP if not fragment-ok
 # 4. merge it into hp's managed files (the fence's split: servers in the MCP file, allowlist in settings).
-#    Existing keys are kept; the allowlist is the union.
-(sudo cat /etc/claude-code/managed-mcp.json 2>/dev/null || echo '{}') | jq --slurpfile f "$B"/fragment.json \
-  '.mcpServers = ((.mcpServers // {}) + $f[0].mcpServers)' > "$B"/new-managed-mcp.json
-(sudo cat /etc/claude-code/managed-settings.json 2>/dev/null || echo '{}') | jq --slurpfile f "$B"/fragment.json \
-  '.allowedMcpServers = (((.allowedMcpServers // []) + $f[0].allowedMcpServers) | unique)' > "$B"/new-managed-settings.json
-jq -e . "$B"/new-managed-mcp.json "$B"/new-managed-settings.json >/dev/null && echo json-ok
-diff <(sudo cat /etc/claude-code/managed-settings.json 2>/dev/null) "$B"/new-managed-settings.json   # read the diff
-sudo install -m 644 -o root -g root "$B"/new-managed-mcp.json /etc/claude-code/managed-mcp.json
-sudo install -m 644 -o root -g root "$B"/new-managed-settings.json /etc/claude-code/managed-settings.json
+#    Existing keys are kept; the allowlist is the union. A file that exists but cannot be read stops here.
+for f in managed-settings.json managed-mcp.json; do
+  if sudo test -e "$M/$f"; then sudo cat "$M/$f" > "$B/cur-$f" || echo "STOP: cannot read $f"; else echo '{}' > "$B/cur-$f"; fi
+done
+jq --slurpfile f "$B"/fragment.json '.mcpServers = ((.mcpServers // {}) + $f[0].mcpServers)' \
+  "$B"/cur-managed-mcp.json > "$B"/new-managed-mcp.json
+jq --slurpfile f "$B"/fragment.json '.allowedMcpServers = (((.allowedMcpServers // []) + $f[0].allowedMcpServers) | unique)' \
+  "$B"/cur-managed-settings.json > "$B"/new-managed-settings.json
+jq -e 'type == "object"' "$B"/new-managed-mcp.json "$B"/new-managed-settings.json >/dev/null && echo json-ok   # STOP if not json-ok
+diff "$B"/cur-managed-mcp.json "$B"/new-managed-mcp.json; diff "$B"/cur-managed-settings.json "$B"/new-managed-settings.json   # read both diffs
+jq -e 'type == "object"' "$B"/new-managed-mcp.json "$B"/new-managed-settings.json >/dev/null \
+  && sudo install -m 644 -o root -g root "$B"/new-managed-mcp.json "$M"/managed-mcp.json \
+  && sudo install -m 644 -o root -g root "$B"/new-managed-settings.json "$M"/managed-settings.json && echo managed-done
 # 5. CHECK in a NEW unfenced session, before deleting anything: `claude mcp list` shows each NAME at
 #    http://127.0.0.1:8094/mcp/NAME, and one tool call of each server you use works. The endpoint says so:
 sudo journalctl -u ccsbx-mcp --since -10min | grep '"event":"done"' | grep hp-host
 #    The per-project entries still exist, so a failure here loses nothing: restore with U below.
-# 6. only now delete what the plan said it would. The programs are checked before they replace anything.
+# 6. only now delete what the plan says it would. Close the check session first (step 0 applies again).
+#    Read the plan once more: the programs are made from the registry as it is now, so if it changed
+#    since step 3, redo step 3-4 first.
+ccsbx mcp grants --plan
 ccsbx mcp grants --emit-jq claude      > "$B"/del-claude.jq
 ccsbx mcp grants --emit-jq credentials > "$B"/del-cred.jq
-jq -f "$B"/del-claude.jq ~/.claude.json > "$B"/new-claude.json && jq -e '.projects' "$B"/new-claude.json >/dev/null
-jq -f "$B"/del-cred.jq ~/.claude/.credentials.json > "$B"/new-cred.json && jq -e . "$B"/new-cred.json >/dev/null
-install -m 600 "$B"/new-claude.json ~/.claude.json
-install -m 600 "$B"/new-cred.json ~/.claude/.credentials.json
+N0=$(jq '[.projects[].mcpServers // {} | length] | add' ~/.claude.json)   # servers before
+jq -f "$B"/del-claude.jq ~/.claude.json > "$B"/new-claude.json \
+  && jq -e '.projects' "$B"/new-claude.json >/dev/null \
+  && echo "servers before $N0, after $(jq '[.projects[].mcpServers // {} | length] | add' "$B"/new-claude.json)  (the difference must equal the REPLACED lines)"
+#    only if that difference is right:
+install -m 600 "$B"/new-claude.json ~/.claude.json && echo claude-json-done
+jq -f "$B"/del-cred.jq ~/.claude/.credentials.json > "$B"/new-cred.json \
+  && jq -e 'type == "object"' "$B"/new-cred.json >/dev/null \
+  && install -m 600 "$B"/new-cred.json ~/.claude/.credentials.json && echo credentials-done
 # 7. verify: the plan now has no REPLACED line, and a new session still lists and calls the servers.
 ccsbx mcp grants --plan | grep -c REPLACED      # → 0
 ```

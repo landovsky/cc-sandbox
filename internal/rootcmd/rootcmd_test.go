@@ -1546,3 +1546,34 @@ func TestNoSuchSessionAndNotYoursReadTheSame(t *testing.T) {
 		t.Errorf("the two refusals differ:\n%q\n%q", notYours, noSuch)
 	}
 }
+
+// context: the commondir root stages read-only into the fence carries the repository's config. A
+// token in a remote URL there would be a secret in the fence, so root refuses the run, fail closed,
+// before anything is staged or started, and never prints the token.
+func TestRunRefusesARepositoryConfigHoldingAToken(t *testing.T) {
+	f := newFx(t)
+	f.linkGitdir()
+	cfg := filepath.Join(f.roots, "git", "repo", ".git", "config")
+	put(t, cfg, "[remote \"origin\"]\n\turl = https://ghp_SECRETTOKEN@github.com/acme/w.git\n", 0o644)
+	f.writeRecord()
+	c, out := f.call("run", sid)
+	if c == 0 || !strings.Contains(out, "credential") || f.fb.staged || len(f.fb.ran) != 0 {
+		t.Fatalf("a run with a token in the repo config: %d %s", c, out)
+	}
+	if strings.Contains(out, "ghp_SECRETTOKEN") {
+		t.Fatalf("the refusal printed the token: %s", out)
+	}
+}
+
+// context: real repositories have configs of tens of KiB (one [branch] block per branch); the check must
+// read them whole, not refuse them by size.
+func TestRunAcceptsALargeCleanRepositoryConfig(t *testing.T) {
+	f := newFx(t)
+	f.linkGitdir()
+	cfg := "[remote \"origin\"]\n\turl = git@github.com:acme/w.git\n" + strings.Repeat("[branch \"feature/some-long-branch-name\"]\n\tremote = origin\n\tmerge = refs/heads/x\n", 600)
+	put(t, filepath.Join(f.roots, "git", "repo", ".git", "config"), cfg, 0o644)
+	f.writeRecord()
+	if c, out := f.call("run", sid); c != 7 {
+		t.Fatalf("a %d-byte clean config was refused: %d %s", len(cfg), c, out)
+	}
+}

@@ -69,7 +69,10 @@ func sameChildDir(dir *os.File, rel []string, target *os.File) bool {
 
 // readChild reads the regular file `name` directly inside dir (an open directory), without
 // following a link, at most maxDotGit bytes; a larger file is an error.
-func readChild(dir *os.File, name string) ([]byte, error) {
+func readChild(dir *os.File, name string) ([]byte, error) { return readChildMax(dir, name, maxDotGit) }
+
+// readChildMax is readChild with its own size cap (a repository's config can be tens of KiB).
+func readChildMax(dir *os.File, name string, max int64) ([]byte, error) {
 	fd, err := syscall.Openat(int(dir.Fd()), name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
@@ -80,10 +83,10 @@ func readChild(dir *os.File, name string) ([]byte, error) {
 	if err != nil || !st.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", name)
 	}
-	if st.Size() > maxDotGit {
-		return nil, fmt.Errorf("%s is larger than %d bytes", name, maxDotGit)
+	if st.Size() > max {
+		return nil, fmt.Errorf("%s is larger than %d bytes", name, max)
 	}
-	return io.ReadAll(io.LimitReader(f, maxDotGit+1))
+	return io.ReadAll(io.LimitReader(f, max+1))
 }
 
 // hasRegularChild reports whether dir has a regular file `name` (not a link).

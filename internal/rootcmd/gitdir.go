@@ -156,3 +156,27 @@ func (e *env) commonDirOf(uid int, gd string, gp *pinned) (string, *pinned, erro
 	}
 	return c, cp, nil
 }
+
+// configSecrets reads config and config.worktree of each pinned git directory (through the descriptor:
+// what is checked is what is mounted) and refuses one that carries a credential (backend.GitConfigSecret).
+// A file that is missing is fine; one that cannot be read is refused (fail closed).
+func configSecrets(ps ...*pinned) error {
+	for _, p := range ps {
+		if p == nil {
+			continue
+		}
+		for _, n := range []string{"config", "config.worktree"} {
+			b, err := readChildMax(p.f, n, 1<<20)
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return refuse("%s: %v", filepath.Join(p.path, n), err)
+			}
+			if err := backend.GitConfigSecret(filepath.Join(p.path, n), b); err != nil {
+				return refuse("%v", err)
+			}
+		}
+	}
+	return nil
+}

@@ -29,7 +29,9 @@ EOF
 cat >"$bin/setpriv" <<EOF
 #!/usr/bin/env bash
 a=(); while [ "\$1" != -- ]; do a+=("\$1"); shift; done; shift
-echo "setpriv \${a[*]} :: \$*" | tr "\\n" " " >>"$calls"; echo >>"$calls"
+# ONE write per record: the backup pipes \`docker run | setpriv age\`, so both stubs append at once;
+# a record split over two writes let the docker line land inside it, off the line start (the flake).
+rec="setpriv \${a[*]} :: \$*"; printf '%s\n' "\${rec//\$'\n'/ }" >>"$calls"
 exec "\$@"
 EOF
 printf '#!/bin/sh\necho "notify $*" >>%s\n' "$calls" >"$bin/notify-tomas-telegram"

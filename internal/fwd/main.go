@@ -40,6 +40,12 @@ the token expires or on SIGTERM. Closing stdin does not stop it.
 
 Flags: (each also settable as CCSBX_FWD_<NAME>, e.g. CCSBX_FWD_LISTEN)
   --listen ADDR     host:port or unix:/path to serve the fence on     (required)
+  --listen-subnet CIDR   bind --listen and --connect-listen (given as :PORT) to the one address this
+                    host has inside CIDR, never to all addresses: the docker fence's fwd is also on the
+                    shared doors network, where other sessions' forwarders must not reach it
+  --connect-listen ADDR  the web route (the fence's HTTPS_PROXY): CONNECT only, tunnelled through
+                    the door named egress with the token and a proof (see connect.go for the door
+                    contract). Needs --door egress=URL. Off when not given.
   --door NAME=URL   a door this session may reach; repeatable        (required)
                     its name is resolved once at start and the addresses are pinned; the
                     proof is bound to audience "ccsbx-<NAME>"
@@ -52,6 +58,9 @@ Flags: (each also settable as CCSBX_FWD_<NAME>, e.g. CCSBX_FWD_LISTEN)
   --help            this text (starts nothing)
 
 Recipes:
+  docker fence (what ccsbx-root run starts, in the fwd container):
+                                    ccsbx fwd --listen :8080 --connect-listen :8081 --listen-subnet 172.18.0.0/16 \
+                                      --door model=http://172.31.250.1:8443 --door egress=http://172.31.250.1:8444
   check what a fence could reach:   ccsbx fwd --print-routes
   local test with a stub door:      ccsbx token mint … --fwd-secrets | ccsbx fwd \
                                       --listen unix:/run/ccsbx/g1/fwd.sock --door model=http://127.0.0.1:8080
@@ -86,6 +95,8 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("fwd", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	listen := fs.String("listen", envOr("LISTEN", ""), "")
+	connectListen := fs.String("connect-listen", envOr("CONNECT_LISTEN", ""), "")
+	subnet := fs.String("listen-subnet", envOr("LISTEN_SUBNET", ""), "")
 	routesFile := fs.String("routes", envOr("ROUTES", ""), "")
 	caFile := fs.String("ca-file", envOr("CA_FILE", ""), "")
 	maxBody := fs.Int64("max-body", 0, "")
@@ -151,16 +162,25 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "fwd:", err)
 		return 2
 	}
-	network, addr := "tcp", *listen
-	if strings.HasPrefix(addr, "unix:") {
-		network, addr = "unix", strings.TrimPrefix(addr, "unix:")
+	if *connectListen != "" && !f.HasEgress() {
+		fmt.Fprintln(stderr, "fwd: --connect-listen needs --door egress=URL")
+		return 2
 	}
-	ln, err := net.Listen(network, addr)
+	ln, err := listenOn(*listen, *subnet, net.InterfaceAddrs)
 	if err != nil {
 		fmt.Fprintln(stderr, "fwd:", err)
 		return 1
 	}
+	var cln net.Listener
+	if *connectListen != "" {
+		if cln, err = listenOn(*connectListen, *subnet, net.InterfaceAddrs); err != nil {
+			ln.Close()
+			fmt.Fprintln(stderr, "fwd:", err)
+			return 1
+		}
+	}
 	srv := &http.Server{Handler: f, ReadHeaderTimeout: 10 * time.Second}
+	csrv := &http.Server{Handler: f.ConnectHandler(), ReadHeaderTimeout: 10 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	go func() { // dies with the generation
@@ -169,11 +189,69 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		case <-time.After(time.Until(f.Expiry())):
 		}
 		srv.Close()
+		csrv.Close()
 	}()
-	fmt.Fprintf(stderr, "fwd: serving %s for %d door(s); ends %s\n", *listen, len(doors), f.Expiry().UTC().Format(time.RFC3339))
+	if cln != nil {
+		go func() {
+			if err := csrv.Serve(cln); err != nil && err != http.ErrServerClosed {
+				fmt.Fprintln(stderr, "fwd: web route:", err)
+				srv.Close()
+			}
+		}()
+	}
+	web := ""
+	if cln != nil {
+		web = ", web route on " + cln.Addr().String()
+	}
+	// ccsbx-root waits for this line: both listeners are bound when it is printed.
+	fmt.Fprintf(stderr, "fwd: serving %s for %d door(s)%s; ends %s\n", ln.Addr(), len(doors), web, f.Expiry().UTC().Format(time.RFC3339))
 	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		fmt.Fprintln(stderr, "fwd:", err)
 		return 1
 	}
 	return 0
+}
+
+// listenOn opens one listener. With a subnet, addr must be ":PORT" and the host part becomes the one
+// address of this host inside the subnet: none or several is an error, never a fallback to all addresses.
+func listenOn(addr, subnet string, ifAddrs func() ([]net.Addr, error)) (net.Listener, error) {
+	if strings.HasPrefix(addr, "unix:") {
+		if subnet != "" {
+			return nil, fmt.Errorf("--listen-subnet applies to TCP listeners only, not %s", addr)
+		}
+		return net.Listen("unix", strings.TrimPrefix(addr, "unix:"))
+	}
+	if subnet != "" {
+		ip, err := addrInSubnet(addr, subnet, ifAddrs)
+		if err != nil {
+			return nil, err
+		}
+		addr = ip
+	}
+	return net.Listen("tcp", addr)
+}
+
+func addrInSubnet(addr, subnet string, ifAddrs func() ([]net.Addr, error)) (string, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || host != "" {
+		return "", fmt.Errorf("with --listen-subnet, give the listener as :PORT, not %q", addr)
+	}
+	_, n, err := net.ParseCIDR(subnet)
+	if err != nil {
+		return "", fmt.Errorf("--listen-subnet %q: %v", subnet, err)
+	}
+	as, err := ifAddrs()
+	if err != nil {
+		return "", err
+	}
+	var found []string
+	for _, a := range as {
+		if ipn, ok := a.(*net.IPNet); ok && n.Contains(ipn.IP) {
+			found = append(found, ipn.IP.String())
+		}
+	}
+	if len(found) != 1 {
+		return "", fmt.Errorf("--listen-subnet %s: want exactly one address of this host in it, found %v", subnet, found)
+	}
+	return net.JoinHostPort(found[0], port), nil
 }

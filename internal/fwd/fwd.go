@@ -67,6 +67,8 @@ type Config struct {
 // Forwarder is an http.Handler.
 type Forwarder struct {
 	cfg     Config
+	dial    func(ctx context.Context, network, addr string) (net.Conn, error) // pinned door addresses only
+	tlsConf *tls.Config
 	proxy   *httputil.ReverseProxy
 	counts  struct{ ok, denied atomic.Int64 }
 	classMu sync.Mutex
@@ -154,23 +156,24 @@ func New(cfg Config) (*Forwarder, error) {
 			cfg.pinned[hp] = append(cfg.pinned[hp], net.JoinHostPort(ip.String(), port))
 		}
 	}
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		pins, ok := cfg.pinned[addr]
+		if !ok { // T:fwd-cannot-reach-non-door
+			return nil, fmt.Errorf("fwd: %s is not a configured door", addr)
+		}
+		var last error
+		for _, ip := range pins { // the pinned addresses only; DNS is not consulted again
+			c, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, ip)
+			if err == nil {
+				return c, nil
+			}
+			last = err
+		}
+		return nil, last
+	}
 	tr := &http.Transport{
-		Proxy: nil, // HTTP_PROXY in the environment must not redirect door calls
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			pins, ok := cfg.pinned[addr]
-			if !ok { // T:fwd-cannot-reach-non-door
-				return nil, fmt.Errorf("fwd: %s is not a configured door", addr)
-			}
-			var last error
-			for _, ip := range pins { // the pinned addresses only; DNS is not consulted again
-				c, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, ip)
-				if err == nil {
-					return c, nil
-				}
-				last = err
-			}
-			return nil, last
-		},
+		Proxy:                 nil, // HTTP_PROXY in the environment must not redirect door calls
+		DialContext:           dial,
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 		ResponseHeaderTimeout: 10 * time.Minute, // model calls are slow
 		DisableCompression:    true,
@@ -186,7 +189,7 @@ func New(cfg Config) (*Forwarder, error) {
 		}
 		tr.TLSClientConfig.RootCAs = pool
 	}
-	f := &Forwarder{cfg: cfg}
+	f := &Forwarder{cfg: cfg, dial: dial, tlsConf: tr.TLSClientConfig}
 	f.proxy = &httputil.ReverseProxy{
 		Transport:     &scrubbingTransport{rt: tr, token: cfg.Token},
 		FlushInterval: -1, // SSE from the model door

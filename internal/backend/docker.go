@@ -48,7 +48,8 @@ type Spec struct {
 	Workdir      string // host worktree, mounted rw at the same absolute path (resume is keyed by cwd)
 	GitDir       string // gitdir from the daemon record (ResolveGitDir at first start), mounted ro; "" if none
 	// CommonDir is, for a linked worktree (GitDir = <repo>/.git/worktrees/<name>), the main repository's
-	// gitdir <repo>/.git, mounted ro at its own path: git reads HEAD from GitDir but refs, objects and
+	// gitdir <repo>/.git, mounted ro at its own path INSTEAD of GitDir, which sits inside it (RunArgs says
+	// why it is not mounted twice): git reads HEAD from GitDir but refs, objects and
 	// config from here, so without it every git command in the fence fails ("not a git repository").
 	// "" for a plain repository or no git. Callers set it with CommonDirOf; Prepare refuses a value that
 	// is not exactly what the gitdir's own `commondir` file names. Read-only, so the fence cannot write
@@ -139,10 +140,14 @@ func (s Spec) RunArgs() []string {
 		"--workdir", s.Workdir,
 		"--mount", bind(s.mountSrc(s.Workdir, s.MountWorkdir), s.Workdir, false),
 	)
-	if s.CommonDir != "" { // before the gitdir, which sits inside it (docker also mounts parents first)
+	// A linked worktree's gitdir is <commondir>/worktrees/<name>: the commondir mount carries it, and it
+	// is NOT mounted again on its own. A second mount's target would be resolved through the commondir,
+	// which is the owner's: a symlink swapped in at worktrees/<name> would land it elsewhere in the
+	// container (over /etc/claude-code, say). Otherwise the gitdir is mounted at its own path.
+	switch {
+	case s.CommonDir != "":
 		a = append(a, "--mount", bind(s.mountSrc(s.CommonDir, s.MountCommonDir), s.CommonDir, true))
-	}
-	if s.GitDir != "" {
+	case s.GitDir != "":
 		a = append(a, "--mount", bind(s.mountSrc(s.GitDir, s.MountGitDir), s.GitDir, true))
 	}
 	g := s.GenDir()
@@ -176,7 +181,8 @@ func (s Spec) RunArgs() []string {
 // them, with or without the read-only mount), and nothing is world-writable. Every directory is
 // created fresh with Mkdir (never followed through a symlink) before it is chowned.
 func (s Spec) Prepare() error {
-	if _, err := CheckWorkdir(s.Workdir, s.WorktreeRoot, s.StateDir); err != nil {
+	rw, err := CheckWorkdir(s.Workdir, s.WorktreeRoot, s.StateDir)
+	if err != nil {
 		return err
 	}
 	if s.GitDir != "" {
@@ -188,7 +194,7 @@ func (s Spec) Prepare() error {
 			return err
 		}
 	}
-	if err := s.checkCommonDir(); err != nil {
+	if err := s.checkCommonDir(rw); err != nil {
 		return err
 	}
 	helper := !s.NotEvid
@@ -316,7 +322,8 @@ func (s Spec) Prepare() error {
 // read-only under that name, and a linked worktree cannot run without its commondir, where git in the
 // fence would fail) and keeps it apart from the workdir: the workdir is mounted rw, so a workdir inside
 // the commondir would make part of it writable, and a commondir inside the workdir is writable already.
-func (s Spec) checkCommonDir() error {
+// rw is the workdir as CheckWorkdir resolved it (through symlinks: what docker really mounts rw).
+func (s Spec) checkCommonDir(rw string) error {
 	want, err := CommonDirOf(s.GitDir)
 	if err != nil {
 		return err
@@ -327,7 +334,7 @@ func (s Spec) checkCommonDir() error {
 	if want == "" {
 		return nil
 	}
-	if within(s.Workdir, want) || within(want, s.Workdir) {
+	if within(rw, want) || within(want, rw) || within(s.Workdir, want) || within(want, s.Workdir) {
 		return fmt.Errorf("workdir %s and the repository's commondir %s overlap: the fence would get write access to git metadata", s.Workdir, want)
 	}
 	return nil

@@ -147,5 +147,12 @@ func (e *env) commonDirOf(uid int, gd string, gp *pinned) (string, *pinned, erro
 		cp.close()
 		return "", nil, refuse("commondir %s is not a git directory (no HEAD)", c)
 	}
+	// The two pins are one tree: the gitdir pinned is worktrees/<name> of the commondir pinned (each
+	// component opened without following a link). Only the commondir is mounted, so this is what makes the
+	// gitdir that was checked the one the fence sees.
+	if !sameChildDir(cp.f, []string{"worktrees", filepath.Base(gd)}, gp.f) {
+		cp.close()
+		return "", nil, refuse("the gitdir %s is not worktrees/%s of the commondir %s that was opened", gd, filepath.Base(gd), c)
+	}
 	return c, cp, nil
 }

@@ -52,6 +52,11 @@ func TestLinkedWorktreeGetsItsRepositoryReadOnly(t *testing.T) {
 			if strings.Contains(m, "dst="+s.CommonDir) && !strings.HasSuffix(m, ",readonly") {
 				t.Errorf("a writable mount inside the commondir: %s", m)
 			}
+			// the gitdir is inside the commondir mount: a second mount's target would be resolved through
+			// the owner's directory (a symlink at worktrees/<name> would land it elsewhere)
+			if strings.Contains(m, "dst="+s.GitDir) {
+				t.Errorf("the gitdir is mounted on its own as well: %s", m)
+			}
 		}
 	})
 	t.Run("a plain repository has no commondir: nothing beyond its own .git is mounted", func(t *testing.T) {
@@ -115,14 +120,32 @@ func TestACommondirFileNamingElsewhereIsRefused(t *testing.T) {
 
 // The workdir is mounted rw: one inside the commondir would make git metadata writable (a worktree at
 // <repo>/.git/refs/x lets the fence create refs).
-func TestAWorkdirInsideTheCommonDirIsRefused(t *testing.T) {
-	s, repo, _, _ := linkedSpec(t)
-	in := filepath.Join(repo, ".git", "refs", "wt")
-	os.MkdirAll(in, 0o755)
-	s.Workdir, s.WorktreeRoot = in, filepath.Dir(repo)
-	if err := s.Prepare(); err == nil || !strings.Contains(err.Error(), "overlap") {
-		t.Errorf("%v", err)
-	}
+func TestAWorkdirOverlappingTheCommonDirIsRefused(t *testing.T) {
+	t.Run("a workdir inside the commondir would make refs writable", func(t *testing.T) {
+		s, repo, _, _ := linkedSpec(t)
+		in := filepath.Join(repo, ".git", "refs", "wt")
+		os.MkdirAll(in, 0o755)
+		s.Workdir, s.WorktreeRoot = in, filepath.Dir(repo)
+		if err := s.Prepare(); err == nil || !strings.Contains(err.Error(), "overlap") {
+			t.Errorf("%v", err)
+		}
+	})
+	t.Run("a workdir that contains the commondir has it writable already", func(t *testing.T) {
+		s, repo, _, _ := linkedSpec(t)
+		s.Workdir = repo
+		if err := s.Prepare(); err == nil || !strings.Contains(err.Error(), "overlap") {
+			t.Errorf("%v", err)
+		}
+	})
+	t.Run("a symlinked workdir is judged by what docker really mounts", func(t *testing.T) {
+		s, repo, _, _ := linkedSpec(t)
+		ln := filepath.Join(filepath.Dir(repo), "ln")
+		os.Symlink(repo, ln)
+		s.Workdir = ln
+		if err := s.Prepare(); err == nil || !strings.Contains(err.Error(), "overlap") {
+			t.Errorf("%v", err)
+		}
+	})
 }
 
 // The real thing: the git mounts exactly as RunArgs makes them, in a fence image. Reads work; every

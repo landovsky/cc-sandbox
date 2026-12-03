@@ -833,18 +833,18 @@ func TestRunStagesPinnedDirectories(t *testing.T) {
 	f := newFx(t)
 	gd := f.linkGitdir()
 	wst, _ := os.Stat(f.wd)
-	gst, _ := os.Stat(gd)
 	if c, out := f.call("run", sid); c != 7 {
 		t.Fatalf("%d %s", c, out)
 	}
 	s := f.fb.ran[0]
-	if s.MountWorkdir != filepath.Join(s.GenDir(), "wt") || s.MountGitDir != filepath.Join(s.GenDir(), "gd") || s.MountCommonDir != filepath.Join(s.GenDir(), "cd") {
+	// a linked worktree: the commondir is staged and carries the gitdir; the gitdir is not mounted again
+	if s.MountWorkdir != filepath.Join(s.GenDir(), "wt") || s.MountGitDir != "" || s.MountCommonDir != filepath.Join(s.GenDir(), "cd") {
 		t.Fatalf("docker would mount %q, %q and %q", s.MountWorkdir, s.MountGitDir, s.MountCommonDir)
 	}
-	if len(f.mounter.binds) != 3 {
+	if len(f.mounter.binds) != 2 {
 		t.Fatalf("binds %+v", f.mounter.binds)
 	}
-	w, g, c := f.mounter.binds[0], f.mounter.binds[1], f.mounter.binds[2]
+	w, c := f.mounter.binds[0], f.mounter.binds[1]
 	cst, _ := os.Stat(filepath.Join(f.roots, "git", "repo", ".git"))
 	if s.CommonDir != filepath.Join(f.roots, "git", "repo", ".git") || c.ino != cst.Sys().(*syscall.Stat_t).Ino || c.target != s.MountCommonDir || !c.readonly {
 		t.Errorf("commondir %q bind %+v (must be the repository's .git, read-only)", s.CommonDir, c)
@@ -852,10 +852,10 @@ func TestRunStagesPinnedDirectories(t *testing.T) {
 	if w.ino != wst.Sys().(*syscall.Stat_t).Ino || w.target != s.MountWorkdir || w.readonly {
 		t.Errorf("workdir bind %+v", w)
 	}
-	if g.ino != gst.Sys().(*syscall.Stat_t).Ino || g.target != s.MountGitDir || !g.readonly {
-		t.Errorf("gitdir bind %+v (must be read-only)", g)
+	if s.GitDir != gd || filepath.Join(s.CommonDir, "worktrees", "wt") != gd {
+		t.Errorf("gitdir %q is not worktrees/wt of the commondir %q", s.GitDir, s.CommonDir)
 	}
-	if len(f.mounter.unbound) != 3 {
+	if len(f.mounter.unbound) != 2 {
 		t.Errorf("the staging was not undone: %v", f.mounter.unbound)
 	}
 }
@@ -866,7 +866,7 @@ func TestSwappedWorkdirIsNotWhatGetsMounted(t *testing.T) {
 	f := newFx(t)
 	gd := f.linkGitdir()
 	wst, _ := os.Stat(f.wd)
-	gst, _ := os.Stat(gd)
+	cst, _ := os.Stat(filepath.Join(gd, "..", ".."))
 	target := filepath.Join(f.dir, "victim") // a directory the owner must never get mounted
 	mk(t, target, 0o755)
 	f.fb.beforeStage = func() {
@@ -888,7 +888,8 @@ func TestSwappedWorkdirIsNotWhatGetsMounted(t *testing.T) {
 			t.Fatalf("the swapped-in directory was mounted: %+v", b)
 		}
 	}
-	if f.mounter.binds[0].ino != wst.Sys().(*syscall.Stat_t).Ino || f.mounter.binds[1].ino != gst.Sys().(*syscall.Stat_t).Ino {
+	// a linked worktree: binds[1] is the commondir, which carries the gitdir (checked by inode at pin time)
+	if f.mounter.binds[0].ino != wst.Sys().(*syscall.Stat_t).Ino || f.mounter.binds[1].ino != cst.Sys().(*syscall.Stat_t).Ino {
 		t.Errorf("the mounts are not the inodes that were checked: %+v", f.mounter.binds)
 	}
 }
@@ -1001,8 +1002,9 @@ func TestStagedGitdirIsCheckedForOwnershipAndMode(t *testing.T) {
 	f := newFx(t)
 	f.linkGitdir()
 	f.mounter.after = func(target string) {
-		if strings.HasSuffix(target, "/gd") {
-			os.Chmod(target, 0o777) // what the bound gitdir would look like
+		if strings.HasSuffix(target, "/cd") { // the staged commondir carries the gitdir as worktrees/wt
+			os.MkdirAll(filepath.Join(target, "worktrees", "wt"), 0o755)
+			os.Chmod(filepath.Join(target, "worktrees", "wt"), 0o777) // what the bound gitdir would look like
 		}
 	}
 	if c, out := f.call("run", sid); c != 2 || !strings.Contains(out, "world-writable") || f.fb.staged {
@@ -1291,9 +1293,24 @@ func TestLinkedWorktreeCommondirIsPinnedStagedAndHeldToItsPath(t *testing.T) {
 	if c, out := f.call("run", sid); c != 7 {
 		t.Fatalf("%d %s", c, out)
 	}
-	if b := f.mounter.binds[2]; b.ino != cst.Sys().(*syscall.Stat_t).Ino {
+	if b := f.mounter.binds[1]; b.ino != cst.Sys().(*syscall.Stat_t).Ino {
 		t.Errorf("the commondir mount is not the directory that was pinned: %+v", b)
 	}
+	// swapped BETWEEN the two pins (review BACKLOG 1): the gitdir pinned belongs to the old .git, the
+	// commondir opened is a new one with its own worktrees/wt. The inode check refuses the pair.
+	f = newFx(t)
+	f.linkGitdir()
+	common = filepath.Join(f.roots, "git", "repo", ".git")
+	open := f.d.OpenDir
+	f.d.OpenDir = func(p string) (*os.File, error) {
+		if p == common {
+			os.Rename(common, common+".moved")
+			mk(t, filepath.Join(common, "worktrees", "wt"), 0o755)
+			put(t, filepath.Join(common, "HEAD"), "ref: refs/heads/main\n", 0o644)
+		}
+		return open(p)
+	}
+	f.wantRefusedMsg("a .git swapped between the gitdir's pin and the commondir's", "is not worktrees/wt of the commondir", "run", sid)
 }
 
 // The owner swaps .git for a symlink between root's look at it and the mount: what is mounted is

@@ -222,11 +222,11 @@ func (e *env) run(sid string, tty bool, stdout, stderr io.Writer) (int, error) {
 	}
 	// docker mounts these root-owned staging paths, not the owner's paths
 	spec.MountWorkdir = filepath.Join(spec.GenDir(), "wt")
-	if gd != "" {
-		spec.MountGitDir = filepath.Join(spec.GenDir(), "gd")
-	}
+	// a linked worktree: only the commondir is mounted (it carries the gitdir; backend.RunArgs says why)
 	if cd != "" {
 		spec.MountCommonDir = filepath.Join(spec.GenDir(), "cd")
+	} else if gd != "" {
+		spec.MountGitDir = filepath.Join(spec.GenDir(), "gd")
 	}
 	stage := func(s backend.Spec) (func(), error) { return e.stage(s, wpin, gpin, cpin) }
 	files := rec.FenceFiles(e.cfg.Machine, res.Settings, res.MCP)
@@ -270,7 +270,8 @@ func (e *env) mintFwd(rec *start.Record, spec *backend.Spec, stderr io.Writer) (
 }
 
 // stage makes the mountpoints under the generation directory and binds the pinned directories onto
-// them: nosuid, nodev, the gitdir and the commondir (a linked worktree's, c; nil for none) read-only.
+// them: nosuid, nodev, read-only for git: the gitdir, or for a linked worktree its commondir (c; nil for
+// none), which carries the gitdir as worktrees/<name> (commonDirOf checked that by inode).
 // The ownership and mode walk then runs on the staged mounts, which are the inodes that will be
 // mounted into the fence.
 func (e *env) stage(s backend.Spec, w, g, c *pinned) (func(), error) {
@@ -298,20 +299,22 @@ func (e *env) stage(s backend.Spec, w, g, c *pinned) (func(), error) {
 	if err := bind(w, s.MountWorkdir, false); err != nil {
 		return nil, err
 	}
-	if g != nil {
+	switch {
+	case c != nil: // a linked worktree: the commondir is staged, the gitdir is walked inside it
+		if err := bind(c, s.MountCommonDir, true); err != nil {
+			rollback()
+			return nil, err
+		}
+		if err := backend.CheckStagedGitDirOwned(filepath.Join(s.MountCommonDir, "worktrees", filepath.Base(s.GitDir)), s.MountCommonDir, s.Uid); err != nil {
+			rollback()
+			return nil, refuse("%v", err)
+		}
+	case g != nil:
 		if err := bind(g, s.MountGitDir, true); err != nil {
 			rollback()
 			return nil, err
 		}
-		staged := ""
-		if c != nil {
-			if err := bind(c, s.MountCommonDir, true); err != nil {
-				rollback()
-				return nil, err
-			}
-			staged = s.MountCommonDir
-		}
-		if err := backend.CheckStagedGitDirOwned(s.MountGitDir, staged, s.Uid); err != nil {
+		if err := backend.CheckStagedGitDirOwned(s.MountGitDir, "", s.Uid); err != nil {
 			rollback()
 			return nil, refuse("%v", err)
 		}

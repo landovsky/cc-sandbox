@@ -10,6 +10,7 @@ covers:
   - internal/mcp/peer.go
   - internal/mcp/main.go
   - internal/mcpserve/mcpserve.go
+  - internal/jsonstrict/jsonstrict.go
   - internal/mcp/wrap.go
   - internal/mcp/session.go
   - internal/profile/profile.go
@@ -267,8 +268,15 @@ that breaks it doesn't run.
   `Entity`: it names what the action acts on. A call with an undeclared argument, a wrong type,
   a value outside the enum or a missing required argument is a tool error, and the tool doesn't
   run. Tools say `readOnlyHint`/`destructiveHint`.
-- **`can`.** Every server lists `can` with `{"action": <one of its tool names>, "entity":
-  {<that tool's Entity arguments only>}}`. It answers `structuredContent`
+- **Exact reading.** The envelope, `params` and `arguments` are read with `internal/jsonstrict`.
+  Keys must be exact. Duplicates at any depth are refused, compared by Unicode case-fold. An
+  unknown envelope or `params` member is refused. A server behind any gateway reads a call the
+  way the checker in front did (the endpoint's E2, again at the server). A peer review from the
+  db-ops and k8s-ops builders asked for this.
+- **`can`.** Every server lists `can` with `{"action": <one of its tool names>, <that tool's
+  Entity arguments only, at the top level>}`, for example `{"action":"logs","app":"pharmacy"}`.
+  The input is flat so the policy server maps a `can` call's entity the same way as the
+  action's own (`action` is therefore a reserved argument name). It answers `structuredContent`
   `{"verdict": "yes"|"no"|"unverified", "reason", "as"}`. `as` is the identity checked (the
   service account, the DB role). A tool without a check answers `unverified`, and so does any
   answer other than yes/no. `can` never runs the action. In Tomas's note, the agent's planning

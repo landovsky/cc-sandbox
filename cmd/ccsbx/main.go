@@ -9,6 +9,7 @@ import (
 	"github.com/landovsky/cc-sandbox/internal/cli"
 	"github.com/landovsky/cc-sandbox/internal/egress"
 	"github.com/landovsky/cc-sandbox/internal/fwd"
+	"github.com/landovsky/cc-sandbox/internal/k8sops"
 	"github.com/landovsky/cc-sandbox/internal/machines"
 	"github.com/landovsky/cc-sandbox/internal/mcp"
 	"github.com/landovsky/cc-sandbox/internal/model"
@@ -71,6 +72,11 @@ func app() *cli.App {
 				Name: "mcp", Raw: true,
 				Summary: "the MCP endpoint: one address for every MCP server, a policy check on each tools/call",
 				Run:     func(_ *cli.Flags, a []string, o, e io.Writer) int { return mcp.Main(a, o, e) },
+			},
+			{
+				Name: "k8s-ops", Raw: true,
+				Summary: "the k8s-ops MCP server: get_pods, logs, rollout_restart, can on named apps (mcp-layer-path step 3)",
+				Run:     func(_ *cli.Flags, a []string, o, e io.Writer) int { return k8sops.Main(a, os.Stdin, o, e, version) },
 			},
 			{
 				Name: "token", Raw: true,

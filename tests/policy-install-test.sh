@@ -23,6 +23,9 @@ t "every CCSBX_POLICY_* the installer writes is a flag serve --help lists" bash 
   for v in $(grep -o "CCSBX_POLICY_[A-Z_]*=" "$1" | sort -u | sed "s/=\$//; s/^CCSBX_POLICY_//"); do
     f="--$(echo "$v" | tr "A-Z_" "a-z-")"; grep -q -- "$f " "$2" || { echo "missing $f"; exit 1; }
   done' _ "$tmp/dry" "$tmp/help"
+t "the k8s-ops entity mapping is on by default, so a policy can name App::\"<app>\" (docs/k8s-ops.md)" grep -qx "  CCSBX_POLICY_ENTITIES=k8s-ops=App:app" "$tmp/dry"
+t "--entities \"\" writes no mapping" bash -c '"$1" --bin "$2" --entities "" 2>&1 | grep -q CCSBX_POLICY_ENTITIES && exit 1; exit 0' _ "$ins" "$tmp/ccsbx-policy"
+t "the binary accepts the installer's entity mapping" bash -c 'd=$(mktemp -d); timeout 2 "$1" serve --store "$d/s" --socket "$d/p.sock" --admin-uids "$(id -u)" --propose-uids "$(id -u)" --decide-uids none --entities k8s-ops=App:app 2>"$d/err"; rc=$?; rm -rf "$d"; [ $rc = 124 ]' _ "$tmp/ccsbx-policy"
 t "a missing endpoint user means nobody may decide (deny all), not a start failure" grep -qx "  CCSBX_POLICY_DECIDE_UIDS=none" "$tmp/dry-nodecide"
 t "the binary starts with decide-uids none" bash -c 'd=$(mktemp -d); timeout 2 "$1" serve --store "$d/s" --socket "$d/p.sock" --admin-uids "$(id -u)" --propose-uids "$(id -u)" --decide-uids none 2>"$d/err"; rc=$?; rm -rf "$d"; [ $rc = 124 ]' _ "$tmp/ccsbx-policy"
 t "the unit runs as ccsbx-policy with the installer's env file" bash -c 'grep -qx "User=ccsbx-policy" "$1" && grep -qx "EnvironmentFile=/etc/ccsbx/policy.env" "$1" && grep -qx "ExecStart=/usr/local/bin/ccsbx-policy serve" "$1"' _ "$unit"

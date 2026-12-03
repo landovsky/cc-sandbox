@@ -640,6 +640,10 @@ grep DECIDE /etc/ccsbx/policy.env         # → CCSBX_POLICY_DECIDE_UIDS=ccsbx-m
 
 Every tools/call is then denied (`denied by policy: no_policy`) until a policy for `hp-host` is approved as in A2.
 
+**A5. The k8s-ops server (retires the kubectl Mac helper), after A4.** The steps, k3s side first, are
+[k8s-ops.md §7](k8s-ops.md#7-install-owner-tomas-after-the-sittings-appendix-a1a4) (K1–K6). If A1 ran before that
+change, re-run `sudo units/policy-install.sh --apply` so the policy server gets `--entities k8s-ops=App:app`.
+
 **Undo.** `sudo systemctl disable --now ccsbx-policy`, `sudo rm /etc/systemd/system/ccsbx-hostd.service.d/policy.conf`
 and `sudo systemctl daemon-reload && sudo systemctl restart ccsbx-hostd` (grant.* goes back to `not_built`). The store
 `/var/lib/ccsbx-policy` holds the seed, the approvals and the audit: keep it, or remove it to forget all of them.

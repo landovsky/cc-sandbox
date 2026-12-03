@@ -912,3 +912,16 @@ func TestMalformedEnvelopeRefusedUnknownFieldsIgnored(t *testing.T) {
 		}
 	}
 }
+
+// context: identity comes from the daemon's record, never the body — a "from"/"sid" the fence
+// puts inside the envelope must not change who the message is stamped as.
+func TestEnvelopeCannotClaimAnotherSender(t *testing.T) {
+	w := newWorld(t, sess("sW", "cc-sandbox:w1", true, "cc-sandbox:mgr"), sess("sM", "cc-sandbox:mgr", true, ""))
+	b := `{"v":1,"type":"msg.send","rid":"r","sid":"sM","from":"cc-sandbox:mgr","data":{"sid":"sM","from":{"node":"cc-sandbox:mgr"},"to":{"node":"cc-sandbox:mgr"},"kind":"tell","text":"hi"}}`
+	if res := w.r.Send(w.dir.s[0], []byte(b)); res.Status != "ok" {
+		t.Fatalf("%+v", res)
+	}
+	if got := w.out.lines["sM"]; len(got) != 1 || !stampOK(got[0], "ccsbx:sW", "cc-sandbox:w1", "hi") {
+		t.Fatalf("delivered %q", got)
+	}
+}

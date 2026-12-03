@@ -700,6 +700,12 @@ re-install (Phase 4b, then 5e/A4b-4). A start of that profile is refused while `
 [k8s-ops.md §7](k8s-ops.md#7-install-owner-tomas-after-the-sittings-appendix-a1a4) (K1–K6). If A1 ran before that
 change, re-run `sudo units/policy-install.sh --apply` so the policy server gets `--entities k8s-ops=App:app`.
 
+**A6. Unfenced grants (step 9): one place on hp (Owner: tomas), after A4 and the step 6 logins.** Moves the unfenced agents'
+MCP servers from `~/.claude.json` into hp's managed files, pointing at the endpoint. Needs an approved `hp-host` policy
+(A2/A3), or every call is denied. The steps, backup first and deletes last, are
+[mcp-endpoint.md, Unfenced grants](mcp-endpoint.md#unfenced-grants-step-9). Read `ccsbx mcp grants --plan` first: it
+changes nothing. Stop the other unfenced sessions before the deletes.
+
 **Undo.** MCP, in this order: first the root side, so no start depends on the endpoint: re-run 5e with only
 `--revoke-doors http://127.0.0.1:8091,http://127.0.0.1:8092` (that rewrite also drops the hand-added lines; add the 5e
 `docker_doors`/`docker_fwd_image` lines back without `mcp=` and without `docker_audiences`), `sudo systemctl restart

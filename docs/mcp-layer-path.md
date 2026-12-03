@@ -20,15 +20,12 @@ until C25 passes (feature freeze), and the parent node #2s5t is parked.
 **Build status (2026-12-03):** Tomas started the build of steps 1, 2, 5, 7 and 8 with the
 checker (cc-sandbox:#4x62), accepting D1–D6 as recommended and irreversibles (a)–(d). What is
 built, and the decisions made while building it, are in [mcp-endpoint.md](mcp-endpoint.md).
-<<<<<<< HEAD
-Steps 1, 2, 5 and 7 are **built, not installed**, and the step 8 rule twins run as unit twins. Step 4 (db-ops,
-cc-sandbox:#4dvg) is **built, not installed**: [db-ops.md](db-ops.md). Its read-only roles are
-Owner: tomas steps.
-=======
 Steps 1, 2, 5 and 7 are **built, not installed**, and the step 8 rule twins run as unit twins. Step 3, the
 k8s-ops server (cc-sandbox:#6f3x), is **built, not installed**: [k8s-ops.md](k8s-ops.md), with the RBAC proposal
-for the k3s side and the Owner: tomas steps.
->>>>>>> main
+for the k3s side and the Owner: tomas steps. Step 4 (db-ops, cc-sandbox:#4dvg) is **built, not installed**:
+[db-ops.md](db-ops.md); its read-only roles are Owner: tomas steps. Step 6 (OAuth custody) is built, not installed.
+Step 9 (unfenced grants, cc-sandbox:#5d43) is **built, not applied**: `ccsbx mcp grants` renders the managed fragment
+and `--plan` lists what it replaces; the move is Owner: tomas steps in [mcp-endpoint.md](mcp-endpoint.md#unfenced-grants-step-9).
 
 The full gateway design, with the products compared, is
 [model/mcp-gateway.md](model/mcp-gateway.md) (area A). This doc is the small first cut of it.

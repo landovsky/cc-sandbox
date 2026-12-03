@@ -23,6 +23,7 @@ covers:
   - units/systemd/ccsbx-mcp.service
   - internal/mcp/oauth.go
   - internal/mcp/oauthlogin.go
+  - internal/mcp/grants.go
 last_verified: 2026-12-03
 description: "What `ccsbx mcp` does today (built, not installed): the /mcp/<name> proxy, the policy check on every tools/call, the log, the decide API agreed with the policy server, and the build decisions with their reasons."
 ---
@@ -43,6 +44,7 @@ was built, the decisions made while building it, and why.
 | 2. Wrapped stdio servers (`ccsbx mcp wrap`, `ccsbx-mcp-wrap@.service`, `mcp-install.sh --wrap`) | **built, not installed** |
 | 5. Key injection, shape A (`--key-file --header --key-prefix`) | **built, not installed** |
 | 6. OAuth custody, shape C (`add --oauth`, `login`, `logout`, the token store, refresh) | **built, not installed**; the real logins are Tomas's steps (below) |
+| 9. Unfenced grants (`ccsbx mcp grants`, `--plan`, `--emit-jq`) | **built, not applied**: it writes nothing; the move is Tomas's steps (below) |
 | 7. Fenced path: profile `mcp`, settings compile, fwd rule `mcp`, `ccsbx-root` checks, `--listen` with the session pass, `mcp-install.sh --fenced` | **built, not installed** |
 | 8. Rule twins `mcp-*` in `tests/rules.toml` (unit backend) | **built**; a live fence run needs the install |
 
@@ -231,7 +233,7 @@ If a vendor has no dynamic registration, `login` says so. In that case, register
 vendor's console with the redirect URI `http://localhost:8096/callback`, then add `--client-id ID`
 to the login. If the client has a secret, also add `--client-secret-file F`, a 0600 file owned by
 `ccsbx-mcp`. Step 9 of the plan comes after this: it moves the unfenced agents onto the endpoint
-and deletes Claude Code's own OAuth tokens.
+and deletes Claude Code's own OAuth tokens ([Unfenced grants](#unfenced-grants-step-9)).
 
 ### Decisions (O = OAuth)
 
@@ -269,6 +271,111 @@ and deletes Claude Code's own OAuth tokens.
 - The real vendors are untested: Magnific's, gtm's and whimsical's discovery, registration and
   redirect acceptance are tested only against the fake vendor. Tomas's first login is the test.
 - Root on hp can read the tokens, as with every key file.
+
+## Unfenced grants (step 9)
+
+`ccsbx mcp grants` is how the unfenced agents on hp get their MCP servers from one place. The name
+follows the plan's "unfenced grants": it renders what hp's Claude Code is *granted*, and `--plan`
+says what that replaces. It is a subcommand of `mcp` because it reads the endpoint's registry and
+uses the same flags and defaults (`--registry`, the loopback endpoint `127.0.0.1:8094`).
+
+- `ccsbx mcp grants` prints the fragment: `mcpServers` (each registered server as
+  `{"type":"http","url":"http://127.0.0.1:8094/mcp/NAME"}`) and `allowedMcpServers`. The shapes
+  come from `internal/settings` (`HTTPServer`, `AllowedServer`), the same functions the fence's
+  compile uses. A server's name is unchanged, so agents' `mcp__NAME__*` permission rules keep
+  working. A registry file that doesn't load is named on stderr and left out (exit 1).
+- `ccsbx mcp grants --plan` reads `~/.claude.json` and Claude Code's credentials file
+  (`~/.claude/.credentials.json`) **read-only** and prints, per project: `REPLACED` (same name
+  **and** same URL as the registry, compared without query, userinfo, default port or trailing
+  slash), `STAYS` with the reason (no endpoint equivalent; same name but another URL; a hand-run
+  stdio entry named like an endpoint server), and what would be deleted with a replaced entry:
+  header names, env names, a query string or userinfo in the URL, and the OAuth logins Claude Code
+  stored (`mcpOAuth`, keys `NAME|hash`). Values are never printed: the tests plant a canary in
+  every header, env, query and token and fail if it appears.
+- `--emit-jq claude` and `--emit-jq credentials` print a jq program that deletes exactly those
+  entries and logins, nothing else. A login whose name a staying entry shares is kept, because the
+  stay would lose it.
+- **`allowedMcpServers` is an allowlist.** Once it exists, Claude Code loads nothing that is not
+  on it, including the servers that stay in `~/.claude.json` and plugin servers. The plan ends
+  with the staying names; pass them as `--also-allow` (and any plugin server you use).
+
+**Tomas's steps** (Owner: tomas). After the install sitting's appendix A1–A4 (the endpoint and an
+approved `hp-host` policy: until then every call is denied, and this move would break the agents)
+and after the step 6 logins above. Nothing here has been run. Every command that changes
+something is preceded by a backup, and the deletes come last, after a new session has used the
+endpoint.
+
+```
+# 0. stop every unfenced Claude Code session on hp except the one you run this from: they rewrite
+#    ~/.claude.json while they run, and would put deleted entries back or overwrite the edit.
+# 1. BACKUP first. Keep it until a week of normal use has passed; it holds secrets, so 0700/0600.
+B=~/mcp-grants-backup-$(date +%F-%H%M); mkdir -m 700 "$B"
+cp -p ~/.claude.json ~/.claude/.credentials.json "$B"/
+sudo cp -p /etc/claude-code/managed-settings.json "$B"/managed-settings.json.orig   # skip if it does not exist
+sudo cp -p /etc/claude-code/managed-mcp.json "$B"/managed-mcp.json.orig             # skip if it does not exist
+sudo chown -R "$USER" "$B"; chmod 600 "$B"/*; ls -l "$B"
+cmp ~/.claude.json "$B"/.claude.json && cmp ~/.claude/.credentials.json "$B"/.credentials.json && echo backup-ok
+# 2. read the plan. Everything under STAYS keeps working as it does now.
+ccsbx mcp grants --plan
+# 3. render the fragment; name the staying servers from the end of the plan in --also-allow
+ccsbx mcp grants --also-allow graphiti,dub-local > "$B"/fragment.json; cat "$B"/fragment.json
+# 4. merge it into hp's managed files (the fence's split: servers in the MCP file, allowlist in settings).
+#    Existing keys are kept; the allowlist is the union.
+(sudo cat /etc/claude-code/managed-mcp.json 2>/dev/null || echo '{}') | jq --slurpfile f "$B"/fragment.json \
+  '.mcpServers = ((.mcpServers // {}) + $f[0].mcpServers)' > "$B"/new-managed-mcp.json
+(sudo cat /etc/claude-code/managed-settings.json 2>/dev/null || echo '{}') | jq --slurpfile f "$B"/fragment.json \
+  '.allowedMcpServers = (((.allowedMcpServers // []) + $f[0].allowedMcpServers) | unique)' > "$B"/new-managed-settings.json
+jq -e . "$B"/new-managed-mcp.json "$B"/new-managed-settings.json >/dev/null && echo json-ok
+diff <(sudo cat /etc/claude-code/managed-settings.json 2>/dev/null) "$B"/new-managed-settings.json   # read the diff
+sudo install -m 644 -o root -g root "$B"/new-managed-mcp.json /etc/claude-code/managed-mcp.json
+sudo install -m 644 -o root -g root "$B"/new-managed-settings.json /etc/claude-code/managed-settings.json
+# 5. CHECK in a NEW unfenced session, before deleting anything: `claude mcp list` shows each NAME at
+#    http://127.0.0.1:8094/mcp/NAME, and one tool call of each server you use works. The endpoint says so:
+sudo journalctl -u ccsbx-mcp --since -10min | grep '"event":"done"' | grep hp-host
+#    The per-project entries still exist, so a failure here loses nothing: restore with U below.
+# 6. only now delete what the plan said it would. The programs are checked before they replace anything.
+ccsbx mcp grants --emit-jq claude      > "$B"/del-claude.jq
+ccsbx mcp grants --emit-jq credentials > "$B"/del-cred.jq
+jq -f "$B"/del-claude.jq ~/.claude.json > "$B"/new-claude.json && jq -e '.projects' "$B"/new-claude.json >/dev/null
+jq -f "$B"/del-cred.jq ~/.claude/.credentials.json > "$B"/new-cred.json && jq -e . "$B"/new-cred.json >/dev/null
+install -m 600 "$B"/new-claude.json ~/.claude.json
+install -m 600 "$B"/new-cred.json ~/.claude/.credentials.json
+# 7. verify: the plan now has no REPLACED line, and a new session still lists and calls the servers.
+ccsbx mcp grants --plan | grep -c REPLACED      # → 0
+```
+
+**Undo (U):** `cp -p "$B"/.claude.json ~/.claude.json; cp -p "$B"/.credentials.json ~/.claude/.credentials.json`, and put the
+two managed files back from `"$B"/managed-*.json.orig` with `sudo install -m 644 -o root -g root`, or, if there was no
+original, `sudo rm` the file you created. The old per-project logins are then back as they were.
+
+Notes: (1) the backup is the only copy of the deleted OAuth tokens; delete it after a week. If you
+want the old Claude Code logins dead at the vendors too, revoke them in each vendor's console (the endpoint's
+own login is a separate client). (2) If the plan says "none for a replaced server" for OAuth but
+`claude mcp list` showed those servers as authenticated, the key format has changed: look at the key
+names with `jq '.mcpOAuth | keys' ~/.claude/.credentials.json` (names only) before deleting by hand.
+(3) **Unverified here:** whether Claude Code treats a present `managed-mcp.json` as exclusive control of MCP
+(so that staying servers such as graphiti stop loading even when allowlisted). The check in step 5
+(`claude mcp list`) shows it. If they vanish, add the staying servers to the same file, or put the
+endpoint servers in settings only. (4) `.mcp.json` files in projects and plugin servers are not in
+`~/.claude.json` and are not touched by the plan.
+
+### Decisions (G = grants)
+
+| # | Decision | Why |
+|---|---|---|
+| G1 | **Replace only on same name and same URL.** The same name at another URL, a stdio entry, and anything the registry doesn't have stay | Deleting a working config because its name collides is lost data. The cost is a manual step for the odd entry, and the plan says why it stays |
+| G2 | **The tool writes nothing and prints no value.** It emits the fragment and a jq program; Tomas runs the deletes after a backup and after a new session has used the endpoint | The system managed files and `~/.claude.json` are Tomas's. A running Claude Code rewrites `~/.claude.json`, so a tool that wrote it would race the sessions. The jq program is exact (JSON-quoted names), so no pattern can delete a neighbour |
+| G3 | **The allowlist includes the staying servers on request (`--also-allow`), never by guess** | A server we cannot see (plugin, `.mcp.json`) is unknown to the plan, and a wrong guess silently blocks or allows it |
+| G4 | **A shared name keeps the OAuth login.** If any staying entry has the replaced entry's name, the login is listed as `kept` | Claude Code keys logins by name, so the stay would lose its token |
+
+### Known limitations (step 9)
+
+- Not applied on hp. The credentials file's key format (`NAME|hash`) and the managed-file split are
+  from Claude Code's behaviour as known when this was written, and are checked by the plan (step 2)
+  and the session check (step 5), not assumed.
+- `.mcp.json`, plugin servers and local-scope servers added after the plan are not seen.
+- Unfenced callers are one principal, `hp-host` (D4): after the move, every unfenced project reaches
+  every registered server the policy allows. Per-project grants are gone; the policy is the control.
 
 ## The decide API (agreed with the policy server, #2g3s, 2026-12-03)
 

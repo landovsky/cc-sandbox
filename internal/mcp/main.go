@@ -38,6 +38,7 @@ Usage:
   ccsbx mcp wrap NAME --allow-uid UID [flags]
   ccsbx mcp login NAME [flags]       (as the endpoint's user: sudo -u ccsbx-mcp ccsbx mcp login NAME)
   ccsbx mcp logout NAME [--no-revoke] [flags]
+  ccsbx mcp grants [--plan | --emit-jq claude|credentials] [flags]
   ccsbx mcp <subcommand> --help
 
 serve: a streamable-HTTP reverse proxy at /mcp/<name> for each registered server. Browsers are refused
@@ -134,6 +135,25 @@ token store; calls then answer "needs a login". The store is deleted even if the
   --no-revoke             only delete the store
   --oauth-dir DIR, --registry DIR, --timeout D               (as login)
 
+grants: step 9, the unfenced agents' MCP servers from one place. Prints, to stdout, the managed-settings
+fragment {"mcpServers": {NAME: {"type":"http","url":"http://127.0.0.1:PORT/mcp/NAME"}}, "allowedMcpServers":
+[{"serverName": NAME}]} for every registered server (what the fence's settings compile also emits, same shapes).
+It writes nothing: merging it into hp's managed settings is the owner's step (docs/mcp-endpoint.md, "Unfenced
+grants"). A server whose registry file is invalid is left out, named on stderr, exit 1.
+  --endpoint IP:PORT      the loopback listener unfenced callers use      (default 127.0.0.1:8094)
+  --only A,B              only these registered servers                   (default: all)
+  --also-allow A,B        names to list in allowedMcpServers that stay configured elsewhere (once that list
+                          exists, Claude Code loads nothing not on it; --plan names them)
+  --plan                  instead of the fragment, read ~/.claude.json READ-ONLY and print, per project, which
+                          entries the endpoint replaces (same name AND same URL as the registry), which STAY
+                          and why, and which headers, env names, URL secrets and Claude Code OAuth logins
+                          (credentials file, mcpOAuth) would be deleted with them. Names only, never a value.
+  --emit-jq claude        print the jq program that deletes exactly the replaced entries from ~/.claude.json
+  --emit-jq credentials   ... exactly the OAuth logins listed as "would delete" from the credentials file
+  --claude-json FILE      (default ~/.claude.json)
+  --credentials FILE      (default ~/.claude/.credentials.json; missing = OAuth logins not checked)
+  --registry DIR          (default /etc/ccsbx/mcp, or CCSBX_MCP_REGISTRY; --endpoint also CCSBX_MCP_ENDPOINT)
+
 An oauth server with no usable login (none, expired with no refresh token, refresh refused) never
 answers 401 or a challenge: a tools/call gets a tool error (isError) that names the fix,
 "sudo -u ccsbx-mcp ccsbx mcp login NAME", and other requests a JSON-RPC error with the same text.
@@ -216,6 +236,8 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return login(args[1:], stdout, stderr)
 	case "logout":
 		return logout(args[1:], stdout, stderr)
+	case "grants":
+		return grants(args[1:], stdout, stderr)
 	}
 	fmt.Fprintf(stderr, "mcp: unknown subcommand %q (see ccsbx mcp --help)\n", args[0])
 	return 2

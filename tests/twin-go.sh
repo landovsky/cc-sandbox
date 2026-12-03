@@ -19,3 +19,7 @@ out=$(cd "$dir" && "$GO" test -count=1 -v -run "^$2\$" "$pkg" 2>&1); rc=$?
 printf '%s\n' "$out" | tail -15
 [ $rc -eq 0 ] || exit 1
 printf '%s\n' "$out" | grep -q -- "^--- PASS: $2 " || { echo "twin-go: $2 did not run (no PASS line)"; exit 1; }
+# A skipped Go test (or subtest) passes `go test`; report it so the run counts it as skipped.
+. "$(dirname "$0")/twin-lib.sh"
+sk=$(printf '%s\n' "$out" | sed -n 's/^ *--- SKIP: \([^ ]*\).*/\1/p' | head -5 | tr '\n' ' ')
+[ -z "$sk" ] || twin_skip "go test skipped: $sk"

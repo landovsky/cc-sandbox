@@ -15,3 +15,7 @@ for n in $(printf '%s' "$2" | tr '|' ' ' | sed 's/\^//g; s/\$//g'); do
   case "$n" in *[!A-Za-z0-9_]*|"") continue;; esac
   echo "$out" | grep -q "^--- PASS: $n " || { echo "FAIL: $n did not run and pass in $1"; exit 1; }
 done
+# A skipped Go test (or subtest) passes `go test`; report it so the run counts it as skipped.
+. "$(dirname "$0")/twin-lib.sh"
+sk=$(printf '%s\n' "$out" | sed -n 's/^ *--- SKIP: \([^ ]*\).*/\1/p' | head -5 | tr '\n' ' ')
+[ -z "$sk" ] || twin_skip "go test skipped: $sk"

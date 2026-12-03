@@ -61,6 +61,7 @@ and immutable records. Superseded notes and raw evidence stay in the repo but ar
 | [`docs/architecture.md`](docs/architecture.md) | One short walkthrough of the whole cc-sandbox system: the picture, each component's role, state, contract and open decisions, the fenced day, what to read next, and the jargon. |
 | [`docs/ccf-layer.md`](docs/ccf-layer.md) | The ccf client layer in the fence (hooks, statusline, MCP tools): what it is and how it reaches the fence image. |
 | [`docs/m2c-remote-start.md`](docs/m2c-remote-start.md) | M2c contract rev 2: POST /v1/sessions on a target machine's daemon, the request and every reply shape. |
+| [`docs/mcp-endpoint.md`](docs/mcp-endpoint.md) | What `ccsbx mcp` does today (built, not installed): the /mcp/<name> proxy, the policy check on every tools/call, the log, the decide API agreed with the policy server, and the build decisions with their reasons. |
 | [`docs/relay-mint-spec.md`](docs/relay-mint-spec.md) | ccsbx-root relay-mint: how root registers a session generation's public key on the hub so hostd never holds the hub admin secret. |
 
 ### runbook — operational how-to (manual procedures, deploy, debug, backups, topology)
@@ -74,6 +75,7 @@ and immutable records. Superseded notes and raw evidence stay in the repo but ar
 
 | Doc | Description |
 |---|---|
+| [`docs/backlog-security.md`](docs/backlog-security.md) | Every open review SHOULD/NIT/backlog item in cc-sandbox since 2026-11-19, classed SECURITY (touches the contract) or OTHER, with size and a fix/leave decision. |
 | [`docs/cc-unified-model-build-plan.md`](docs/cc-unified-model-build-plan.md) | The whole fence build, phased (milestone Phased build): pieces, nights, gates and open decisions. |
 | [`docs/mcp-layer-path.md`](docs/mcp-layer-path.md) | Build steps with sizes from today to MCP day one: one MCP endpoint on hp that holds every tool credential, serves unfenced hp agents first and fenced agents through the forwarder, and leaves room for the later gateway and policy server. |
 | [`docs/night-2-plan.md`](docs/night-2-plan.md) | Night 2 plan: every piece still needed before Accept §9 items 1-3 pass (#3xx4), checked against main 8493f66. |

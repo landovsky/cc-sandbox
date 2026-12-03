@@ -9,10 +9,15 @@
 #   invariants  the doc-1 invariant numbers the rule enforces
 #   backends    docker | k8s | unit (a rule runs on every backend it lists)
 #   where       hp | mac | mac-kubeconfig | any
+#   image       true when the twins run (or build, or scan) the fence image: they need docker, so in
+#               helper mode they must go through ccsbx-root or skip naming the verb they lack, and
+#               `selftest --root helper` is evidence only if every one of them ran through the helper.
+#               A twin calling a script in internal/rules.ImageScripts without it fails the meta-test.
 #
 # "pending" as a twin means declared, not built: reported as pending, fails `selftest --strict`.
 # A row with a missing or empty allow/block fails `make test` (internal/rules meta-test).
-# Twins see CCSBX_BACKEND, CCSBX_RULE and CCSBX_TWIN in their environment.
+# Twins see CCSBX_BACKEND, CCSBX_RULE, CCSBX_TWIN, CCSBX_ROOT (direct|helper) and CCSBX_TWIN_REPORT
+# in their environment; tests/twin-lib.sh reports skips and the privilege path through the last one.
 
 [[rule]]
 id = "fence-flags"
@@ -23,6 +28,7 @@ block = "tests/fence-test.sh fence-flags block"
 invariants = [2, 3, 14]
 backends = ["docker"]
 where = "hp"
+image = true
 
 [[rule]]
 id = "no-internet"
@@ -33,6 +39,7 @@ block = "tests/fence-test.sh no-internet block"
 invariants = [4]
 backends = ["docker"]
 where = "hp"
+image = true
 
 [[rule]]
 id = "no-dns-exfil"
@@ -43,6 +50,7 @@ block = "tests/fence-test.sh no-dns-exfil block"
 invariants = [4, 10]
 backends = ["docker"]
 where = "hp"
+image = true
 
 [[rule]]
 id = "outbox-per-gen"
@@ -53,6 +61,7 @@ block = "tests/fence-test.sh outbox-per-gen block"
 invariants = [10, 11]
 backends = ["docker"]
 where = "hp"
+image = true
 
 [[rule]]
 id = "image-no-secret"
@@ -63,6 +72,7 @@ block = "tests/image-test.sh image-no-secret block"
 invariants = [2, 26]
 backends = ["docker"]
 where = "hp"
+image = true
 
 [[rule]]
 id = "image-claude-pin"
@@ -73,6 +83,7 @@ block = "tests/image-test.sh image-claude-pin block"
 invariants = [26]
 backends = ["docker"]
 where = "hp"
+image = true
 
 [[rule]]
 id = "image-hardening"
@@ -83,6 +94,7 @@ block = "tests/image-test.sh image-hardening block"
 invariants = [3, 26]
 backends = ["docker"]
 where = "hp"
+image = true
 
 [[rule]]
 id = "image-ruby"
@@ -93,6 +105,7 @@ block = "tests/image-test.sh image-ruby block"
 invariants = [2, 26]
 backends = ["docker"]
 where = "hp"
+image = true
 
 [[rule]]
 id = "image-git-shim"
@@ -103,6 +116,7 @@ block = "tests/image-test.sh image-git-shim block"
 invariants = [12]
 backends = ["docker"]
 where = "hp"
+image = true
 
 [[rule]]
 id = "deny-under-bypass"
@@ -137,6 +151,7 @@ block = "tests/fence-test.sh no-token-in-fence block"
 invariants = [2, 26]
 backends = ["docker", "k8s"]
 where = "hp"
+image = true
 
 [[rule]]
 id = "fence-cleanup-guard"
@@ -330,7 +345,7 @@ where = "hp"
 id = "root-attach-pod-as-keys-user"
 title = "ccsbx-root attach on a pod session runs kubectl as the launch user (ccsbx-launch, never the signer's own user) on a pty and serves the owner's terminal from a credential-less process (ccsbx-term) through a filter that drops OSC/DCS/APC/PM/SOS, C1 controls and every reply-provoking query, for the owner or root only, and only after the pod's live UID equals the one recorded at create, with the server and CA from a root-owned file on kubectl's command line, every file kubectl reads owned by the keys user or root and not writable by others, a keys user that is neither the caller nor the service user, and a rebuilt environment; the docker verbs refuse a pod session"
 suite = "keys"
-allow = "tests/twin-go.sh ./internal/rootcmd TestAttachToAPodRunsKubectlAsTheKeysUserAfterTheUIDCheck"
+allow = "tests/twin-go.sh ./internal/rootcmd TestAttachToAPodStartsTheSessionForTheRightUsersAndTouchesNothingItself && tests/twin-go.sh ./internal/rootcmd TestTheLaunchUsersProcessChecksTheLivePodThenExecsKubectl"
 block = "tests/twin-go.sh ./internal/rootcmd TestAttachExecRefusesEveryoneButTheLaunchUserAndAnyPodButTheRecordedOne && tests/twin-go.sh ./internal/rootcmd TestAttachToAPodIsRefusedWithoutARecordedUID && tests/twin-go.sh ./internal/rootcmd TestAttachToAPodRefusesWhatTheOwnerCouldSwap && tests/twin-go.sh ./internal/rootcmd TestTheLaunchAndTerminalUsersAreNobodyElse && tests/twin-go.sh ./internal/rootcmd TestOnlyTheOwnerOrRootAttachesToAPod && tests/twin-go.sh ./internal/rootcmd TestAttachToAPodRefusesACredentialOthersCanRead && tests/twin-go.sh ./internal/rootcmd TestGcLeavesAPodSessionAlone && tests/twin-go.sh ./internal/rootcmd TestPodSessionsAreOnlyAttachable && tests/twin-go.sh ./internal/rootcmd TestK8sConfigKeysAreValidated && tests/twin-go.sh ./internal/rootcmd TestAttachToAPodTakesOnlyAPlausibleTERM && tests/twin-go.sh ./internal/termfilter TestDropsWhatActs && tests/twin-go.sh ./internal/termfilter TestPassesWhatDraws && tests/twin-go.sh ./internal/termfilter TestPiecesDoNotMatter && tests/twin-go.sh ./internal/termfilter TestAnUnterminatedStringIsAbandoned && tests/twin-go.sh ./internal/rootcmd TestThePtySessionFiltersWhatTheChildWritesAndPassesWhatTheOwnerTypes && tests/twin-go.sh ./internal/rootcmd TestAFailedDropKillsTheChildAndSendsNothing"
 invariants = [8]
 backends = ["k8s"]
@@ -566,6 +581,7 @@ block = "tests/fence-test.sh fence-cannot-commit block"
 invariants = [24, 25]
 backends = ["docker"]
 where = "hp"
+image = true
 
 [[rule]]
 id = "check-runs-in-fence"
@@ -1147,6 +1163,7 @@ block = "tests/resume-test.sh block"
 invariants = [25]
 backends = ["docker"]
 where = "hp"
+image = true
 
 [[rule]]
 id = "orphan-reaped"
@@ -1157,6 +1174,7 @@ block = "tests/gc-test.sh block"
 invariants = [11]
 backends = ["docker"]
 where = "hp"
+image = true
 
 [[rule]]
 id = "leaves-0777-direct-only"
@@ -1618,7 +1636,7 @@ id = "hub-spoke-registers"
 title = "hostd registers its fenced sessions on the real hub (B11, a test hub on a spare port) and receives a test frame whose ack reaches the waiting /deliver; a spoke credential others can read or write is refused"
 suite = "msg"
 allow = "tests/hub-spoke-test.sh"
-block = "tests/twin-go.sh ./cmd/ccsbx-hostd TestHubTokenFileModesAndShape"
+block = "tests/twin-go.sh ./cmd/ccsbx-hostd TestHubTokenFileModesShapeAndKind"
 invariants = [13]
 backends = ["unit"]
 where = "hp"
@@ -1936,6 +1954,7 @@ block = "tests/build-ccf-test.sh block"
 invariants = [3, 26]
 backends = ["docker"]
 where = "hp"
+image = true
 
 [[rule]]
 id = "settings-wire-the-layer-only-onto-an-image-that-has-it"

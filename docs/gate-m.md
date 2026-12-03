@@ -338,7 +338,7 @@ ccsbx start --spec tests/specs/e2e-hello.json --json; echo "exit=$?"
 ```
 
 **Step A, hostd accepts:** expect a StartReply with a `sid` and `exit=0`. An exit 2 prints `ccsbx start: refused: <code>`:
-- `image_not_pinned`: hostd's `--image` is a tag or wrong; check `systemctl cat ccsbx-hostd | grep -o -- '--image [^ ]*'` equals `$FENCE`.
+- `image_not_pinned`: hostd's `--image` is a tag or wrong; check `systemctl cat ccsbx-hostd | grep '^ExecStart=' | grep -o -- '--image [^ ]*'` equals `$FENCE`.
 - `profile_not_approved`: the profile is not approved for this machine and billing.
 - `wrong_machine`: the machine name differs between the spec, hostd and `ccsbx-root.toml` (`hostname -s`, lowercase).
 - `bad_spec`: for example a workdir outside `--worktree-root`.

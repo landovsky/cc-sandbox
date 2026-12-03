@@ -10,6 +10,7 @@ import (
 	"github.com/landovsky/cc-sandbox/internal/egress"
 	"github.com/landovsky/cc-sandbox/internal/fwd"
 	"github.com/landovsky/cc-sandbox/internal/machines"
+	"github.com/landovsky/cc-sandbox/internal/mcp"
 	"github.com/landovsky/cc-sandbox/internal/model"
 	"github.com/landovsky/cc-sandbox/internal/side"
 	"github.com/landovsky/cc-sandbox/internal/stub"
@@ -65,6 +66,11 @@ func app() *cli.App {
 				Name: "model", Raw: true,
 				Summary: "the model door: token in, subscription/API credential out, redacted, logged (FD2)",
 				Run:     func(_ *cli.Flags, a []string, o, e io.Writer) int { return model.Main(a, o, e) },
+			},
+			{
+				Name: "mcp", Raw: true,
+				Summary: "the MCP endpoint: one address for every MCP server, a policy check on each tools/call",
+				Run:     func(_ *cli.Flags, a []string, o, e io.Writer) int { return mcp.Main(a, o, e) },
 			},
 			{
 				Name: "token", Raw: true,

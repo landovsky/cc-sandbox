@@ -17,6 +17,13 @@ case "${1:-}" in -h|--help|"") sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 
 RULE=$1 TWIN=${2:-}
 IMG=${CCSBX_TEST_IMAGE:-python:3.12-slim}
 BIN=${CCSBX_BIN:-bin/ccsbx}
+. "$(dirname "$0")/twin-lib.sh"
+case "$RULE" in
+  fence-flags) twin_direct_only "a probe command run inside the fence (ccsbx-root run only starts claude) and a read-only inspect of the live container's flags (docker inspect)";;
+  no-internet|no-dns-exfil) twin_direct_only "a probe command run inside the fence (ccsbx-root run only starts claude) and a canary peer container on the fence's network";;
+  no-token-in-fence) twin_direct_only "a probe command run inside the fence (ccsbx-root run only starts claude) (docker exec into the live fence), a forwarder fed a test token, and docker inspect";;
+  *) twin_direct_only "a probe command run inside the fence (ccsbx-root run only starts claude) and a read of the host-side outbox/state of a session it started";;
+esac
 export CCSBX_ROOT=direct   # these twins are DIRECT-mode checks: never let the mode resolve to helper (auto) on a machine that has ccsbx-root
 [ -x "$BIN" ] || { echo "FAIL: $BIN missing (make build)"; exit 1; }
 docker image inspect "$IMG" >/dev/null 2>&1 || { echo "FAIL: image $IMG not present locally (not pulling)"; exit 1; }
@@ -173,7 +180,8 @@ outbox-per-gen/block)
   fence "$sid" true && fail "the same generation ran twice, sharing its outbox"
   [ "$(cat "$STATE/s/$sid/g1/out/events.jsonl")" = secret ] || fail "g1's outbox was disturbed by the refused rerun"
   sid2=$(new_session ob2) || fail "start 2"
-  seen=$(fence "$sid2" sh -c 'ls -A /run/ccsbx/out | wc -l; ls /run/ccsbx; find / -xdev -name events.jsonl 2>/dev/null | grep -v "^/run/ccsbx/out" | wc -l') || fail "run 2"
+  # out/requests is made empty at start (c2f04a1: the git shim never creates it); anything else is carried over
+  seen=$(fence "$sid2" sh -c 'find /run/ccsbx/out -mindepth 1 ! \( -path /run/ccsbx/out/requests -type d -empty \) | wc -l; ls /run/ccsbx; find / -xdev -name events.jsonl 2>/dev/null | grep -v "^/run/ccsbx/out" | wc -l') || fail "run 2"
   echo "$seen" | head -1 | grep -qx 0 || fail "a new session's out/ is not empty: $seen"
   echo "$seen" | tail -1 | grep -qx 0 || fail "another outbox is visible in the fence: $seen"
   ok "per-generation outbox, rerun refused, new session starts empty";;

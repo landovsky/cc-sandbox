@@ -33,6 +33,16 @@ t "--send posts that same table to Telegram" grep -q 'T:no-internet (block)' "$t
 t "no table line is wider than 70 columns (phone, --pre)" bash -c '! awk "length(\$0)>70{f=1} END{exit !f}" <<<"$1"' _ "$out"
 t "--last reprints the red night without running anything" bash -c '"$1" --out "$2" --last | grep -q "T:no-internet (block)"' _ "$ns" "$tmp/out"
 
+echo "# a skipped twin is named, and the night is not green (#455y)"
+S='echo {\"evidence\":false,\"results\":[{\"id\":\"a\",\"twin\":\"allow\",\"status\":\"pass\"},{\"id\":\"fence-flags\",\"twin\":\"block\",\"status\":\"skipped\",\"skip\":\"helper mode: needs a verb\"}]}'
+out="$(run --leg "fence@docker=$S")"; rc=$?
+t "a night with a skipped twin exits 1: it tested nothing there" test $rc -eq 1
+t "the leg says skips and counts it in the skip column" grep -qE 'fence@docker +skips +1 +0 +1 ' <<<"$out"
+t "the skipped twin is named with its reason" grep -q '~ T:fence-flags (block) helper mode: needs a verb' <<<"$out"
+t "the table says NOT GREEN, not ALL GREEN" bash -c 'grep -q "^NOT GREEN" <<<"$1" && ! grep -q "ALL GREEN" <<<"$1"' _ "$out"
+t "--root helper reaches the selftest legs" bash -c '"$1" --root helper --dry-run | grep -q "selftest --json --root helper --backend docker"' _ "$ns"
+t "the hp unit leg leaves out the Mac's rules (they would skip on hp)" bash -c '"$1" --dry-run | grep -E "^unit " | grep -q -- "--where hp"' _ "$ns"
+
 echo "# broken infrastructure is red, never green"
 out="$(run --leg 'unit=echo oops; exit 3')"; rc=$?
 t "a leg that prints no JSON is broken and exits 1" bash -c '[ $1 -eq 1 ] && grep -qE "unit +broken" <<<"$2"' _ $rc "$out"

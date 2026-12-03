@@ -57,6 +57,7 @@ and immutable records. Superseded notes and raw evidence stay in the repo but ar
 | Doc | Description |
 |---|---|
 | [`config/machines/README.md`](config/machines/README.md) | The trusted-key list: one <machine>.json per machine that may sign session tokens, and the ccsbx machines recipes. |
+| [`docs/architecture.md`](docs/architecture.md) | One short walkthrough of the whole cc-sandbox system: the picture, each component's role, state, contract and open decisions, the fenced day, what to read next, and the jargon. |
 | [`docs/ccf-layer.md`](docs/ccf-layer.md) | The ccf client layer in the fence (hooks, statusline, MCP tools): what it is and how it reaches the fence image. |
 | [`docs/m2c-remote-start.md`](docs/m2c-remote-start.md) | M2c contract rev 2: POST /v1/sessions on a target machine's daemon, the request and every reply shape. |
 | [`docs/relay-mint-spec.md`](docs/relay-mint-spec.md) | ccsbx-root relay-mint: how root registers a session generation's public key on the hub so hostd never holds the hub admin secret. |

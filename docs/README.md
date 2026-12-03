@@ -23,6 +23,7 @@ One picture of how sandboxed agent sessions are placed, fenced, granted access, 
 
 ## Reading order
 
+0. **[architecture.md](architecture.md): start here.** The whole system in one short walkthrough: the picture, each component's state and open decisions, the fenced day, what to read next.
 1. The unified model, **v2.4** (current). Read these first, in order:
    1. [cc-unified-model.md](cc-unified-model.md): the threats, the security contract and its invariants.
    2. [cc-unified-model-tiers.md](cc-unified-model-tiers.md): what solo, friends and company each add, machines, third party.

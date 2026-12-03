@@ -44,6 +44,7 @@ type fencedRig struct {
 	dec    *fakeDecider
 	log    *syncBuf
 	door   *httptest.Server
+	ep     *Endpoint
 	fence  string // what the fence's managed settings point at: <fwd>/mcp
 	stream chan struct{}
 }
@@ -103,7 +104,8 @@ func newFencedRig(t *testing.T) *fencedRig {
 	}
 	r.dec = &fakeDecider{answer: allow}
 	ep := &Endpoint{Reg: Registry{Dir: reg}, Decider: r.dec, Log: &door.Logger{W: []io.Writer{r.log}},
-		Auth: SessionAuth(r.v, nil), Prefix: "/", Grants: ProfileGrants(testProfiles), Recheck: 20 * time.Millisecond}
+		Auth: SessionAuth(r.v, nil), Prefix: "/", Grants: ProfileGrants(testProfiles), Recheck: time.Hour} // the pre-forward check, not the ticker, must stop a revoked call; TestRevokedSessionIsCut sets its own
+	r.ep = ep
 	r.door = httptest.NewServer(ep)
 	t.Cleanup(r.door.Close)
 	return r
@@ -242,6 +244,7 @@ func TestServerOutsideTheProfileIsRefused(t *testing.T) {
 // refuses its next call.
 func TestRevokedSessionIsCut(t *testing.T) {
 	r := newFencedRig(t)
+	r.ep.Recheck = 20 * time.Millisecond
 	base := r.fwdFor(r.mint("tomas/hp-ubuntu/sR/g2", "dev-mcp"))
 	done := make(chan string, 1)
 	go func() {
@@ -269,5 +272,36 @@ func TestRevokedSessionIsCut(t *testing.T) {
 	}
 	if code, _ := fencePost(t, base+"/k8s-ops", `{"jsonrpc":"2.0","id":6,"method":"tools/list"}`); code != 401 {
 		t.Fatalf("a revoked generation's next request got %d", code)
+	}
+}
+
+// Review of 8bf7dae: a generation revoked while its call waits on the decider must not get the call
+// through once the decider answers (the watcher alone ticks only every --recheck).
+func TestRevokedWhileTheDecisionIsPendingReachesNoServer(t *testing.T) {
+	r := newFencedRig(t)
+	release := make(chan struct{})
+	r.dec.answer = func(*DecideRequest) (Decision, error) {
+		<-release
+		return Decision{Decision: "allow", Reason: "ok"}, nil
+	}
+	base := r.fwdFor(r.mint("tomas/hp-ubuntu/sW/g4", "dev-mcp"))
+	done := make(chan int, 1)
+	go func() {
+		code, _ := fencePost(t, base+"/k8s-ops", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"logs","arguments":{}}}`)
+		done <- code
+	}()
+	for i := 0; i < 500; i++ {
+		r.dec.mu.Lock()
+		n := len(r.dec.asked)
+		r.dec.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	r.v.Revoke("tomas", "hp-ubuntu", "sW", 4)
+	close(release)
+	if code := <-done; code != 401 || r.up.calls() != 0 {
+		t.Fatalf("revoked mid-decision: %d, upstream calls %d", code, r.up.calls())
 	}
 }

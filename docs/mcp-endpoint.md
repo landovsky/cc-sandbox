@@ -124,10 +124,16 @@ Claude Code (fence) ── managed mcpServers.<name> = http://fwd:8080/mcp/<name
 - **Endpoint.** `--listen` (an IP literal, not a wildcard), `--keyring` or `--machines-dir`,
   `--aud ccsbx-mcp`, `--state`, `--owner-listen` for hostd's revoke, and `--recheck` (5 s).
   A pass for another audience, a bad proof, or a revoked, superseded or expired generation gets
-  401. A refused session never reaches the decider or a server.
+  401. A refused session never reaches the decider or a server. The generation is checked once
+  more after the decision and before anything leaves, so a revoke that lands while the decider
+  thinks still stops the call. An open stream is cut within `--recheck` (5 s).
+- **ccsbx-root's registry read.** ccsbx-root reads the registry as root, so it trusts it only if
+  the directory is root-owned and not writable by group or other. Entries are opened with
+  `O_NOFOLLOW|O_NONBLOCK`, so a planted FIFO can't hang a start. Its error never quotes an entry.
 
-**What the install needs** (the sitting's business, not done here):
-`mcp-install.sh --fenced`, then `docker_doors += mcp=http://<gw>:8083` and
+**What the install needs** (the sitting's business, not done here): a fwd image rebuilt from
+this code (the pinned `docker_fwd_image` carries the old rule list; an old image refuses every
+`/mcp/` request, so it fails closed), `mcp-install.sh --fenced`, then `docker_doors += mcp=http://<gw>:8083` and
 `docker_audiences += ccsbx-mcp` in ccsbx-root.toml, the signer's `--audiences += ccsbx-mcp`,
 and hostd's `revoke_doors += http://127.0.0.1:8093`.
 
@@ -135,10 +141,10 @@ and hostd's `revoke_doors += http://127.0.0.1:8093`.
 
 | Rule | Allow twin | Block twin |
 |---|---|---|
-| `mcp-tool-listed` | a granted server's tools are listed through the real fwd; no pass or proof reaches the server | a non-granted server, an upstream auth challenge |
+| `mcp-tool-listed` | a granted server's tools are listed through the real fwd; no pass or proof reaches the server; the managed entry carries no header or credential | a non-granted server, an upstream auth challenge |
 | `mcp-call-logged` | the call is decided under the pass's sid/gen/profile (the body's claims are ignored) and logged without values | no log line → no call; denied, parser-differential and charset tricks never reach the server |
 | `mcp-server-outside-profile` | as above | a registered but non-granted server, a profile with no grants, no pass, a model-audience pass; ccsbx-root refuses an unregistered grant |
-| `mcp-revoked-session-cut` | a live generation's call runs | a revoke cuts an open SSE stream (`cut-revoked` line) and the next request is 401 |
+| `mcp-revoked-session-cut` | a live generation's call runs | a revoke cuts an open SSE stream (`cut-revoked` line), a call revoked while its decision is pending never runs, and the next request is 401 |
 
 ## Vendor keys, shape A (step 5)
 
@@ -232,6 +238,8 @@ POST /v1/report   (after the reply, fire and forget, 1 s)
 - Wrapped servers are shared: a stateful stdio server (one that keeps per-client state) sees all
   callers as one client. Our own servers (steps 3, 4) must be stateless per call.
 - A wrapped server name is at most 22 characters (`ccsbx-mcp-NAME` must fit a 32-character user name).
+- Both listeners are one process. The unit starts after docker and retries forever
+  (`StartLimitIntervalSec=0`), because a missing doors bridge stops the local listener too.
 - Only docker sessions get the mcp route. `k8s_doors` (pod sessions) has no mcp wiring yet.
 - The endpoint and ccsbx-root must be built from the same profiles. A profile changed in one
   binary only makes the endpoint refuse (fail closed) or allow by the old list.

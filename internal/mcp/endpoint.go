@@ -371,6 +371,19 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// A generation revoked while the decision was pending gets nothing: check once more right before
+	// anything leaves (the watcher only ticks every Recheck).
+	if p.live != nil && !p.live() {
+		var id json.RawMessage
+		if msg != nil {
+			id = msg.ID
+		}
+		rec.Why = "generation revoked or superseded"
+		write("refused", "refused-revoked")
+		writeRPC(w, http.StatusUnauthorized, id, -32600, "session pass refused")
+		return
+	}
+
 	// 5. Forward.
 	target, tr := srv.URL, e.Transport
 	if tr == nil {

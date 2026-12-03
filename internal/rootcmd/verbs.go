@@ -7,6 +7,7 @@ package rootcmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/landovsky/cc-sandbox/internal/mcp"
 	"github.com/landovsky/cc-sandbox/internal/profile"
@@ -714,9 +715,20 @@ func checkMCPGrants(p *profile.Profile, registry, mcpURL string) error {
 	if len(granted) > 0 && mcpURL == "" {
 		return fmt.Errorf("profile %s grants MCP servers %v but docker_doors has no mcp door", p.Name, granted)
 	}
+	if len(granted) == 0 {
+		return nil
+	}
+	reg := mcp.Registry{Dir: registry}
+	if err := reg.CheckDir(os.Getuid()); err != nil {
+		return fmt.Errorf("mcp_registry: %v", err)
+	}
 	for _, n := range granted {
-		if _, err := (mcp.Registry{Dir: registry}).Get(n); err != nil {
-			return fmt.Errorf("profile %s grants MCP server %s, which the endpoint can't serve: %v", p.Name, n, err)
+		if _, err := reg.Get(n); err != nil {
+			why := "not registered"
+			if !errors.Is(err, mcp.ErrNotRegistered) {
+				why = "its registry entry is unusable (ccsbx mcp ls says why)" // never quote the file
+			}
+			return fmt.Errorf("profile %s grants MCP server %s, which the endpoint can't serve: %s", p.Name, n, why)
 		}
 	}
 	return nil

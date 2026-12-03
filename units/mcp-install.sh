@@ -54,8 +54,11 @@ while [ $# -gt 0 ]; do
   shift
 done
 case "$PORT" in ''|*[!0-9]*) echo "mcp-install: --local-port must be a number" >&2; exit 2;; esac
-case "$FPORT$OPORT" in *[!0-9]*|'') echo "mcp-install: --port and --owner-port must be numbers" >&2; exit 2;; esac
+case "$FPORT" in *[!0-9]*|'') echo "mcp-install: --port must be a number" >&2; exit 2;; esac
+case "$OPORT" in *[!0-9]*|'') echo "mcp-install: --port and --owner-port must be numbers" >&2; exit 2;; esac
 if [ "$FENCED" = 1 ]; then
+  case "$MDIR" in *"
+"*) echo "mcp-install: --machines-dir must be one line" >&2; exit 2;; esac
   if { [ -z "$KEYRING" ] && [ -z "$MDIR" ]; } || { [ -n "$KEYRING" ] && [ -n "$MDIR" ]; }; then
     echo "mcp-install: --fenced needs exactly one of --keyring and --machines-dir" >&2; exit 2
   fi

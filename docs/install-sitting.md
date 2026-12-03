@@ -643,7 +643,7 @@ sudo units/mcp-install.sh --apply --local-uids $(id -u tomas) --policy-socket /r
 sudo units/policy-install.sh --apply      # again: the endpoint's user now exists, so it becomes the decider
 grep DECIDE /etc/ccsbx/policy.env         # → CCSBX_POLICY_DECIDE_UIDS=ccsbx-mcp
 systemctl is-active ccsbx-mcp             # → active
-journalctl -u ccsbx-mcp -n 3              # → "local endpoint on 127.0.0.1:8094 (unfenced callers, principal hp-host)"
+journalctl -u ccsbx-mcp -n 5              # last lines include "local endpoint on 127.0.0.1:8094 (unfenced callers, principal hp-host)"
                                           #   and "registry /etc/ccsbx/mcp, decider policy:/run/ccsbx-policy/policy.sock"
 ccsbx mcp ls                              # → nothing yet (no server registered)
 ```
@@ -665,7 +665,7 @@ Authorization --key-prefix "Bearer "]` (the key file: `sudo install -o ccsbx-mcp
    ```
    Expect in the dry run `CCSBX_MCP_LISTEN=172.31.250.1:8083`, `CCSBX_MCP_OWNER_LISTEN=127.0.0.1:8093`,
    `ufw allow in on br-… to 172.31.250.1 port 8083 proto tcp …` and the `# next:` line. After `--apply`:
-   `journalctl -u ccsbx-mcp -n 4` shows `fenced endpoint on 172.31.250.1:8083 (session pass, aud ccsbx-mcp, profile grants)`.
+   `journalctl -u ccsbx-mcp -n 5` includes `fenced endpoint on 172.31.250.1:8083 (session pass, aud ccsbx-mcp, profile grants)`.
 3. **The signer signs `ccsbx-mcp`.** Its built-in list is `ccsbx-model,ccsbx-egress,ccsbx-stub`:
    ```
    sudo mkdir -p /etc/systemd/system/ccsbx-signer.service.d
@@ -696,8 +696,14 @@ re-install (Phase 4b, then 5e/A4b-4). A start of that profile is refused while `
 (`profile … grants MCP server <name>, which the endpoint can't serve: not registered`). A fenced call then shows up as
 `journalctl -u ccsbx-mcp | grep '"event":"done"'` with the session's `sid`, `gen` and `profile`.
 
-**Undo.** MCP: `sudo systemctl disable --now ccsbx-mcp`, remove `mcp=…` and `docker_audiences` from ccsbx-root.toml and
-`/etc/systemd/system/ccsbx-signer.service.d/mcp-aud.conf` (then `daemon-reload` and restart the signer), and
-`sudo ufw delete allow in on <bridge> to 172.31.250.1 port 8083 proto tcp`. Policy: `sudo systemctl disable --now ccsbx-policy`, `sudo rm /etc/systemd/system/ccsbx-hostd.service.d/policy.conf`
+**Undo.** MCP, in this order: first the root side, so no start depends on the endpoint: re-run 5e with only
+`--revoke-doors http://127.0.0.1:8091,http://127.0.0.1:8092` (that rewrite also drops the hand-added lines; add the 5e
+`docker_doors`/`docker_fwd_image` lines back without `mcp=` and without `docker_audiences`), `sudo systemctl restart
+ccsbx-hostd.service`, `units/install-linux.sh check` → `exit=0`. Then `sudo rm
+/etc/systemd/system/ccsbx-signer.service.d/mcp-aud.conf`, `sudo systemctl daemon-reload && sudo systemctl restart
+ccsbx-signer.service`, `sudo systemctl disable --now ccsbx-mcp`, and delete the ufw rule the dry run printed (`sudo ufw
+status numbered`, then `sudo ufw delete <n>`). Left in place on purpose (harmless, reused on a re-install): the
+`ccsbx-mcp` user, `/etc/ccsbx/mcp.env`, `/etc/ccsbx/mcp.keyring`, `/etc/ccsbx/mcp/` and `/var/lib/ccsbx-mcp`.
+Policy: `sudo systemctl disable --now ccsbx-policy`, `sudo rm /etc/systemd/system/ccsbx-hostd.service.d/policy.conf`
 and `sudo systemctl daemon-reload && sudo systemctl restart ccsbx-hostd` (grant.* goes back to `not_built`). The store
 `/var/lib/ccsbx-policy` holds the seed, the approvals and the audit: keep it, or remove it to forget all of them.

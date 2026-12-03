@@ -173,3 +173,32 @@ func TestANewFreezeCannotLandBetweenTheWatchdogsCheckAndItsUnpause(t *testing.T)
 		t.Fatalf("retry after the watchdog: %d %q", c, o)
 	}
 }
+
+// context: the watchdog fires while a plain thaw (or a freeze) holds the marker lock for longer than a
+// normal caller would wait. Its deadline has passed and nothing else thaws the fence, so it must keep
+// waiting rather than give up and leave the fence paused.
+func TestTheWatchdogOutwaitsABusyLock(t *testing.T) {
+	f := newFx(t)
+	f.fb.running = map[int]bool{2: true}
+	f.call("freeze", "--", sid)
+	nonce := f.spawned[0][3]
+	e := &env{cfg: f.cfg, d: f.d}
+	held, busy, err := e.flockIn(sid + ".marker.lock")
+	if err != nil || busy {
+		t.Fatalf("take the lock: %v %v", err, busy)
+	}
+	waits := 0
+	f.d.Sleep = func(d time.Duration) {
+		if d == markerLockWait {
+			if waits++; waits == 3*markerLockTries {
+				held.Close() // the other holder finishes, well after a plain caller's budget
+			}
+		}
+	}
+	if c, out := f.call("thaw", "--if-nonce", nonce, "--after", "1s", "--", sid); c != 0 || f.fb.paused[2] {
+		t.Fatalf("the watchdog gave up on a busy lock and left the fence paused: %d %q", c, out)
+	}
+	if waits < 3*markerLockTries {
+		t.Fatalf("waited %d times", waits)
+	}
+}

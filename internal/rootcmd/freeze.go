@@ -57,8 +57,9 @@ func (e *env) commitLock(sid string) (*os.File, error) {
 	return f, err
 }
 
-// markerLockTries x markerLockWait bounds how long a freeze or thaw waits for another one of the same
-// session: each holds the lock only for one docker pause or unpause.
+// markerLockTries x markerLockWait bounds how long a freeze or a plain thaw waits for another one of the
+// same session: each holds the lock only for one docker pause or unpause. The watchdog waits up to
+// MaxFreeze instead: its deadline has passed and nothing else will thaw the fence if it gives up.
 const (
 	markerLockTries = 50
 	markerLockWait  = 100 * time.Millisecond
@@ -68,13 +69,13 @@ const (
 // by every thaw from reading the marker to the unpause. Without it the watchdog's "is this still my
 // freeze?" and its unpause are two steps, and a newer freeze landing between them is unpaused at once
 // while hostd believes the fence is frozen. It waits a few seconds for the other holder, then refuses.
-func (e *env) markerLock(sid string) (*os.File, error) {
+func (e *env) markerLock(sid string, tries int) (*os.File, error) {
 	for i := 0; ; i++ {
 		f, held, err := e.flockIn(sid + ".marker.lock")
 		if !held {
 			return f, err
 		}
-		if i+1 >= markerLockTries {
+		if i+1 >= tries {
 			return nil, refuse("session %s: another freeze or thaw is running; try again", sid)
 		}
 		e.sleep(markerLockWait)
@@ -189,6 +190,12 @@ func (e *env) freezeCmd() *cli.Command {
 			if err != nil {
 				return fail(stderr, "freeze", err)
 			}
+			// the record is read under the lock: the generation paused is the one current while it is held
+			ml, err := e.markerLock(sid, markerLockTries)
+			if err != nil {
+				return fail(stderr, "freeze", err)
+			}
+			defer ml.Close()
 			rec, err := e.session(w, sid)
 			if err != nil {
 				return fail(stderr, "freeze", err)
@@ -214,11 +221,6 @@ func (e *env) freezeCmd() *cli.Command {
 				return fail(stderr, "freeze", err)
 			}
 			nonce := hex.EncodeToString(nb)
-			ml, err := e.markerLock(sid)
-			if err != nil {
-				return fail(stderr, "freeze", err)
-			}
-			defer ml.Close()
 			// marker, then watchdog, then pause: a pause only ever happens with a watchdog already armed
 			// that will recognise it (if this process dies right after the pause, the fence still thaws)
 			if err := e.writeMarker(sid, nonce, rec.Gen, e.now().Add(max)); err != nil {
@@ -290,11 +292,18 @@ func (e *env) thawCmd() *cli.Command {
 			}
 			// the nonce check, the unpause and the marker's removal are one step: a freeze between them
 			// would be undone at once
-			ml, err := e.markerLock(sid)
+			tries := markerLockTries
+			if ifNonce != "" {
+				tries = int(MaxFreeze / markerLockWait)
+			}
+			ml, err := e.markerLock(sid, tries)
 			if err != nil {
 				return fail(stderr, "thaw", err)
 			}
 			defer ml.Close()
+			if rec, err = e.session(w, sid); err != nil { // again: the watchdog slept, a resume may have moved it
+				return fail(stderr, "thaw", err)
+			}
 			nonce, gen, _ := e.readMarker(sid)
 			if ifNonce != "" && nonce != ifNonce {
 				fmt.Fprintln(stdout, "nothing to thaw (thawed or frozen again since)")

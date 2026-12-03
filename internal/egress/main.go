@@ -21,6 +21,8 @@ import (
 
 	"github.com/landovsky/cc-sandbox/internal/door"
 	"github.com/landovsky/cc-sandbox/internal/machines"
+	"github.com/landovsky/cc-sandbox/internal/profile"
+	"github.com/landovsky/cc-sandbox/profiles"
 )
 
 // Usage is the `ccsbx egress` help text.
@@ -29,7 +31,7 @@ const Usage = `ccsbx egress — the egress door's web route: CONNECT to public h
 Usage:
   ccsbx egress --listen IP:PORT (--keyring FILE | --machines-dir DIR) [flags]
   ccsbx egress --print-deny [--deny-file FILE]
-  ccsbx egress --check HOST [--deny-file FILE] [--deny-cidr LIST]
+  ccsbx egress --check HOST [--profile NAME] [--deny-file FILE] [--deny-cidr LIST]
 
 The fence's HTTPS_PROXY is fwd's CONNECT listener; fwd opens a CONNECT to this door with the session
 token and a proof (aud ccsbx-egress). The door verifies both on every CONNECT, allows only port 443,
@@ -38,6 +40,18 @@ CGNAT/tailnet 100.64/10, loopback, link-local, ULA, the node's own addresses, --
 the checked address and copies bytes raw. It injects nothing. Every CONNECT is logged as a JSON line
 with sid, gen, host, ip, result, and bytes up/down when it ends; if the opening line can't be written,
 the CONNECT is refused; open tunnels log "progress" lines. A revoked, superseded or expired token is refused, and also cuts open tunnels.
+
+Per-profile web mode (the session's profile, from its signed token, looked up in this build's embedded
+profiles; a profile this build doesn't know is refused): no "web" block, or {"mode":"open"}, passes any
+public host (decision 455v, every shipped profile today); {"mode":"allowlist","allow":["github.com",
+"*.githubusercontent.com"]} passes only those names ("*.x" = any name under x, not x itself) and
+refuses IP literals, logged as result "refused-allowlist" with sid, gen and host. The deny list and the
+public-address checks apply in both modes.
+
+With --policy-socket, each opened tunnel and its bytes are REPORTED to ccsbx-policy's per-session tally
+(web_requests, web_bytes_out, web_bytes_in; docs/policy-server.md §3). The door never asks the policy
+server whether to open a tunnel, so a policy server that is down changes nothing here; a report it
+didn't take is logged as {"egress":"report","result":"report-fail",...} with the numbers.
 
 Flags: (each also CCSBX_EGRESS_<NAME>, e.g. CCSBX_EGRESS_LISTEN)
   --listen IP:PORT     session listener, an IP literal (not 0.0.0.0 or ::). On hp: the ccsbx-doors
@@ -66,17 +80,26 @@ Flags: (each also CCSBX_EGRESS_<NAME>, e.g. CCSBX_EGRESS_LISTEN)
   --max-tunnels N      open tunnels at once; past it a CONNECT gets 503        (default 256)
   --progress D         an open tunnel logs a "progress" line with its bytes this often, so a crash
                        loses at most this much of the count; SIGTERM writes every closing line (default 60s)
+  --policy-socket PATH ccsbx-policy's socket; report web use to its tally. Its --report-uids must
+                       list this door's uid (ccsbx-egress)                     (default: off, no reports)
+  --report-timeout D   one report's limit; a report never holds a tunnel       (default 2s)
   --print-deny         print the deny list in force and exit (starts nothing)
   --check HOST         say whether HOST:443 would be allowed (resolves it; connects to nothing) and exit
+  --profile NAME       with --check: judge as a session of this embedded profile (its web mode too)
   --help               this text (starts nothing)
 
-Answers: 200 tunnel open · 401 token/proof refused · 403 policy (port, deny list, private address)
+Answers: 200 tunnel open · 401 token/proof refused · 403 policy (port, deny list, allow list,
+unknown profile, private address)
 · 502 resolve/upstream failed · 503 busy, or the log or state can't be written.
 
 Recipes:
   run locally:       ccsbx egress --listen 127.0.0.1:8081 --keyring ~/.config/ccsbx/keyring
   see the deny list: ccsbx egress --print-deny > deny.txt   (edit, then --deny-file deny.txt)
   would X pass?      ccsbx egress --check example.com
+  ... for a profile: ccsbx egress --check rubygems.org --profile dev-default
+  what was refused:  journalctl -u ccsbx-egress | grep refused-allowlist
+  report to tally:   ccsbx egress ... --policy-socket /run/ccsbx-policy/policy.sock
+                     (and ccsbx-policy serve --report-uids ccsbx-egress)
   who fetched what:  journalctl -u ccsbx-egress | grep '"result":"closed"'
   install on hp:     units/egress-install.sh --help (dry run by default; ufw rule included)
 `
@@ -142,8 +165,11 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	dialTimeout := fs.Duration("dial-timeout", envDur("DIAL_TIMEOUT", 10*time.Second), "")
 	maxTunnels := fs.Int("max-tunnels", envInt("MAX_TUNNELS", 256), "")
 	progress := fs.Duration("progress", envDur("PROGRESS", 60*time.Second), "")
+	policySocket := fs.String("policy-socket", envOr("POLICY_SOCKET", ""), "")
+	reportTimeout := fs.Duration("report-timeout", envDur("REPORT_TIMEOUT", 2*time.Second), "")
 	printDeny := fs.Bool("print-deny", false, "")
 	check := fs.String("check", "", "")
+	checkProfile := fs.String("profile", "", "")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -182,11 +208,23 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if *check != "" {
-		return checkOne(pol, *check, stdout)
+		var prof *profile.Profile
+		if *checkProfile != "" {
+			var err error
+			if prof, err = profiles.Load(*checkProfile); err != nil {
+				fmt.Fprintln(stderr, "egress: --profile:", err)
+				return 2
+			}
+		}
+		return checkOne(pol, prof, *check, stdout)
+	}
+	if *checkProfile != "" {
+		fmt.Fprintln(stderr, "egress: --profile goes with --check (a running door takes the profile from each token)")
+		return 2
 	}
 
-	if *recheck <= 0 || *dialTimeout <= 0 || *maxTunnels <= 0 || *progress <= 0 {
-		fmt.Fprintln(stderr, "egress: --recheck, --dial-timeout, --max-tunnels and --progress must be positive")
+	if *recheck <= 0 || *dialTimeout <= 0 || *maxTunnels <= 0 || *progress <= 0 || *reportTimeout <= 0 {
+		fmt.Fprintln(stderr, "egress: --recheck, --dial-timeout, --max-tunnels, --progress and --report-timeout must be positive")
 		return 2
 	}
 	if err := checkListen(*listen); err != nil {
@@ -227,7 +265,13 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "egress:", err)
 		return 2
 	}
-	d := &Door{V: v, Policy: pol, Log: lg, Recheck: *recheck, DialTimeout: *dialTimeout, MaxTunnels: *maxTunnels, Progress: *progress}
+	d := &Door{V: v, Policy: pol, Log: lg, Recheck: *recheck, DialTimeout: *dialTimeout, MaxTunnels: *maxTunnels, Progress: *progress,
+		Profiles: profiles.Load, ReportTimeout: *reportTimeout}
+	tallyNote := "no tally reports"
+	if *policySocket != "" {
+		d.Tally = NewPolicyReporter(*policySocket)
+		tallyNote = "web use reported to " + d.Tally.Name()
+	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		fmt.Fprintln(stderr, "egress:", err)
@@ -239,7 +283,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	ctx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stopSig()
 	served := make(chan error, 1)
-	logf("egress: web route on %s (aud %s, %d deny names, port 443 only)", *listen, *aud, len(pol.Deny))
+	logf("egress: web route on %s (aud %s, %d deny names, port 443 only, %s)", *listen, *aud, len(pol.Deny), tallyNote)
 	go func() { served <- srv.Serve(ln) }()
 	select {
 	case err := <-served:
@@ -273,8 +317,9 @@ func checkListen(l string) error {
 	return nil
 }
 
-// checkOne is --check: the policy verdict for HOST:443 with the real resolver, no connection.
-func checkOne(pol *Policy, host string, out io.Writer) int {
+// checkOne is --check: the policy verdict for HOST:443 with the real resolver, no connection. With a
+// profile it also applies that profile's web mode, as the door does for its sessions.
+func checkOne(pol *Policy, prof *profile.Profile, host string, out io.Writer) int {
 	rt := host
 	if _, _, err := net.SplitHostPort(host); err != nil {
 		rt = net.JoinHostPort(host, "443")
@@ -282,6 +327,9 @@ func checkOne(pol *Policy, host string, out io.Writer) int {
 	h, lit, err := Target(rt)
 	if err == nil {
 		err = pol.CheckHost(h)
+	}
+	if err == nil && prof != nil {
+		err = CheckWeb(prof, h, lit)
 	}
 	addrs := []netip.Addr{lit}
 	if err == nil && !lit.IsValid() {

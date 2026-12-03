@@ -68,6 +68,8 @@ const serveUsage = `ccsbx-policy serve — the policy server (flags also CCSBX_P
   --admin-uids LIST    users/uids who may list/show/approve/deny/revoke/template/bind (default tomas)
   --propose-uids LIST  users/uids who may propose for a session (hostd)             (default ccsbx)
   --decide-uids LIST   users/uids who may decide/report (the MCP endpoint)           (default ccsbx-mcp)
+  --report-uids LIST   users/uids who may only report web use to the tally (the egress door,
+                       ccsbx-egress; see 'ccsbx egress --help' --policy-socket)       (default none)
   --escalate LIST      PROFILE=human|reject,... for proposals matching no template; * = default (default *=human)
   --entities LIST      SERVER=Type:arg,... the argument a server's tools act on, as the Cedar resource (default none)
   --policy-ttl D       an approved policy (and a pending proposal) lives this long  (default 24h)
@@ -171,6 +173,7 @@ func serve(args []string, errw io.Writer) int {
 	admin := fs.String("admin-uids", env("admin-uids", "tomas"), "")
 	prop := fs.String("propose-uids", env("propose-uids", "ccsbx"), "")
 	dec := fs.String("decide-uids", env("decide-uids", "ccsbx-mcp"), "")
+	rep := fs.String("report-uids", env("report-uids", "none"), "")
 	esc := fs.String("escalate", env("escalate", "*=human"), "")
 	ents := fs.String("entities", env("entities", ""), "")
 	ttl := fs.Duration("policy-ttl", mustDur(env("policy-ttl", "24h")), "")
@@ -188,7 +191,7 @@ func serve(args []string, errw io.Writer) int {
 		dst  *map[int]bool
 		list string
 		name string
-	}{{&cfg.AdminUIDs, *admin, "--admin-uids"}, {&cfg.ProposeUIDs, *prop, "--propose-uids"}, {&cfg.DecideUIDs, *dec, "--decide-uids"}} {
+	}{{&cfg.AdminUIDs, *admin, "--admin-uids"}, {&cfg.ProposeUIDs, *prop, "--propose-uids"}, {&cfg.DecideUIDs, *dec, "--decide-uids"}, {&cfg.ReportUIDs, *rep, "--report-uids"}} {
 		if *x.dst, err = uids(x.list); err != nil {
 			fmt.Fprintf(errw, "ccsbx-policy: %s: %v\n", x.name, err)
 			return 2

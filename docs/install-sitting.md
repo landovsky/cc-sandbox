@@ -619,6 +619,8 @@ apps (`--help` lists every knob).
 Not part of steps 0–8 and not needed for C25. Do it on a later day, after C25 has passed. Written by cc-sandbox:#2g3s
 from the code and the scripts' dry runs; **none of it has been run as root** (expected output is from the code). The
 design is [policy-server.md](policy-server.md); the MCP endpoint is [mcp-endpoint.md](mcp-endpoint.md).
+Not in this appendix either (#5qvc, built, not installed): the egress door's web allow-list and its reports to the tally.
+No shipped profile is `allowlist` and nothing passes `--policy-socket` or `--report-uids`, so no step here changes them.
 
 **A1. Build and install the policy server.** In `~/git/cc-sandbox` on main:
 

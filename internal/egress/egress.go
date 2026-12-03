@@ -8,12 +8,17 @@
 //     CONNECT and path = the raw request-target host:port, which is the exact string the door then
 //     dials, so a proof for one host can't open another. Revoked or superseded generations are
 //     refused, and an open tunnel is cut once its token is revoked, superseded or expired.
-//  2. Port 443 only, then the deny list (gists, paste sites, URL shorteners).
+//  2. Port 443 only, then the deny list (gists, paste sites, URL shorteners), then the session's
+//     profile (the token's signed "profile" claim, looked up in the embedded profiles): mode open
+//     passes any host, mode allowlist only a host on its list (#5qvc). A profile this build doesn't
+//     know is refused, never treated as open.
 //  3. The name is resolved once and EVERY answer must be public (see policy.go). The door dials the
 //     checked address, never the name again, and the dialer re-checks the address it connects to.
 //  4. A log line {"egress":"connect","result":"open",...} must be written before the tunnel opens,
 //     or the CONNECT is refused (fail closed, inv 17). A second line at the end carries bytes
-//     up/down. Refusals are logged too.
+//     up/down. Refusals are logged too, with sid, gen and host (a CONNECT has no path or query).
+//  5. With a policy server configured (Tally), the tunnel's opening and its bytes (at each progress
+//     line and at the end) are reported to the session's tally (tally.go). Report only, never asked.
 //
 // The door injects nothing: after "200 Connection established" it copies bytes both ways, raw. The
 // TLS inside is the fence's own, so the door sees only host, address, byte counts and time.
@@ -22,7 +27,10 @@ package egress
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -34,7 +42,9 @@ import (
 	"time"
 
 	"github.com/landovsky/cc-sandbox/internal/door"
+	"github.com/landovsky/cc-sandbox/internal/profile"
 	"github.com/landovsky/cc-sandbox/internal/token"
+	"github.com/landovsky/cc-sandbox/profiles"
 )
 
 // DefaultAud is the egress door's audience; fwd signs its CONNECT proofs for it.
@@ -59,7 +69,15 @@ type Door struct {
 	// or kill -9 loses at most this much of the byte count (default 60s).
 	Progress time.Duration
 	Now      func() time.Time
+	// Profiles looks up the token's profile for its web mode (default: the embedded profiles, the
+	// same root-owned copy ccsbx-root starts sessions from).
+	Profiles func(name string) (*profile.Profile, error)
+	// Tally takes each session's web use for ccsbx-policy (nil = no reports, the door as before).
+	Tally Reporter
+	// ReportTimeout bounds one report (default 2s); a report never holds a tunnel.
+	ReportTimeout time.Duration
 
+	repWG   sync.WaitGroup
 	open    atomic.Int64
 	tunMu   sync.Mutex
 	tunnels map[chan struct{}]struct{} // open tunnels; Shutdown closes each
@@ -68,7 +86,7 @@ type Door struct {
 }
 
 // Shutdown cuts every open tunnel ("cut-shutdown") and waits until each has written its closing
-// line with bytes, or until ctx ends. New tunnels are refused from the first call on. It exists so a
+// line with bytes and sent its last report, or until ctx ends. New tunnels are refused from the first call on. It exists so a
 // restart or a deploy (SIGTERM) doesn't leave tunnels with an "open" line and no byte count.
 func (d *Door) Shutdown(ctx context.Context) error {
 	d.tunMu.Lock()
@@ -79,7 +97,7 @@ func (d *Door) Shutdown(ctx context.Context) error {
 	d.tunnels = nil
 	d.tunMu.Unlock()
 	done := make(chan struct{})
-	go func() { d.tunWG.Wait(); close(done) }()
+	go func() { d.tunWG.Wait(); d.repWG.Wait(); close(done) }()
 	select {
 	case <-done:
 		return nil
@@ -133,11 +151,13 @@ type Record struct {
 	UnverifiedSub string `json:"unverified_sub,omitempty"`
 	Host          string `json:"host,omitempty"`
 	IP            string `json:"ip,omitempty"`
-	Up            *int64 `json:"bytes_up,omitempty"`
-	Down          *int64 `json:"bytes_down,omitempty"`
-	DurMS         *int64 `json:"dur_ms,omitempty"`
-	Why           string `json:"why,omitempty"`
-	TS            string `json:"ts"`
+	// Tunnel names an opened tunnel; its tally reports have request ids eg-<tunnel>-<n>.
+	Tunnel string `json:"tunnel,omitempty"`
+	Up     *int64 `json:"bytes_up,omitempty"`
+	Down   *int64 `json:"bytes_down,omitempty"`
+	DurMS  *int64 `json:"dur_ms,omitempty"`
+	Why    string `json:"why,omitempty"`
+	TS     string `json:"ts"`
 }
 
 // Logger and OpenLogFile are the door package's (shared with the model door since FD2).
@@ -191,6 +211,15 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusForbidden, err.(*Refusal).Why, err.(*Refusal).Detail)
 		return
 	}
+	prof, err := d.profile(c.Profile)
+	if err != nil {
+		fail(http.StatusForbidden, "refused-profile", err.Error())
+		return
+	}
+	if err := CheckWeb(prof, host, lit); err != nil {
+		fail(http.StatusForbidden, err.(*Refusal).Why, err.(*Refusal).Detail)
+		return
+	}
 
 	n := d.open.Add(1)
 	defer d.open.Add(-1)
@@ -240,6 +269,8 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer d.unregister(stop)
+	tid, seq := tunnelID(), 0
+	rec.Tunnel = tid
 	rec.Result, rec.TS = "open", d.now().UTC().Format(time.RFC3339Nano)
 	if err := d.Log.Write(rec); err != nil {
 		up.Close()
@@ -247,11 +278,21 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var upN, downN atomic.Int64
+	pr := TallyPrincipal{Kind: "session", SID: c.SID(), Gen: gen, Profile: c.Profile, UID: -1}
+	var sentUp, sentDown int64 // touched only by this goroutine and splice's loop, never at once
+	charge := func(requests int64) {
+		u, dn := upN.Load(), downN.Load()
+		seq++
+		d.report(pr, host, WebUse{Requests: requests, BytesUp: u - sentUp, BytesDown: dn - sentDown}, fmt.Sprintf("eg-%s-%d", tid, seq))
+		sentUp, sentDown = u, dn
+	}
+	charge(1)
 	end := func(result, why string) {
 		u, dn, dur := upN.Load(), downN.Load(), d.now().Sub(start).Milliseconds()
 		rec.Result, rec.Why, rec.Up, rec.Down, rec.DurMS = result, why, &u, &dn, &dur
 		rec.TS = d.now().UTC().Format(time.RFC3339Nano)
 		d.Log.Write(rec) // Logger writes to every sink even if one fails (stderr/journald stays)
+		charge(0)
 	}
 	hj, ok := w.(http.Hijacker)
 	if !ok {
@@ -277,6 +318,7 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p := rec
 		p.Result, p.Up, p.Down, p.DurMS, p.TS = "progress", &u, &dn, &dur, d.now().UTC().Format(time.RFC3339Nano)
 		d.Log.Write(p)
+		charge(0)
 	}
 	cut := d.splice(c, down, dbuf.Reader, up, &upN, &downN, stop, progress)
 	if cut != "" {
@@ -292,6 +334,21 @@ func trunc(s string) string {
 		return s[:255] + "…"
 	}
 	return s
+}
+
+func (d *Door) profile(name string) (*profile.Profile, error) {
+	if d.Profiles != nil {
+		return d.Profiles(name)
+	}
+	return profiles.Load(name)
+}
+
+// tunnelID names one tunnel in its report ids, so the policy server's audit lines can be matched to
+// the door's log.
+func tunnelID() string {
+	b := make([]byte, 8)
+	rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 func (d *Door) dialTimeout() time.Duration {

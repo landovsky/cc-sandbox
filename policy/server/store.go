@@ -88,6 +88,11 @@ type Tally struct {
 	ByAction map[string]int64 `json:"by_action"`
 	BytesIn  int64            `json:"bytes_in"`
 	BytesOut int64            `json:"bytes_out"`
+	// Web use, reported by the egress door (#5qvc): tunnels opened and their bytes, fence→host (out)
+	// and host→fence (in). Reported after the fact, never decided: a cap on them detects.
+	WebRequests int64 `json:"web_requests,omitempty"`
+	WebBytesOut int64 `json:"web_bytes_out,omitempty"`
+	WebBytesIn  int64 `json:"web_bytes_in,omitempty"`
 }
 
 // TOTPState is the replay and wrong-code state; durable so a restart does not reset either.

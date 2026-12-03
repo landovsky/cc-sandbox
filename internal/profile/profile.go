@@ -9,9 +9,11 @@ package profile
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 )
 
 // Profile is one profiles/<name>.json.
@@ -34,7 +36,60 @@ type Profile struct {
 	// endpoint's registry when a session starts, and the endpoint refuses any other server for a session
 	// of this profile. "ccf" (the in-image server) may be listed; it is always there anyway.
 	MCP []string `json:"mcp,omitempty"`
+	// Web is the egress door's web route for this profile (#5qvc). Omitted = open (decision 455v): any
+	// public host on 443, as before. Mode "allowlist" lets the door open a tunnel only to a host in Allow.
+	Web *Web `json:"web,omitempty"`
 }
+
+// Web is a profile's web route. The deny list and the public-address checks apply in both modes:
+// an allow-list narrows the open route, it never widens it.
+type Web struct {
+	Mode string `json:"mode"` // "open" | "allowlist"
+	// Allow are host names the door may connect to in allowlist mode. "github.com" matches that name
+	// only; "*.githubusercontent.com" matches every name under it but not the name itself. No ports,
+	// paths or IP literals: the door judges names, and an IP-literal CONNECT is refused in this mode.
+	Allow []string `json:"allow,omitempty"`
+}
+
+// Web modes.
+const (
+	WebOpen      = "open"
+	WebAllowlist = "allowlist"
+)
+
+// WebMode is the profile's web mode; no "web" block is open.
+func (p *Profile) WebMode() string {
+	if p.Web == nil || p.Web.Mode == "" {
+		return WebOpen
+	}
+	return p.Web.Mode
+}
+
+// WebAllows reports whether the profile lets the egress door connect to host (already lower-cased,
+// no trailing dot, no port: internal/egress.Target's form). Open mode allows every host here; the
+// door's own checks still run.
+func (p *Profile) WebAllows(host string) bool {
+	if p.WebMode() == WebOpen {
+		return true
+	}
+	if p.WebMode() != WebAllowlist { // Validate refuses this; fail closed anyway
+		return false
+	}
+	for _, a := range p.Web.Allow {
+		if suf, ok := strings.CutPrefix(a, "*."); ok {
+			if strings.HasSuffix(host, "."+suf) {
+				return true
+			}
+		} else if host == a {
+			return true
+		}
+	}
+	return false
+}
+
+// webEntryRe is one allow-list entry: a host name of at least two labels, lower case, optionally
+// "*." in front. A bare "*" or "*.com" style entry is refused by the two-label rule after "*.".
+var webEntryRe = regexp.MustCompile(`^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 var mcpNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,40}$`)
 
@@ -132,8 +187,40 @@ func (p *Profile) Validate() error {
 		}
 		seen[n] = true
 	}
+	if err := p.validateWeb(); err != nil {
+		return err
+	}
 	if p.E2E != (len(p.Name) >= 4 && p.Name[:4] == "e2e-") {
 		return fmt.Errorf("profile %s: e2e=%v must match the e2e- name prefix", p.Name, p.E2E)
+	}
+	return nil
+}
+
+func (p *Profile) validateWeb() error {
+	if p.Web == nil {
+		return nil
+	}
+	switch p.Web.Mode {
+	case WebOpen:
+		if len(p.Web.Allow) > 0 {
+			return fmt.Errorf("profile %s: web mode open with an allow list: say allowlist, or drop the list", p.Name)
+		}
+	case WebAllowlist:
+		if len(p.Web.Allow) == 0 {
+			return fmt.Errorf("profile %s: web mode allowlist with an empty allow list (no web at all is not a mode yet)", p.Name)
+		}
+	default:
+		return fmt.Errorf("profile %s: web mode %q: want open or allowlist", p.Name, p.Web.Mode)
+	}
+	seen := map[string]bool{}
+	for _, a := range p.Web.Allow {
+		if len(a) > 253 || !webEntryRe.MatchString(a) || seen[a] {
+			return fmt.Errorf("profile %s: web allow entry %q is not a lower-case host name (optionally *.name) or is listed twice", p.Name, a)
+		}
+		if _, err := netip.ParseAddr(a); err == nil {
+			return fmt.Errorf("profile %s: web allow entry %q is an IP address; the allow list takes names", p.Name, a)
+		}
+		seen[a] = true
 	}
 	return nil
 }

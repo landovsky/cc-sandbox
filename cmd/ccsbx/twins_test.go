@@ -1,7 +1,9 @@
 // A meta-test of the shell twins: every tests/*.sh that drives bin/ccsbx must pin the mode with
 // `export CCSBX_ROOT=direct`. The default mode is auto, which on a machine that has ccsbx-root
 // installed is helper; a twin written for direct mode would then test the wrong thing, or act on
-// state it did not create (helper-mode gc is machine-wide).
+// state it did not create (helper-mode gc is machine-wide). And since #455y such a twin must call
+// twin_direct_only first: under `selftest --root helper` it then skips, naming the verb it lacks,
+// instead of pinning direct and reading as a helper-mode pass.
 package main
 
 import (
@@ -14,7 +16,20 @@ import (
 var (
 	drivesBin = regexp.MustCompile(`:-bin/ccsbx`)
 	pinsMode  = regexp.MustCompile(`(?m)^export CCSBX_ROOT=direct\b`)
+	guarded   = regexp.MustCompile(`(?ms)\btwin_direct_only "[^"]+.*^export CCSBX_ROOT=direct\b`)
 )
+
+func TestEveryDirectPinnedRuleTwinSkipsInHelperMode(t *testing.T) {
+	for _, f := range []string{"fence-test.sh", "gc-test.sh", "resume-test.sh"} {
+		b, err := os.ReadFile("../../tests/" + f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !guarded.Match(b) {
+			t.Errorf("tests/%s pins direct mode without calling twin_direct_only before it: in helper mode it would run direct and count", f)
+		}
+	}
+}
 
 func TestEveryTwinThatDrivesCcsbxPinsDirectMode(t *testing.T) {
 	files, _ := filepath.Glob("../../tests/*.sh")

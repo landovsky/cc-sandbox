@@ -14,9 +14,11 @@ set -u
 case "${1:-}" in -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; esac
 D=${CCSBX_DOTFILES:-$HOME/.dotfiles/.worktrees/n1-g-hub2}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-[ -f "$D/tests/lib-sb-hub.sh" ] || { echo "skip: no session-bus test library at $D/tests/lib-sb-hub.sh"; exit 0; }
-[ -f "$D/session-bus/lib/session_bus/http_spoke.ex" ] || { echo "skip: $D has no B11 (http_spoke.ex)"; exit 0; }
-docker image inspect session-bus:local >/dev/null 2>&1 || { echo "skip: image session-bus:local is not present"; exit 0; }
+. "$HERE/tests/twin-lib.sh"
+twin_direct_only "docker, to run a throwaway session-bus hub container (not a fence verb)"
+[ -f "$D/tests/lib-sb-hub.sh" ] || twin_skip "no session-bus test library at $D/tests/lib-sb-hub.sh"
+[ -f "$D/session-bus/lib/session_bus/http_spoke.ex" ] || twin_skip "$D has no B11 (http_spoke.ex)"
+docker image inspect session-bus:local >/dev/null 2>&1 || twin_skip "image session-bus:local is not present"
 # shellcheck disable=SC1091
 source "$D/tests/lib-sb-hub.sh"
 trap sb_cleanup EXIT

@@ -202,3 +202,48 @@ func TestTheWatchdogOutwaitsABusyLock(t *testing.T) {
 		t.Fatalf("waited %d times", waits)
 	}
 }
+
+// context: hostd freezes twice without a thaw in between, and the second watchdog fails to start. The
+// spawn already stopped the first freeze's watchdog, so the first pause has nothing left to thaw it.
+// No commit holds the commit lock, so unpausing is safe: the fence is thawed, never left frozen for good.
+func TestAFailedRearmThawsAnOrphanedPauseWhenNoCommitRuns(t *testing.T) {
+	f := newFx(t)
+	f.fb.running = map[int]bool{2: true}
+	f.call("freeze", "--", sid)
+	f.spawnErr = fmt.Errorf("systemd-run failed")
+	if c, _ := f.call("freeze", "--", sid); c == 0 {
+		t.Fatal("a freeze without a watchdog reported success")
+	}
+	if f.fb.paused[2] {
+		t.Fatal("the first freeze's pause was left with no watchdog: the fence stays frozen for good")
+	}
+	if n, _, _ := (&env{cfg: f.cfg, d: f.d}).readMarker(sid); n != "" {
+		t.Fatalf("a marker outlived the thaw: %q", n)
+	}
+}
+
+// context: the same, but a commit is running under the first freeze (it holds the commit lock). Thawing
+// would unpause the fence under that commit, so the pause stays and the first freeze's marker is put back:
+// the commit's own thaw, when it ends, finds and clears it.
+func TestAFailedRearmLeavesARunningCommitFrozen(t *testing.T) {
+	f := newFx(t)
+	f.fb.running = map[int]bool{2: true}
+	f.call("freeze", "--", sid)
+	e := &env{cfg: f.cfg, d: f.d}
+	first, _, _ := e.readMarker(sid)
+	lf, err := e.commitLock(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lf.Close()
+	f.spawnErr = fmt.Errorf("systemd-run failed")
+	if c, _ := f.call("freeze", "--", sid); c == 0 {
+		t.Fatal("a freeze without a watchdog reported success")
+	}
+	if !f.fb.paused[2] {
+		t.Fatal("the fence was unpaused under a running commit")
+	}
+	if n, _, _ := e.readMarker(sid); n != first {
+		t.Fatalf("the first freeze's marker was not restored: %q, want %q", n, first)
+	}
+}

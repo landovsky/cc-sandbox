@@ -28,7 +28,7 @@ func TestFreezePausesTheRecordsGenerationAndArmsTheWatchdog(t *testing.T) {
 		t.Fatal("no watchdog: a hung hostd would leave the fence frozen for good")
 	}
 	w := f.spawned[0]
-	nonce, _ := (&env{cfg: f.cfg}).readMarker(sid)
+	nonce, _, _ := (&env{cfg: f.cfg, d: f.d}).readMarker(sid)
 	want := []string{"/usr/local/sbin/ccsbx-root", "thaw", "--if-nonce", nonce, "--after", "1m30s", "--", sid}
 	if nonce == "" || strings.Join(w[:len(w)-1], " ") != strings.Join(want, " ") {
 		t.Fatalf("watchdog argv %q, want %q", w, want)

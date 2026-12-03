@@ -46,8 +46,8 @@ var nonceRe = func(s string) bool {
 
 func (e *env) freezeDir() string { return filepath.Join(e.cfg.RunDir, "freeze") }
 
-// writeMarker records "<nonce> <gen>" for sid: root's file in a root-only directory, never a link.
-func (e *env) writeMarker(sid, nonce string, gen int) error {
+// writeMarker records "<nonce> <gen> <unix time the watchdog thaws>" for sid: root's file in a root-only directory, never a link.
+func (e *env) writeMarker(sid, nonce string, gen int, until time.Time) error {
 	if err := e.ensureRunDir(); err != nil {
 		return err
 	}
@@ -64,7 +64,7 @@ func (e *env) writeMarker(sid, nonce string, gen int) error {
 	if err != nil {
 		return err
 	}
-	_, werr := fmt.Fprintf(f, "%s %d\n", nonce, gen)
+	_, werr := fmt.Fprintf(f, "%s %d %d\n", nonce, gen, until.Unix())
 	if cerr := f.Close(); werr == nil {
 		werr = cerr
 	}
@@ -75,23 +75,27 @@ func (e *env) writeMarker(sid, nonce string, gen int) error {
 	return os.Rename(tmp, filepath.Join(dir, sid))
 }
 
-// readMarker returns the nonce and gen of sid's freeze, or "" when there is none.
-func (e *env) readMarker(sid string) (string, int) {
+// readMarker returns the nonce, gen and thaw time of sid's freeze, or "" when there is none.
+func (e *env) readMarker(sid string) (string, int, time.Time) {
 	f, err := os.OpenFile(filepath.Join(e.freezeDir(), sid), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return "", 0
+		return "", 0, time.Time{}
 	}
 	defer f.Close()
 	b, _ := io.ReadAll(io.LimitReader(f, 128))
 	parts := strings.Fields(string(b))
-	if len(parts) != 2 || !nonceRe(parts[0]) {
-		return "", 0
+	if len(parts) != 3 || !nonceRe(parts[0]) {
+		return "", 0, time.Time{}
 	}
 	g, err := strconv.Atoi(parts[1])
 	if err != nil || g < 1 {
-		return "", 0
+		return "", 0, time.Time{}
 	}
-	return parts[0], g
+	until, err := strconv.ParseInt(parts[2], 10, 64)
+	if err != nil || until <= 0 {
+		return "", 0, time.Time{}
+	}
+	return parts[0], g, time.Unix(until, 0)
 }
 
 func (e *env) freezeCmd() *cli.Command {
@@ -150,7 +154,7 @@ func (e *env) freezeCmd() *cli.Command {
 			nonce := hex.EncodeToString(nb)
 			// marker, then watchdog, then pause: a pause only ever happens with a watchdog already armed
 			// that will recognise it (if this process dies right after the pause, the fence still thaws)
-			if err := e.writeMarker(sid, nonce, rec.Gen); err != nil {
+			if err := e.writeMarker(sid, nonce, rec.Gen, e.now().Add(max)); err != nil {
 				return fail(stderr, "freeze", err)
 			}
 			argv := []string{self, "thaw", "--if-nonce", nonce, "--after", max.String(), "--", sid}
@@ -209,7 +213,7 @@ func (e *env) thawCmd() *cli.Command {
 			if after > 0 {
 				e.sleep(after)
 			}
-			nonce, gen := e.readMarker(sid)
+			nonce, gen, _ := e.readMarker(sid)
 			if ifNonce != "" && nonce != ifNonce {
 				fmt.Fprintln(stdout, "nothing to thaw (thawed or frozen again since)")
 				return cli.ExitOK
@@ -225,7 +229,7 @@ func (e *env) thawCmd() *cli.Command {
 				}
 			}
 			if nonce != "" {
-				if cur, _ := e.readMarker(sid); cur == nonce { // not a newer freeze's marker
+				if cur, _, _ := e.readMarker(sid); cur == nonce { // not a newer freeze's marker
 					os.Remove(filepath.Join(e.freezeDir(), sid))
 				}
 			}

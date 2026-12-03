@@ -69,6 +69,12 @@ func (r *Runner) Freeze(s Spec) error {
 	return nil
 }
 
+// Frozen says whether s's container is running and paused (read-only).
+func (r *Runner) Frozen(s Spec) (bool, error) {
+	st, err := r.state(s.Container())
+	return st == "true true", err
+}
+
 // Thaw unpauses s's container; one that is gone or not paused is fine. It retries: a fence must not
 // stay frozen because docker was busy once.
 func (r *Runner) Thaw(s Spec) error {

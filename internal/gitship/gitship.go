@@ -65,35 +65,130 @@ type Freezer interface {
 	Thaw(sid string, gen int) error
 }
 
+// Ops does the git work for one session record, as whoever runs it: hostd in direct mode (it is the
+// owner), ccsbx-root after dropping to the record's owner in helper mode (hostd is ccsbx there and
+// cannot reach the owner's gitdir). Its rules are the push/PR rules; the caps and the one-at-a-time
+// rule are Service's.
+type Ops struct {
+	Git string // default /usr/bin/git
+	Gh  string // absolute gh binary; "" (or relative): PR answers not_built
+	// Protocols git may use for push and ls-remote (default https, ssh). Tests add "file".
+	Protocols []string
+	// The credential. Token (already read) or TokenFile (read on every use): given to git through an
+	// env credential helper and to gh as GH_TOKEN, the owner's own git/gh config ignored. Neither:
+	// OwnerEnv carries the owner's own git/gh configuration (HOME, SSH_AUTH_SOCK, XDG_CONFIG_HOME).
+	Token, TokenFile string
+	OwnerEnv         []string
+	Author, Email    string        // commit identity; default the gitroute default (ccsbx)
+	Timeout          time.Duration // per push / gh call (default 120s)
+	Logf             func(format string, args ...any)
+}
+
+func (o *Ops) defaults() {
+	if o.Git == "" {
+		o.Git = "/usr/bin/git"
+		if _, err := os.Stat(o.Git); err != nil {
+			o.Git = "git"
+		}
+	}
+	if o.Timeout == 0 {
+		o.Timeout = 120 * time.Second
+	}
+	if o.Logf == nil {
+		o.Logf = func(string, ...any) {}
+	}
+}
+
+// Limits on the untrusted text (defaults; hostd's Config may set its own).
+const (
+	DefaultMaxMessage = 8192
+	DefaultMaxTitle   = 200
+	DefaultMaxBody    = 16384
+)
+
+// ParseCommit returns the cleaned commit message of a git.commit body, or a refusal code.
+func ParseCommit(body []byte, maxMsg int) (string, string) {
+	var b struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+		All     bool   `json:"all"` // the host always stages everything: the fence cannot stage
+	}
+	if strictBody(body, &b) != nil {
+		return "", "bad_request"
+	}
+	msg, ok := cleanText(b.Message, maxMsg, true)
+	if !ok || strings.TrimSpace(msg) == "" {
+		return "", "bad_message"
+	}
+	return msg, ""
+}
+
+// ParsePush returns the refspec the fence named (checked later against the session branch).
+func ParsePush(body []byte) (string, string) {
+	var b struct {
+		Type        string `json:"type"`
+		Remote      string `json:"remote"`
+		Refspec     string `json:"refspec"`
+		SetUpstream bool   `json:"set_upstream"` // nothing to set: the fence cannot write config
+	}
+	if strictBody(body, &b) != nil {
+		return "", "bad_request"
+	}
+	if b.Remote != "" && b.Remote != "origin" {
+		return "", "only_origin"
+	}
+	if len(b.Refspec) > 512 {
+		return "", "not_session_branch"
+	}
+	return b.Refspec, ""
+}
+
+// ParsePR returns the cleaned title and body of a git.pr body, or a refusal code.
+func ParsePR(body []byte, maxTitle, maxBody int) (title, text string, draft bool, code string) {
+	var b struct {
+		Type  string `json:"type"`
+		Title string `json:"title"`
+		Body  string `json:"body"`
+		Draft bool   `json:"draft"`
+	}
+	if strictBody(body, &b) != nil {
+		return "", "", false, "bad_request"
+	}
+	title, ok := cleanText(strings.Join(strings.Fields(b.Title), " "), 4*maxTitle, false)
+	if !ok || title == "" || utf8.RuneCountInString(title) > maxTitle {
+		return "", "", false, "bad_title"
+	}
+	text, ok = cleanText(b.Body, maxBody, true)
+	if !ok {
+		return "", "", false, "bad_body"
+	}
+	return title, text, b.Draft, ""
+}
+
+// Root runs the git work in ccsbx-root as the session's owner (helper mode): verb is git-commit,
+// git-push or git-pr, payload the request body as hostd parsed it (root parses it again).
+type Root interface {
+	Git(verb, sid string, payload []byte) hostd.Reply
+}
+
 // Config holds every tunable; ccsbx-hostd exposes each as a --git-* flag.
 type Config struct {
+	Ops     // direct mode: the git work runs here, as hostd's user (the owner)
 	Records Records
 	RunRoot string  // where s/<sid>/g<n>/in/replies live (hostd's RunRoot)
 	Freezer Freezer // nil: git.commit answers not_built
-	Git     string  // default /usr/bin/git
-	// Protocols git may use for push and ls-remote (default https, ssh). Tests add "file".
-	Protocols []string
-	Gh        string // absolute gh binary; "" (or relative): git.pr answers not_built
-	// TokenFile: a GitHub token (fine-grained PAT: Contents RW + Pull requests RW on the session repos)
-	// read on every use and given to git (credential helper reading the environment) and gh (GH_TOKEN).
-	// Empty: the owner's own git and gh configuration is used (direct mode: hostd runs as the owner).
-	TokenFile string
-	// OwnerEnv is the environment that carries the owner's git/gh configuration when there is no
-	// TokenFile (HOME, SSH_AUTH_SOCK, XDG_CONFIG_HOME). Default: those of this process.
-	OwnerEnv                                  []string
-	Author, Email                             string // commit identity; default the gitroute default (ccsbx)
-	Draft                                     bool   // open every PR as a draft (the fence may ask for a draft, never for less)
-	MaxMessage                                int    // commit message bytes (default 8192)
-	MaxTitle                                  int    // PR title runes (default 200)
-	MaxBody                                   int    // PR body bytes (default 16384)
+	// Root, when set (helper mode), does the git work as the owner instead of Ops.
+	Root                                      Root
+	Draft                                     bool // open every PR as a draft (the fence may ask for a draft, never for less)
+	MaxMessage                                int  // commit message bytes (default 8192)
+	MaxTitle                                  int  // PR title runes (default 200)
+	MaxBody                                   int  // PR body bytes (default 16384)
 	CommitsPerHour, PushesPerHour, PRsPerHour int
-	PRsPerSession                             int           // PRs a session may open in its lifetime (default 3)
-	Timeout                                   time.Duration // per push / gh call (default 120s)
+	PRsPerSession                             int // PRs a session may open in its lifetime (default 3)
 	// FreezeMax: the longest a fence stays frozen (helper mode: root's watchdog thaws then; default 5m,
 	// at most 10m); every git process of a commit ends FreezeMargin (default FreezeMax/10) before it.
 	FreezeMax, FreezeMargin time.Duration
 	Now                     func() time.Time
-	Logf                    func(format string, args ...any)
 }
 
 // Service is the handler. Handle is a hostd.Handler.
@@ -108,20 +203,15 @@ type Service struct {
 
 // New fills the defaults.
 func New(c Config) *Service {
-	if c.Git == "" {
-		c.Git = "/usr/bin/git"
-		if _, err := os.Stat(c.Git); err != nil {
-			c.Git = "git"
-		}
-	}
+	c.Ops.defaults()
 	if c.MaxMessage == 0 {
-		c.MaxMessage = 8192
+		c.MaxMessage = DefaultMaxMessage
 	}
 	if c.MaxTitle == 0 {
-		c.MaxTitle = 200
+		c.MaxTitle = DefaultMaxTitle
 	}
 	if c.MaxBody == 0 {
-		c.MaxBody = 16384
+		c.MaxBody = DefaultMaxBody
 	}
 	if c.CommitsPerHour == 0 {
 		c.CommitsPerHour = 60
@@ -135,9 +225,6 @@ func New(c Config) *Service {
 	if c.PRsPerSession == 0 {
 		c.PRsPerSession = 3
 	}
-	if c.Timeout == 0 {
-		c.Timeout = 120 * time.Second
-	}
 	if c.Now == nil {
 		c.Now = time.Now
 	}
@@ -147,10 +234,7 @@ func New(c Config) *Service {
 	if c.FreezeMargin <= 0 || c.FreezeMargin >= c.FreezeMax {
 		c.FreezeMargin = c.FreezeMax / 10
 	}
-	if c.Logf == nil {
-		c.Logf = func(string, ...any) {}
-	}
-	if c.OwnerEnv == nil {
+	if c.OwnerEnv == nil && c.Root == nil {
 		for _, k := range []string{"HOME", "SSH_AUTH_SOCK", "XDG_CONFIG_HOME"} {
 			if v := os.Getenv(k); v != "" {
 				c.OwnerEnv = append(c.OwnerEnv, k+"="+v)
@@ -192,58 +276,42 @@ func (s *Service) Handle(r hostd.Request) hostd.Reply {
 	var job func() hostd.Reply
 	switch verb {
 	case "commit":
-		var b struct {
-			Type    string `json:"type"`
-			Message string `json:"message"`
-			All     bool   `json:"all"` // the host always stages everything: the fence cannot stage
-		}
-		if strictBody(r.Body, &b) != nil {
-			return refused("bad_request")
-		}
-		msg, ok := cleanText(b.Message, s.cfg.MaxMessage, true)
-		if !ok || strings.TrimSpace(msg) == "" {
-			return refused("bad_message")
+		msg, code := ParseCommit(r.Body, s.cfg.MaxMessage)
+		if code != "" {
+			return refused(code)
 		}
 		if s.cfg.Freezer == nil {
 			return hostd.Reply{Status: "error", Result: map[string]string{"code": "not_built"}}
 		}
-		job = func() hostd.Reply { return s.commit(r, rec, msg) }
+		job = func() hostd.Reply { return s.commit(rec, msg) }
 	case "push":
-		var b struct {
-			Type        string `json:"type"`
-			Remote      string `json:"remote"`
-			Refspec     string `json:"refspec"`
-			SetUpstream bool   `json:"set_upstream"` // nothing to set: the fence cannot write config
+		refspec, code := ParsePush(r.Body)
+		if code != "" {
+			return refused(code)
 		}
-		if strictBody(r.Body, &b) != nil {
-			return refused("bad_request")
+		job = func() hostd.Reply {
+			if s.cfg.Root != nil {
+				b, _ := json.Marshal(map[string]string{"type": "git.push", "refspec": refspec})
+				return s.cfg.Root.Git("git-push", rec.Sid, b)
+			}
+			return s.cfg.Ops.Push(rec, refspec)
 		}
-		if b.Remote != "" && b.Remote != "origin" {
-			return refused("only_origin")
-		}
-		job = func() hostd.Reply { return s.push(r, rec, b.Refspec) }
 	case "pr":
-		var b struct {
-			Type  string `json:"type"`
-			Title string `json:"title"`
-			Body  string `json:"body"`
-			Draft bool   `json:"draft"`
+		title, body, draft, code := ParsePR(r.Body, s.cfg.MaxTitle, s.cfg.MaxBody)
+		if code != "" {
+			return refused(code)
 		}
-		if strictBody(r.Body, &b) != nil {
-			return refused("bad_request")
-		}
-		title, ok := cleanText(strings.Join(strings.Fields(b.Title), " "), 4*s.cfg.MaxTitle, false)
-		if !ok || title == "" || utf8.RuneCountInString(title) > s.cfg.MaxTitle {
-			return refused("bad_title")
-		}
-		body, ok := cleanText(b.Body, s.cfg.MaxBody, true)
-		if !ok {
-			return refused("bad_body")
-		}
-		if s.cfg.Gh == "" || !filepath.IsAbs(s.cfg.Gh) {
+		draft = draft || s.cfg.Draft
+		if s.cfg.Root == nil && (s.cfg.Gh == "" || !filepath.IsAbs(s.cfg.Gh)) {
 			return hostd.Reply{Status: "error", Result: map[string]string{"code": "not_built"}}
 		}
-		job = func() hostd.Reply { return s.pr(r, rec, title, body, b.Draft || s.cfg.Draft) }
+		job = func() hostd.Reply {
+			if s.cfg.Root != nil {
+				b, _ := json.Marshal(map[string]any{"type": "git.pr", "title": title, "body": body, "draft": draft})
+				return s.cfg.Root.Git("git-pr", rec.Sid, b)
+			}
+			return s.cfg.Ops.PR(rec, title, body, draft)
+		}
 	}
 	if code := s.take(r.Sid, verb); code != "" {
 		return refused(code)
@@ -360,27 +428,46 @@ func (p frozen) Hold() (func(), error) {
 	}, nil
 }
 
-func (s *Service) runner(rec *start.Record) *gitroute.Runner {
-	return &gitroute.Runner{GitDir: rec.GitDir, Worktree: rec.Spec.Workdir.Path, Git: s.cfg.Git, Author: s.cfg.Author, Email: s.cfg.Email}
+// commit freezes the fence, commits (here, or in root as the owner) and thaws. Every git process of
+// the commit ends inside the freeze: root's watchdog thaws FreezeMax after the freeze, so git stops
+// FreezeMargin before that (counted from before the freeze is asked for, never later than root's;
+// root checks its own marker's deadline too).
+func (s *Service) commit(rec *start.Record, msg string) hostd.Reply {
+	deadline := s.cfg.Now().Add(s.cfg.FreezeMax - s.cfg.FreezeMargin)
+	proof := frozen{s.cfg.Freezer, rec.Sid, rec.Gen, s.cfg.Logf}
+	if s.cfg.Root == nil {
+		return s.cfg.Ops.Commit(rec, msg, proof, deadline)
+	}
+	release, err := proof.Hold()
+	if err != nil {
+		s.cfg.Logf("gitship: %s/g%d: the fence could not be frozen: %q", rec.Sid, rec.Gen, err.Error())
+		return refused("commit_refused")
+	}
+	defer release()
+	b, _ := json.Marshal(map[string]string{"type": "git.commit", "message": msg})
+	return s.cfg.Root.Git("git-commit", rec.Sid, b)
 }
 
-func (s *Service) commit(r hostd.Request, rec *start.Record, msg string) hostd.Reply {
-	run := s.runner(rec)
-	// every git process of the commit ends inside the freeze: root's watchdog thaws FreezeMax after the
-	// freeze, so git stops FreezeMargin before that (counted from before the freeze is asked for, so the
-	// deadline is never later than root's)
-	run.Deadline = s.cfg.Now().Add(s.cfg.FreezeMax - s.cfg.FreezeMargin)
-	sha, err := run.Commit(rec.Reply.ID, msg, frozen{s.cfg.Freezer, r.Sid, r.Gen, s.cfg.Logf})
+func (o *Ops) runner(rec *start.Record) *gitroute.Runner {
+	return &gitroute.Runner{GitDir: rec.GitDir, Worktree: rec.Spec.Workdir.Path, Git: o.Git, Author: o.Author, Email: o.Email}
+}
+
+// Commit commits the record's worktree under proof (the fence frozen); no git process runs past deadline.
+func (o *Ops) Commit(rec *start.Record, msg string, proof gitroute.Stopped, deadline time.Time) hostd.Reply {
+	o.defaults()
+	run := o.runner(rec)
+	run.Deadline = deadline
+	sha, err := run.Commit(rec.Reply.ID, msg, proof)
 	switch {
 	case err == nil:
 		return hostd.Reply{Status: "ok", Result: map[string]string{"sha": sha}}
 	case err.Error() == "nothing to commit":
 		return refused("nothing_to_commit")
 	case errors.Is(err, gitroute.ErrRefused):
-		s.cfg.Logf("gitship: %s/g%d: commit refused: %q", r.Sid, r.Gen, err.Error())
+		o.Logf("gitship: %s/g%d: commit refused: %q", rec.Sid, rec.Gen, err.Error())
 		return refused("commit_refused") // the reason stays in the host log (it names host paths)
 	}
-	s.cfg.Logf("gitship: %s/g%d: commit failed: %q", r.Sid, r.Gen, err.Error())
+	o.Logf("gitship: %s/g%d: commit failed: %q", rec.Sid, rec.Gen, err.Error())
 	return hostd.Reply{Status: "error", Result: map[string]string{"code": "commit_failed"}}
 }
 
@@ -420,12 +507,12 @@ type repoInfo struct {
 
 // gitHost runs git against the session's gitdir with no worktree. withCred: the owner's
 // configuration or the token (network calls); otherwise no global config at all.
-func (s *Service) gitHost(ctx context.Context, gitdir string, withCred bool, args ...string) (string, error) {
+func (o *Ops) gitHost(ctx context.Context, gitdir string, withCred bool, args ...string) (string, error) {
 	env := []string{"PATH=/usr/bin:/bin", "LANG=C.UTF-8", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1",
 		"GIT_ASKPASS=/bin/false", "SSH_ASKPASS=/bin/false", "GIT_PAGER=cat",
 		"GIT_SSH_COMMAND=ssh -o BatchMode=yes -o StrictHostKeyChecking=yes", "GIT_OPTIONAL_LOCKS=0", "GIT_DIR=" + gitdir}
 	pre := append([]string{}, hardened...)
-	protos := s.cfg.Protocols
+	protos := o.Protocols
 	if len(protos) == 0 {
 		protos = []string{"https", "ssh"}
 	}
@@ -443,8 +530,8 @@ func (s *Service) gitHost(ctx context.Context, gitdir string, withCred bool, arg
 		pre = append(pre, "-c", "protocol."+p+".allow="+v)
 	}
 	switch {
-	case withCred && s.cfg.TokenFile != "":
-		tok, err := s.token()
+	case withCred && o.useToken():
+		tok, err := o.token()
 		if err != nil {
 			return "", err
 		}
@@ -453,11 +540,11 @@ func (s *Service) gitHost(ctx context.Context, gitdir string, withCred bool, arg
 		pre = append(pre, "-c", "credential.helper=", "-c", "credential.helper="+tokenHelper)
 		env = append(env, "HOME=/nonexistent", "GIT_CONFIG_GLOBAL=/dev/null", "CCSBX_GIT_TOKEN="+tok)
 	case withCred:
-		env = append(env, s.cfg.OwnerEnv...) // the owner's own git configuration, as the R-WT fetch uses it
+		env = append(env, o.OwnerEnv...) // the owner's own git configuration, as the R-WT fetch uses it
 	default:
 		env = append(env, "HOME=/nonexistent", "GIT_CONFIG_GLOBAL=/dev/null")
 	}
-	c := exec.CommandContext(ctx, s.cfg.Git, append(pre, args...)...)
+	c := exec.CommandContext(ctx, o.Git, append(pre, args...)...)
 	c.Env, c.Dir = env, "/"
 	c.WaitDelay = 2 * time.Second
 	var out, errb bytes.Buffer
@@ -468,37 +555,55 @@ func (s *Service) gitHost(ctx context.Context, gitdir string, withCred bool, arg
 	return strings.TrimSpace(out.String()), nil
 }
 
-func (s *Service) token() (string, error) {
-	st, err := os.Stat(s.cfg.TokenFile)
+// credCheck answers no_credential at once when token mode has no usable token (instead of a git or
+// gh failure that would hide why).
+func (o *Ops) credCheck(rec *start.Record) string {
+	if !o.useToken() {
+		return ""
+	}
+	if _, err := o.token(); err != nil {
+		o.Logf("gitship: %s: %v", rec.Sid, err)
+		return "no_credential"
+	}
+	return ""
+}
+
+func (o *Ops) useToken() bool { return o.Token != "" || o.TokenFile != "" }
+
+func (o *Ops) token() (string, error) {
+	if o.Token != "" {
+		return o.Token, nil
+	}
+	st, err := os.Stat(o.TokenFile)
 	if err != nil {
 		return "", fmt.Errorf("token file: %v", err)
 	}
 	if st.Mode().Perm()&0o007 != 0 {
-		return "", fmt.Errorf("token file %s is readable by others", s.cfg.TokenFile)
+		return "", fmt.Errorf("token file %s is readable by others", o.TokenFile)
 	}
-	b, err := os.ReadFile(s.cfg.TokenFile)
+	b, err := os.ReadFile(o.TokenFile)
 	if err != nil {
 		return "", fmt.Errorf("token file: %v", err)
 	}
 	t := strings.TrimSpace(string(b))
 	if t == "" || strings.ContainsAny(t, " \t\r\n\"'`$\\") {
-		return "", fmt.Errorf("token file %s does not hold one token", s.cfg.TokenFile)
+		return "", fmt.Errorf("token file %s does not hold one token", o.TokenFile)
 	}
 	return t, nil
 }
 
 // repo derives the remote, the session branch and the base, and refuses a branch that must not be
 // pushed. Everything comes from the record and the host-owned gitdir.
-func (s *Service) repo(ctx context.Context, rec *start.Record) (*repoInfo, string) {
+func (o *Ops) repo(ctx context.Context, rec *start.Record) (*repoInfo, string) {
 	gd := rec.GitDir
 	// H1's gitdir rules before any git of ours reads its config: host-owned, outside the worktree, no
 	// include.* (an include can pull in a file the fence writes: url.*.insteadOf would send the push and
 	// the token elsewhere, credential.helper would run a program on the host)
-	if err := s.runner(rec).CheckRepo(); err != nil {
-		s.cfg.Logf("gitship: %s: the gitdir is refused: %q", rec.Sid, err.Error())
+	if err := o.runner(rec).CheckRepo(); err != nil {
+		o.Logf("gitship: %s: the gitdir is refused: %q", rec.Sid, err.Error())
 		return nil, "gitdir_refused"
 	}
-	url, err := s.gitHost(ctx, gd, false, "config", "--no-includes", "--get", "remote.origin.url")
+	url, err := o.gitHost(ctx, gd, false, "config", "--no-includes", "--get", "remote.origin.url")
 	if err != nil {
 		return nil, "no_origin"
 	}
@@ -511,7 +616,7 @@ func (s *Service) repo(ctx context.Context, rec *start.Record) (*repoInfo, strin
 	if ri.owner == "" {
 		return nil, "origin_not_github"
 	}
-	if s.cfg.TokenFile != "" { // the token is an https credential
+	if o.useToken() { // the token is an https credential
 		ri.url = "https://github.com/" + ri.owner + "/" + ri.name
 	}
 	ri.url += ".git"
@@ -522,7 +627,7 @@ func (s *Service) repo(ctx context.Context, rec *start.Record) (*repoInfo, strin
 	}
 	ri.branch = rec.Spec.Workdir.Branch
 	if ri.branch == "" {
-		head, err := s.gitHost(ctx, gd, false, "symbolic-ref", "--quiet", "HEAD")
+		head, err := o.gitHost(ctx, gd, false, "symbolic-ref", "--quiet", "HEAD")
 		if err != nil {
 			return nil, "detached_head"
 		}
@@ -534,20 +639,20 @@ func (s *Service) repo(ctx context.Context, rec *start.Record) (*repoInfo, strin
 	if !branchRe.MatchString(ri.branch) {
 		return nil, "bad_branch"
 	}
-	if _, err := s.gitHost(ctx, gd, false, "check-ref-format", "--branch", ri.branch); err != nil {
+	if _, err := o.gitHost(ctx, gd, false, "check-ref-format", "--branch", ri.branch); err != nil {
 		return nil, "bad_branch"
 	}
 	ri.base = rec.Spec.Workdir.Base
 	// the remote's default branch: asked of the remote itself, so a renamed default is caught too
 	def := ""
-	if out, err := s.gitHost(ctx, gd, true, "ls-remote", "--symref", "--", ri.url, "HEAD"); err == nil {
+	if out, err := o.gitHost(ctx, gd, true, "ls-remote", "--symref", "--", ri.url, "HEAD"); err == nil {
 		for _, l := range strings.Split(out, "\n") {
 			if f := strings.Fields(l); len(f) == 3 && f[0] == "ref:" && f[2] == "HEAD" {
 				def = strings.TrimPrefix(f[1], "refs/heads/")
 			}
 		}
 	} else {
-		s.cfg.Logf("gitship: %s: cannot ask the remote for its default branch: %q", rec.Sid, err.Error())
+		o.Logf("gitship: %s: cannot ask the remote for its default branch: %q", rec.Sid, err.Error())
 		return nil, "remote_unreachable"
 	}
 	if def == "" {
@@ -581,26 +686,31 @@ func refspecOK(spec, branch string) bool {
 	return dst == branch || dst == "refs/heads/"+branch || (!has && src == "HEAD")
 }
 
-func (s *Service) push(r hostd.Request, rec *start.Record, refspec string) hostd.Reply {
-	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.Timeout)
+// Push pushes the session branch (derived from the record and the host-owned gitdir) and nothing else.
+func (o *Ops) Push(rec *start.Record, refspec string) hostd.Reply {
+	o.defaults()
+	if code := o.credCheck(rec); code != "" {
+		return hostd.Reply{Status: "error", Result: map[string]string{"code": code}}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), o.Timeout)
 	defer cancel()
-	ri, code := s.repo(ctx, rec)
+	ri, code := o.repo(ctx, rec)
 	if code != "" {
 		return refused(code)
 	}
 	if !refspecOK(refspec, ri.branch) {
 		return refused("not_session_branch")
 	}
-	sha, err := s.gitHost(ctx, rec.GitDir, false, "rev-parse", "--verify", "--end-of-options", "refs/heads/"+ri.branch+"^{commit}")
+	sha, err := o.gitHost(ctx, rec.GitDir, false, "rev-parse", "--verify", "--end-of-options", "refs/heads/"+ri.branch+"^{commit}")
 	if err != nil || !shaRe.MatchString(sha) {
 		return refused("nothing_to_push")
 	}
 	// never '+': git refuses a non-fast-forward, and GitHub's protection of the default branch is the
 	// second gate
-	out, err := s.gitHost(ctx, rec.GitDir, true, "push", "--porcelain", "--no-verify", "--no-follow-tags",
+	out, err := o.gitHost(ctx, rec.GitDir, true, "push", "--porcelain", "--no-verify", "--no-follow-tags",
 		"--recurse-submodules=no", "--", ri.url, sha+":refs/heads/"+ri.branch)
 	if err != nil {
-		s.cfg.Logf("gitship: %s/g%d: push of %s refused or failed: %q", r.Sid, r.Gen, ri.branch, err.Error())
+		o.Logf("gitship: %s/g%d: push of %s refused or failed: %q", rec.Sid, rec.Gen, ri.branch, err.Error())
 		if strings.Contains(out, "[rejected]") || strings.Contains(out, "non-fast-forward") || strings.Contains(err.Error(), "non-fast-forward") {
 			return refused("non_fast_forward")
 		}
@@ -611,19 +721,24 @@ func (s *Service) push(r hostd.Request, rec *start.Record, refspec string) hostd
 
 // ---- pr ---------------------------------------------------------------------------------------
 
-func (s *Service) pr(r hostd.Request, rec *start.Record, title, body string, draft bool) hostd.Reply {
-	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.Timeout)
+// PR opens a pull request from the session branch; title and body must come from ParsePR.
+func (o *Ops) PR(rec *start.Record, title, body string, draft bool) hostd.Reply {
+	o.defaults()
+	if code := o.credCheck(rec); code != "" {
+		return hostd.Reply{Status: "error", Result: map[string]string{"code": code}}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), o.Timeout)
 	defer cancel()
-	ri, code := s.repo(ctx, rec)
+	ri, code := o.repo(ctx, rec)
 	if code != "" {
 		return refused(code)
 	}
-	return s.prWith(r, rec, ri, title, body, draft)
+	return o.prWith(rec, ri, title, body, draft)
 }
 
 // prWith opens the PR for a repository already derived by repo.
-func (s *Service) prWith(r hostd.Request, rec *start.Record, ri *repoInfo, title, body string, draft bool) hostd.Reply {
-	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.Timeout)
+func (o *Ops) prWith(rec *start.Record, ri *repoInfo, title, body string, draft bool) hostd.Reply {
+	ctx, cancel := context.WithTimeout(context.Background(), o.Timeout)
 	defer cancel()
 	body = strings.TrimRight(body, "\n") + "\n\n---\nOpened by ccsbx-hostd for fenced session `" + rec.Reply.ID + "` (solo tier: the host opened it as the owner).\n"
 	args := []string{"pr", "create", "--repo", ri.owner + "/" + ri.name, "--head", ri.branch, "--base", ri.base,
@@ -631,18 +746,18 @@ func (s *Service) prWith(r hostd.Request, rec *start.Record, ri *repoInfo, title
 	if draft {
 		args = append(args, "--draft")
 	}
-	c := exec.CommandContext(ctx, s.cfg.Gh, args...)
-	env := []string{"PATH=" + filepath.Dir(s.cfg.Gh) + ":/usr/bin:/bin", "LANG=C.UTF-8", "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1",
+	c := exec.CommandContext(ctx, o.Gh, args...)
+	env := []string{"PATH=" + filepath.Dir(o.Gh) + ":/usr/bin:/bin", "LANG=C.UTF-8", "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1",
 		"NO_COLOR=1", "GH_PAGER=cat", "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GH_SPINNER_DISABLED=1"}
-	if s.cfg.TokenFile != "" {
-		tok, err := s.token()
+	if o.useToken() {
+		tok, err := o.token()
 		if err != nil {
-			s.cfg.Logf("gitship: %s: %v", rec.Sid, err)
+			o.Logf("gitship: %s: %v", rec.Sid, err)
 			return hostd.Reply{Status: "error", Result: map[string]string{"code": "no_credential"}}
 		}
 		env = append(env, "GH_TOKEN="+tok, "HOME=/nonexistent", "GH_CONFIG_DIR=/nonexistent", "GIT_CONFIG_GLOBAL=/dev/null")
 	} else {
-		env = append(env, s.cfg.OwnerEnv...)
+		env = append(env, o.OwnerEnv...)
 	}
 	c.Env = env
 	// never the worktree: gh reads the git repository of its working directory
@@ -652,7 +767,7 @@ func (s *Service) prWith(r hostd.Request, rec *start.Record, ri *repoInfo, title
 	var out, errb bytes.Buffer
 	c.Stdout, c.Stderr = &out, &errb
 	if err := c.Run(); err != nil {
-		s.cfg.Logf("gitship: %s/g%d: gh pr create failed: %v: %q", r.Sid, r.Gen, err, strings.TrimSpace(errb.String()))
+		o.Logf("gitship: %s/g%d: gh pr create failed: %v: %q", rec.Sid, rec.Gen, err, strings.TrimSpace(errb.String()))
 		if strings.Contains(errb.String(), "already exists") {
 			return refused("pr_exists")
 		}
@@ -661,7 +776,7 @@ func (s *Service) prWith(r hostd.Request, rec *start.Record, ri *repoInfo, title
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
 	url := strings.TrimSpace(lines[len(lines)-1])
 	if !prURLRe.MatchString(url) {
-		s.cfg.Logf("gitship: %s/g%d: gh pr create printed no PR URL", r.Sid, r.Gen)
+		o.Logf("gitship: %s/g%d: gh pr create printed no PR URL", rec.Sid, rec.Gen)
 		return hostd.Reply{Status: "error", Result: map[string]string{"code": "pr_failed"}}
 	}
 	return hostd.Reply{Status: "ok", Result: map[string]string{"url": url, "branch": ri.branch, "base": ri.base}}

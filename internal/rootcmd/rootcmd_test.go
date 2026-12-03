@@ -119,6 +119,7 @@ func (f *fakeBackend) Freeze(s backend.Spec) error {
 	f.paused[s.Gen] = true
 	return nil
 }
+func (f *fakeBackend) Frozen(s backend.Spec) (bool, error) { return f.paused[s.Gen], f.freezeErr }
 func (f *fakeBackend) Thaw(s backend.Spec) error {
 	f.thaws = append(f.thaws, s)
 	if f.thawErr != nil {

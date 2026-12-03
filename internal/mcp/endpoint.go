@@ -32,6 +32,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/landovsky/cc-sandbox/internal/door"
@@ -66,6 +67,14 @@ type Endpoint struct {
 	UID *int
 	// CheckHost, when set, must accept the request's Host header (DNS-rebinding guard).
 	CheckHost func(host string) bool
+	// Prefix is the path before <name>: "/mcp/" on the local listener (the default), "/" on the
+	// fenced one (fwd strips its /mcp door segment).
+	Prefix string
+	// Grants, when set, must allow this principal to reach this server (the profile check, step 7).
+	Grants func(p Principal, server string) error
+	// Recheck is how often an open request of a session re-checks that its generation is live; a
+	// revoked one is cut (default 5s).
+	Recheck time.Duration
 
 	reports    chan struct{} // bounds report goroutines
 	reportOnce sync.Once
@@ -168,8 +177,13 @@ func Passes(method string) bool {
 }
 
 // ServerName returns <name> for a path /mcp/<name>, or "".
-func ServerName(path string) string {
-	n, ok := strings.CutPrefix(path, "/mcp/")
+func ServerName(path string) string { return serverName(path, "/mcp/") }
+
+func serverName(path, prefix string) string {
+	if prefix == "" {
+		prefix = "/mcp/"
+	}
+	n, ok := strings.CutPrefix(path, prefix)
 	if !ok || strings.Contains(n, "/") {
 		return ""
 	}
@@ -196,7 +210,7 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 1. Route.
-	name := ServerName(r.URL.Path)
+	name := serverName(r.URL.Path, e.Prefix)
 	rec.Server = trunc(name, 64)
 	if name == "" || r.URL.RawQuery != "" {
 		refuse(http.StatusNotFound, nil, "refused-route", "not /mcp/<name>", "not an MCP endpoint route")
@@ -245,6 +259,41 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if p.UID >= 0 {
 		uid := p.UID
 		rec.UID = &uid
+	}
+
+	if e.Grants != nil {
+		if err := e.Grants(p, name); err != nil {
+			refuse(http.StatusForbidden, nil, "refused-profile", err.Error(), "this session's profile does not grant this MCP server")
+			return
+		}
+	}
+	// A session's request is cut the moment its generation is revoked or superseded (an open SSE
+	// stream included), not when its token expires.
+	var revoked atomic.Bool
+	if p.live != nil {
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		every := e.Recheck
+		if every <= 0 {
+			every = 5 * time.Second
+		}
+		go func() {
+			t := time.NewTicker(every)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					if !p.live() {
+						revoked.Store(true)
+						cancel()
+						return
+					}
+				}
+			}
+		}()
+		r = r.WithContext(ctx)
 	}
 
 	// 3. Which server.
@@ -348,6 +397,10 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := tr.RoundTrip(up)
 	if err != nil {
+		if revoked.Load() {
+			e.fail(w, msg, &rec, write, "cut-revoked", "generation revoked or superseded")
+			return
+		}
 		e.fail(w, msg, &rec, write, "upstream-failed", trunc(err.Error(), 200))
 		return
 	}
@@ -374,9 +427,16 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	n, cerr := copyFlush(w, resp.Body, sc)
 	rec.BytesIn = n
 	if !call {
+		if revoked.Load() {
+			rec.MS = e.now().Sub(start).Milliseconds()
+			write("done", "cut-revoked")
+		}
 		return
 	}
 	result := sc.result()
+	if revoked.Load() && result == "unknown" {
+		result = "cut-revoked"
+	}
 	if resp.StatusCode/100 != 2 {
 		result = "upstream-http"
 	}

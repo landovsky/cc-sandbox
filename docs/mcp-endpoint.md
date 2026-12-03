@@ -10,6 +10,11 @@ covers:
   - internal/mcp/peer.go
   - internal/mcp/main.go
   - internal/mcp/wrap.go
+  - internal/mcp/session.go
+  - internal/profile/profile.go
+  - internal/settings/settings.go
+  - internal/fwd/routes.go
+  - internal/rootcmd/verbs.go
   - internal/mcp/peercred_linux.go
   - units/systemd/ccsbx-mcp-wrap@.service
   - units/mcp-install.sh
@@ -33,8 +38,8 @@ was built, the decisions made while building it, and why.
 | 1. Endpoint core, checker, `ls`/`add`, unit + installer | **built, not installed** (installer is a dry run by default; nothing on hp changed) |
 | 2. Wrapped stdio servers (`ccsbx mcp wrap`, `ccsbx-mcp-wrap@.service`, `mcp-install.sh --wrap`) | **built, not installed** |
 | 5. Key injection, shape A (`--key-file --header --key-prefix`) | **built, not installed** |
-| 7. Fenced path | not built |
-| 8. Rule twins | not built |
+| 7. Fenced path: profile `mcp`, settings compile, fwd rule `mcp`, `ccsbx-root` checks, `--listen` with the session pass, `mcp-install.sh --fenced` | **built, not installed** |
+| 8. Rule twins `mcp-*` in `tests/rules.toml` (unit backend) | **built**; a live fence run needs the install |
 
 ## What one request does
 
@@ -92,6 +97,48 @@ server. It can also have `key_file` and `key_env`. Everything about it is in the
   and is restarted (1 s, doubling to 30 s). `GET` is 405: there is no server-initiated stream.
 - Only one goroutine writes the child's stdin, and no lock is held across I/O. A child busy
   writing a large reply can't stall the bridge.
+
+## The fenced path (step 7)
+
+```
+Claude Code (fence) ── managed mcpServers.<name> = http://fwd:8080/mcp/<name>
+  └► fwd: door "mcp", rule POST|GET|DELETE /<one segment>, adds pass + proof (aud ccsbx-mcp)
+      └► ccsbx mcp serve --listen <doors gateway>:8083: sees /<name>
+          pass + proof (internal/token) → principal {session, sid, gen, profile}
+          profile (built into the binary) must list <name> in "mcp", else 403
+          → decider → upstream, and the open request is cut once the generation is revoked
+```
+
+- **Profile.** `"mcp": ["ccf", "k8s-ops"]` holds server names (`ccf` is allowed and means the
+  in-image server, which is always there). No profile grants anything yet: Tomas decides grants.
+- **Settings compile.** Each granted server becomes `{"type":"http","url":"<mcp route>/<name>"}`
+  in managed-mcp.json, with no header and no credential, and is added to `allowedMcpServers`.
+  A grant with no mcp route is a compile error.
+- **ccsbx-root.** The mcp route is the model route's origin plus `/mcp` when `docker_doors` has
+  an `mcp=` door. That door also requires `ccsbx-mcp` in `docker_audiences`, or the config is
+  refused. At start, every granted server must be in `mcp_registry` (default
+  `/etc/ccsbx/mcp`), or the start is refused.
+- **fwd.** A default rule for door `mcp` allows exactly one path segment. The deny segments
+  (`decide`, `admin`, `keys`, …) can never be routed, and fwd's built-in rules apply only to
+  doors the session has.
+- **Endpoint.** `--listen` (an IP literal, not a wildcard), `--keyring` or `--machines-dir`,
+  `--aud ccsbx-mcp`, `--state`, `--owner-listen` for hostd's revoke, and `--recheck` (5 s).
+  A pass for another audience, a bad proof, or a revoked, superseded or expired generation gets
+  401. A refused session never reaches the decider or a server.
+
+**What the install needs** (the sitting's business, not done here):
+`mcp-install.sh --fenced`, then `docker_doors += mcp=http://<gw>:8083` and
+`docker_audiences += ccsbx-mcp` in ccsbx-root.toml, the signer's `--audiences += ccsbx-mcp`,
+and hostd's `revoke_doors += http://127.0.0.1:8093`.
+
+## Rule twins (step 8)
+
+| Rule | Allow twin | Block twin |
+|---|---|---|
+| `mcp-tool-listed` | a granted server's tools are listed through the real fwd; no pass or proof reaches the server | a non-granted server, an upstream auth challenge |
+| `mcp-call-logged` | the call is decided under the pass's sid/gen/profile (the body's claims are ignored) and logged without values | no log line → no call; denied, parser-differential and charset tricks never reach the server |
+| `mcp-server-outside-profile` | as above | a registered but non-granted server, a profile with no grants, no pass, a model-audience pass; ccsbx-root refuses an unregistered grant |
+| `mcp-revoked-session-cut` | a live generation's call runs | a revoke cuts an open SSE stream (`cut-revoked` line) and the next request is 401 |
 
 ## Vendor keys, shape A (step 5)
 
@@ -163,6 +210,9 @@ POST /v1/report   (after the reply, fire and forget, 1 s)
 | E17 | The endpoint holds url servers' keys under its own uid, re-read per request, as the model door does | One reader per key, with the same file checks as the model door (`model.ReadCredential`). A swap works without a restart |
 | E18 | Caller notifications never reach a shared child, and the bridge does the handshake itself (replayed after a restart) | Review of 6b1d786. `notifications/cancelled` let one caller cancel another's call. A restarted child was never initialized, and stdio SDKs refuse calls before the handshake |
 | E19 | A key is sent only over https, never plain http to loopback | Review of 424e1d8. Whoever binds the loopback port while the real server is down (an unfenced agent can) would get the next request with the key |
+| E20 | The grant check uses the profiles built into the endpoint's binary, keyed by the pass's signed `profile` claim | The pass proves the profile and the binary holds its content, which the agent can't edit, as `ccsbx-root` does. A profile change therefore means a rebuild of both, which keeps them in step |
+| E21 | The endpoint checks the grant, not only the managed settings | Managed settings decide what Claude Code loads. A process in the fence could still name any server in a URL to fwd, so the server checks too |
+| E22 | An `mcp` door requires `ccsbx-mcp` in `docker_audiences` (config error otherwise), but the default audiences are unchanged | Adding it by default would make every pass ask a signer whose installed `--audiences` lacks it, which would break every session at the sitting. It goes in on purpose, together with the door |
 | E9 | Ports: local 127.0.0.1:8094; fenced listener 8083 and owner (revoke) 127.0.0.1:8093 are reserved for step 7 | The doors use 8081/8091 (egress) and 8082/8092 (model) |
 
 ## Known limitations
@@ -182,7 +232,9 @@ POST /v1/report   (after the reply, fire and forget, 1 s)
 - Wrapped servers are shared: a stateful stdio server (one that keeps per-client state) sees all
   callers as one client. Our own servers (steps 3, 4) must be stateless per call.
 - A wrapped server name is at most 22 characters (`ccsbx-mcp-NAME` must fit a 32-character user name).
-- No per-session cut of open SSE streams yet. That comes with the session pass in step 7.
+- Only docker sessions get the mcp route. `k8s_doors` (pod sessions) has no mcp wiring yet.
+- The endpoint and ccsbx-root must be built from the same profiles. A profile changed in one
+  binary only makes the endpoint refuse (fail closed) or allow by the old list.
 - A wrapped or remote server that ignores `Mcp-Session-Id` scoping could mix sessions of
   different callers. Upstream sessions are not an auth boundary here: the principal is checked
   on every call.

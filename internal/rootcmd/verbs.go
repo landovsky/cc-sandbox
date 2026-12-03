@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/landovsky/cc-sandbox/internal/mcp"
+	"github.com/landovsky/cc-sandbox/internal/profile"
 	"io"
 	"os"
 	"path/filepath"
@@ -141,10 +142,8 @@ func (e *env) run(sid string, tty bool, stdout, stderr io.Writer) (int, error) {
 	}
 	// A granted MCP server must be registered at the endpoint: a managed server that can't be reached
 	// is a silent hole in what the session was approved to do (mcp-layer-path step 7).
-	for _, n := range p.MCPServers() {
-		if _, err := (mcp.Registry{Dir: e.cfg.MCPRegistry}).Get(n); err != nil {
-			return 0, refuse("profile %s grants MCP server %s, which the endpoint can't serve: %v", p.Name, n, err)
-		}
+	if err := checkMCPGrants(p, e.cfg.MCPRegistry, e.cfg.mcpURL()); err != nil {
+		return 0, refuse("%v", err)
 	}
 	// the image: a pinned digest, or a candidate digest of ours for an e2e-* profile. Never a tag,
 	// never the dev channel (that is direct mode only).
@@ -705,4 +704,20 @@ func (e *env) chown(path string, uid, gid int) error {
 		return e.d.Chown(path, uid, gid)
 	}
 	return os.Lchown(path, uid, gid)
+}
+
+// checkMCPGrants: every MCP server the profile grants must be registered at the endpoint, and there
+// must be an mcp door to reach it. A managed server that can't be reached is a silent hole in what the
+// session was approved to do (mcp-layer-path step 7).
+func checkMCPGrants(p *profile.Profile, registry, mcpURL string) error {
+	granted := p.MCPServers()
+	if len(granted) > 0 && mcpURL == "" {
+		return fmt.Errorf("profile %s grants MCP servers %v but docker_doors has no mcp door", p.Name, granted)
+	}
+	for _, n := range granted {
+		if _, err := (mcp.Registry{Dir: registry}).Get(n); err != nil {
+			return fmt.Errorf("profile %s grants MCP server %s, which the endpoint can't serve: %v", p.Name, n, err)
+		}
+	}
+	return nil
 }

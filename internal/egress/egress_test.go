@@ -93,7 +93,7 @@ func newRig(t *testing.T) *rig {
 	t.Cleanup(func() { r.echo.Close() })
 	r.door = &Door{
 		V:       v,
-		Policy:  &Policy{Deny: DefaultDeny, NodeAddrs: func() ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("198.51.99.7")}, nil }},
+		Policy:  &Policy{Deny: DefaultDeny, NodeNets: func() ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix("198.51.99.0/28")}, nil }},
 		Log:     &Logger{W: []io.Writer{r.logs}},
 		Recheck: 20 * time.Millisecond,
 		Resolve: func(_ context.Context, h string) ([]netip.Addr, error) {
@@ -241,6 +241,9 @@ func TestWebfetchPrivateRefused(t *testing.T) {
 		{"6to4 of a private", "sixto4.example:443", []string{"2002:a00:1::1"}},
 		{"NAT64 of a private", "nat64.example:443", []string{"64:ff9b::a00:1"}},
 		{"the node's own address", "self.example:443", []string{"198.51.99.7"}},
+		{"a neighbour on the node's own network", "nas.example:443", []string{"198.51.99.9"}},
+		{"IPv4-translated IPv6 (RFC 2765)", "siit.example:443", []string{"::ffff:0:a00:1"}},
+		{"IPv6 outside global unicast", "odd6.example:443", []string{"5f00::1"}},
 		{"one private among public (rebinding)", "mixed.example:443", []string{"93.184.215.14", "10.0.0.5"}},
 	}
 	for _, tc := range cases {
@@ -289,7 +292,7 @@ func TestRebindingCannotSwapTheAddressAfterTheCheck(t *testing.T) {
 
 // The real dialer's last look: even if a bug handed it a private address, the connect is refused.
 func TestDialControlRefusesWhatThePolicyRefuses(t *testing.T) {
-	p := &Policy{NodeAddrs: func() ([]netip.Addr, error) { return nil, nil }}
+	p := &Policy{NodeNets: func() ([]netip.Prefix, error) { return nil, nil }}
 	for _, a := range []string{"10.0.0.1:443", "127.0.0.1:443", "[fe80::1]:443", "100.64.0.1:443", "93.184.215.14:80"} {
 		if p.DialControl("tcp4", a, nil) == nil {
 			t.Errorf("DialControl let %s through", a)
@@ -307,7 +310,7 @@ func TestDialControlRefusesWhatThePolicyRefuses(t *testing.T) {
 
 // A door that can't list its own addresses can't promise the node is excluded: it refuses (inv 17).
 func TestUnknownNodeAddressesFailClosed(t *testing.T) {
-	p := &Policy{NodeAddrs: func() ([]netip.Addr, error) { return nil, errors.New("netlink down") }}
+	p := &Policy{NodeNets: func() ([]netip.Prefix, error) { return nil, errors.New("netlink down") }}
 	if p.CheckAddrs([]netip.Addr{publicIP}) == nil {
 		t.Fatal("allowed without knowing the node's addresses")
 	}
@@ -468,5 +471,63 @@ func TestTunnelCap(t *testing.T) {
 	defer c.Close()
 	if code, _, _ := r.connect("example.com:443", "example.com:443", r.tok); code != http.StatusServiceUnavailable {
 		t.Fatalf("over the cap: got %d, want 503", code)
+	}
+}
+
+// Review M2: a restart or deploy (SIGTERM -> Shutdown) must not leave a tunnel with an "open" line
+// and no byte count. Shutdown cuts it and its closing line carries the bytes; new CONNECTs are refused.
+func TestShutdownWritesEveryClosingLine(t *testing.T) {
+	r := newRig(t)
+	code, c, br := r.connect("example.com:443", "example.com:443", r.tok)
+	if code != 200 {
+		t.Fatalf("got %d", code)
+	}
+	defer c.Close()
+	c.Write([]byte("abc"))
+	io.ReadFull(br, make([]byte, 8))
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := r.door.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rec := r.waitRecord("cut-shutdown")
+	if rec.Up == nil || *rec.Up != 3 || rec.Down == nil || *rec.Down != 8 || rec.SID != "sWEB" {
+		t.Fatalf("closing line after shutdown lacks bytes: %+v", rec)
+	}
+	if code, _, _ := r.connect("example.com:443", "example.com:443", r.tok); code != http.StatusServiceUnavailable {
+		t.Fatalf("CONNECT during shutdown: %d, want 503", code)
+	}
+}
+
+// Review M2: a kill -9 can't run Shutdown, so an open tunnel logs its bytes so far as it goes.
+func TestOpenTunnelLogsProgress(t *testing.T) {
+	r := newRig(t)
+	r.door.Progress = 20 * time.Millisecond
+	code, c, br := r.connect("example.com:443", "example.com:443", r.tok)
+	if code != 200 {
+		t.Fatalf("got %d", code)
+	}
+	defer c.Close()
+	c.Write([]byte("abcd"))
+	io.ReadFull(br, make([]byte, 9))
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, rec := range r.records() {
+			if rec.Result == "progress" && rec.Up != nil && *rec.Up == 4 && rec.Down != nil && *rec.Down == 9 {
+				return
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("no progress line with bytes:\n%s", r.logs.String())
+}
+
+// Review S4: fields from an unauthenticated request are bounded, so refusals can't fill the disk.
+func TestRefusalLogLinesAreBounded(t *testing.T) {
+	r := newRig(t)
+	long := strings.Repeat("a", 4000) + ".example:443"
+	r.connect(long, long, "")
+	if rec := r.waitRecord("refused-auth"); len(rec.Host) > 300 {
+		t.Fatalf("unauthenticated host logged at %d bytes", len(rec.Host))
 	}
 }

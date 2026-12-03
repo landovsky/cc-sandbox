@@ -13,7 +13,10 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"os/signal"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/landovsky/cc-sandbox/internal/door"
@@ -34,7 +37,7 @@ refuses the deny list, resolves the name ONCE and refuses unless every address i
 CGNAT/tailnet 100.64/10, loopback, link-local, ULA, the node's own addresses, --deny-cidr), then dials
 the checked address and copies bytes raw. It injects nothing. Every CONNECT is logged as a JSON line
 with sid, gen, host, ip, result, and bytes up/down when it ends; if the opening line can't be written,
-the CONNECT is refused. A revoked, superseded or expired token is refused, and also cuts open tunnels.
+the CONNECT is refused; open tunnels log "progress" lines. A revoked, superseded or expired token is refused, and also cuts open tunnels.
 
 Flags: (each also CCSBX_EGRESS_<NAME>, e.g. CCSBX_EGRESS_LISTEN)
   --listen IP:PORT     session listener, an IP literal (not 0.0.0.0 or ::). On hp: the ccsbx-doors
@@ -47,15 +50,22 @@ Flags: (each also CCSBX_EGRESS_<NAME>, e.g. CCSBX_EGRESS_LISTEN)
   --aud NAME           audience the token must list                            (default ccsbx-egress)
   --state FILE         max_gen and revocations; the door refuses to start if it can't keep them
                        (default $XDG_STATE_HOME/ccsbx/<aud>-<port>.json; dir 0700, file 0600)
-  --owner-listen ADDR  loopback host:port serving POST /_ccsbx/revoke for hostd. Default: off
+  --owner-listen ADDR  loopback host:port serving POST /_ccsbx/revoke for hostd (hostd's revoke_doors must
+                       list it, or a dead generation's tunnels last until its token expires). Bound
+                       at start: a taken port stops the door. Default: off, with a warning
+                       (the installer sets 127.0.0.1:8091)
   --log FILE           append the JSON lines here too (created 0600; a group/other-readable file is
-                       refused). Lines always go to stderr (journald)            (default: stderr only)
+                       refused). Lines always go to stderr too, so journald readers (adm,
+                       systemd-journal) see hosts and sids                       (default: stderr only)
   --deny-file FILE     host deny list, one name per line, '#' comments; a name matches itself and its
-                       subdomains. REPLACES the built-in list (gists, paste sites, URL shorteners)
+                       subdomains. REPLACES the built-in list (gists, paste sites, URL shorteners).
+                       Best effort, not a control: an IP literal or a CDN-fronted name gets past it
   --deny-cidr LIST     extra blocks to refuse, comma-separated (e.g. 203.0.113.0/24,2001:db8::/32)
   --recheck D          how often an open tunnel re-checks its token            (default 5s)
   --dial-timeout D     resolve + connect limit                                 (default 10s)
   --max-tunnels N      open tunnels at once; past it a CONNECT gets 503        (default 256)
+  --progress D         an open tunnel logs a "progress" line with its bytes this often, so a crash
+                       loses at most this much of the count; SIGTERM writes every closing line (default 60s)
   --print-deny         print the deny list in force and exit (starts nothing)
   --check HOST         say whether HOST:443 would be allowed (resolves it; connects to nothing) and exit
   --help               this text (starts nothing)
@@ -78,21 +88,30 @@ func envOr(name, def string) string {
 	return def
 }
 
+// envErr collects CCSBX_EGRESS_* values that don't parse; Main refuses to start on any, so a typo
+// (RECHECK=30 without a unit) can't silently become the default.
+var envErr []string
+
 func envDur(name string, def time.Duration) time.Duration {
 	if v := os.Getenv("CCSBX_EGRESS_" + name); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			return d
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			envErr = append(envErr, "CCSBX_EGRESS_"+name+"="+v)
+			return def
 		}
+		return d
 	}
 	return def
 }
 
 func envInt(name string, def int) int {
-	var n int
 	if v := os.Getenv("CCSBX_EGRESS_" + name); v != "" {
-		if _, err := fmt.Sscanf(v, "%d", &n); err == nil {
-			return n
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			envErr = append(envErr, "CCSBX_EGRESS_"+name+"="+v)
+			return def
 		}
+		return n
 	}
 	return def
 }
@@ -105,6 +124,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 			return 0
 		}
 	}
+	envErr = nil
 	fs := flag.NewFlagSet("egress", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	listen := fs.String("listen", envOr("LISTEN", ""), "")
@@ -121,9 +141,14 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	recheck := fs.Duration("recheck", envDur("RECHECK", 5*time.Second), "")
 	dialTimeout := fs.Duration("dial-timeout", envDur("DIAL_TIMEOUT", 10*time.Second), "")
 	maxTunnels := fs.Int("max-tunnels", envInt("MAX_TUNNELS", 256), "")
+	progress := fs.Duration("progress", envDur("PROGRESS", 60*time.Second), "")
 	printDeny := fs.Bool("print-deny", false, "")
 	check := fs.String("check", "", "")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if len(envErr) > 0 {
+		fmt.Fprintln(stderr, "egress: unparsable environment:", strings.Join(envErr, " "))
 		return 2
 	}
 	if fs.NArg() > 0 {
@@ -160,12 +185,16 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return checkOne(pol, *check, stdout)
 	}
 
-	if *recheck <= 0 || *dialTimeout <= 0 || *maxTunnels <= 0 {
-		fmt.Fprintln(stderr, "egress: --recheck, --dial-timeout and --max-tunnels must be positive")
+	if *recheck <= 0 || *dialTimeout <= 0 || *maxTunnels <= 0 || *progress <= 0 {
+		fmt.Fprintln(stderr, "egress: --recheck, --dial-timeout, --max-tunnels and --progress must be positive")
 		return 2
 	}
 	if err := checkListen(*listen); err != nil {
 		fmt.Fprintln(stderr, "egress:", err)
+		return 2
+	}
+	if oh, _, err := net.SplitHostPort(*ownerListen); *ownerListen != "" && (err != nil || !door.IsLoopback(oh)) {
+		fmt.Fprintln(stderr, "egress: --owner-listen must be a loopback host:port, got", *ownerListen)
 		return 2
 	}
 	if (*keyring == "") == (*machinesDir == "") {
@@ -192,25 +221,40 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		defer f.Close()
 		lg.W = append(lg.W, f)
 	}
-	if *ownerListen != "" {
-		oh, _, err := net.SplitHostPort(*ownerListen)
-		if err != nil || !door.IsLoopback(oh) {
-			fmt.Fprintln(stderr, "egress: --owner-listen must be a loopback host:port, got", *ownerListen)
-			return 2
-		}
-		go func() {
-			o := &http.Server{Addr: *ownerListen, Handler: v.RevokeHandler(nil), ReadHeaderTimeout: 10 * time.Second}
-			if err := o.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				logf("egress: owner listener: %v", err)
-			}
-		}()
+	if *ownerListen == "" {
+		logf("egress: WARNING no --owner-listen: hostd can't revoke tokens here; a dead generation's tunnels last until its token expires")
+	} else if err := door.ServeOwner(*ownerListen, v.RevokeHandler(nil), logf); err != nil {
+		fmt.Fprintln(stderr, "egress:", err)
+		return 2
 	}
-	d := &Door{V: v, Policy: pol, Log: lg, Recheck: *recheck, DialTimeout: *dialTimeout, MaxTunnels: *maxTunnels}
-	srv := &http.Server{Addr: *listen, Handler: d, ReadHeaderTimeout: 10 * time.Second}
-	logf("egress: web route on %s (aud %s, %d deny names, port 443 only)", *listen, *aud, len(pol.Deny))
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	d := &Door{V: v, Policy: pol, Log: lg, Recheck: *recheck, DialTimeout: *dialTimeout, MaxTunnels: *maxTunnels, Progress: *progress}
+	ln, err := net.Listen("tcp", *listen)
+	if err != nil {
 		fmt.Fprintln(stderr, "egress:", err)
 		return 1
+	}
+	// IdleTimeout closes keep-alive connections a refused client leaves open (hijacked tunnels are
+	// outside the server and end by splice, Shutdown or the token).
+	srv := &http.Server{Handler: d, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
+	ctx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stopSig()
+	served := make(chan error, 1)
+	logf("egress: web route on %s (aud %s, %d deny names, port 443 only)", *listen, *aud, len(pol.Deny))
+	go func() { served <- srv.Serve(ln) }()
+	select {
+	case err := <-served:
+		fmt.Fprintln(stderr, "egress:", err)
+		return 1
+	case <-ctx.Done():
+	}
+	// SIGTERM (systemctl stop/restart): stop taking CONNECTs, cut open tunnels, and write each one's
+	// closing line with its bytes before exiting.
+	logf("egress: shutting down; cutting open tunnels")
+	sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	srv.Shutdown(sctx)
+	if err := d.Shutdown(sctx); err != nil {
+		logf("egress: shutdown: some tunnels did not log their close: %v", err)
 	}
 	return 0
 }

@@ -5,10 +5,14 @@ package egress
 
 import (
 	"bytes"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/landovsky/cc-sandbox/internal/token"
 )
 
 func run(args ...string) (int, string, string) {
@@ -93,5 +97,33 @@ func TestCheckSaysWhyWithoutConnecting(t *testing.T) {
 	}
 	if code, out, _ := run("--check", "93.184.215.14:22"); code != 1 || !strings.Contains(out, "443") {
 		t.Fatalf("%d %q", code, out)
+	}
+}
+
+// Review M1: a door that can't hear revocations would honour a dead generation until expiry, so a
+// taken or non-loopback owner port stops it at start instead of being logged and ignored.
+func TestOwnerListenerMustBind(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	d := t.TempDir()
+	kr := filepath.Join(d, "keyring")
+	k, _ := token.LoadOrCreateKeyFile(filepath.Join(d, "dev.key"))
+	os.WriteFile(kr, []byte(k.KeyringLine([]string{"tomas"}, []string{"hp-ubuntu"})+"\n"), 0o600)
+	for i, ol := range []string{ln.Addr().String(), "10.0.0.1:8091"} {
+		code, _, e := run("--listen", "127.0.0.1:0", "--keyring", kr, "--state", filepath.Join(d, fmt.Sprint(i, ".json")), "--owner-listen", ol)
+		if code != 2 || !strings.Contains(e, "owner") {
+			t.Errorf("owner-listen %s: exit %d %q", ol, code, e)
+		}
+	}
+}
+
+// Review S7: a typo in an environment tunable stops the door instead of silently becoming the default.
+func TestUnparsableEnvironmentStopsTheDoor(t *testing.T) {
+	t.Setenv("CCSBX_EGRESS_RECHECK", "30")
+	if code, _, e := run("--print-deny"); code != 2 || !strings.Contains(e, "CCSBX_EGRESS_RECHECK") {
+		t.Fatalf("exit %d %q", code, e)
 	}
 }

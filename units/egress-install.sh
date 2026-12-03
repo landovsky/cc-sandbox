@@ -8,21 +8,26 @@
 #   --apply          run them (as root; NOT before gate M)
 #   --port N         door port on the ccsbx-doors gateway             (default 8081; CCSBX_EGRESS_PORT)
 #   --network NAME   the --internal docker network fwd reaches doors on (default ccsbx-doors)
+#   --owner-port N   loopback port for hostd's revoke (POST /_ccsbx/revoke) (default 8091; CCSBX_EGRESS_OWNER_PORT)
 #   --keyring FILE   public keyring the door trusts (copied to /etc/ccsbx/egress.keyring, 0640 root:ccsbx-egress)
 #   --machines-dir DIR  the trusted-key list instead (plan M9); give one of the two
 #   --help           this text (runs nothing)
 # Steps: the ccsbx-egress system user (no shell, no home) · /etc/ccsbx/egress.env with CCSBX_EGRESS_LISTEN=<gw>:<port>,
 # state /var/lib/ccsbx-egress (0700), log /var/log/ccsbx-egress/egress.log (0600) · the unit
 # units/systemd/ccsbx-egress.service · `ufw allow in on <bridge> to <gw> port <port> proto tcp`, the only inbound
-# path to the door. After it: `ccsbx egress --check example.com` and the root config line docker_doors egress=http://<gw>:<port>.
+# path to the door. After it: `ccsbx egress --check example.com`, the root config line docker_doors egress=http://<gw>:<port>,
+# and hostd's revoke_doors must list http://127.0.0.1:<owner-port> (without it a dead generation's tunnels live to token expiry).
+# Gate M probe first: the bridge must carry the gateway IP (`ip -4 addr show dev <bridge>`); if Docker gives an --internal
+# network none, run the door as a container on the network instead (docker_doors egress=http://<container>:8081).
 set -eu
-case "${1:-}" in -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; esac
-APPLY=0 PORT="${CCSBX_EGRESS_PORT:-8081}" NET=ccsbx-doors KEYRING="" MDIR=""
+case "${1:-}" in -h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; esac
+APPLY=0 PORT="${CCSBX_EGRESS_PORT:-8081}" OWNER_PORT="${CCSBX_EGRESS_OWNER_PORT:-8091}" NET=ccsbx-doors KEYRING="" MDIR=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --apply) APPLY=1;;
     --port) PORT="$2"; shift;;
     --network) NET="$2"; shift;;
+    --owner-port) OWNER_PORT="$2"; shift;;
     --keyring) KEYRING="$2"; shift;;
     --machines-dir) MDIR="$2"; shift;;
     *) echo "egress-install: unknown argument $1 (see --help)" >&2; exit 2;;
@@ -37,7 +42,8 @@ case "$PORT" in ''|*[!0-9]*) echo "egress-install: --port must be a number" >&2;
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 # The door listens on the network's gateway IP and nowhere else; the ufw rule names the bridge interface.
-GW=$(docker network inspect "$NET" -f '{{range .IPAM.Config}}{{.Gateway}}{{end}}' 2>/dev/null || true)
+# First IPv4 gateway only (a dual-stack network has an IPv6 one too).
+GW=$(docker network inspect "$NET" -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' 2>/dev/null | tr ' ' '\n' | grep -m1 '^[0-9.]*$' || true)
 NID=$(docker network inspect "$NET" -f '{{.Id}}' 2>/dev/null || true)
 BR=$(docker network inspect "$NET" -f '{{index .Options "com.docker.network.bridge.name"}}' 2>/dev/null || true)
 [ -n "$BR" ] && [ "$BR" != "<no value>" ] || BR="br-$(printf %s "$NID" | cut -c1-12)"
@@ -51,6 +57,7 @@ run() { if [ "$APPLY" = 1 ]; then "$@"; else printf '%s\n' "$*"; fi; }
 if [ -n "$KEYRING" ]; then KEYLINE="CCSBX_EGRESS_KEYRING=/etc/ccsbx/egress.keyring"; else KEYLINE="CCSBX_EGRESS_MACHINES_DIR=$MDIR"; fi
 ENV="CCSBX_EGRESS_LISTEN=$GW:$PORT
 $KEYLINE
+CCSBX_EGRESS_OWNER_LISTEN=127.0.0.1:$OWNER_PORT
 CCSBX_EGRESS_STATE=/var/lib/ccsbx-egress/state.json
 CCSBX_EGRESS_LOG=/var/log/ccsbx-egress/egress.log"
 

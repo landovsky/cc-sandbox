@@ -111,17 +111,10 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	}
 	logf := func(f string, a ...any) { fmt.Fprintf(stderr, f+"\n", a...) }
 	if *ownerListen != "" {
-		oh, _, err := net.SplitHostPort(*ownerListen)
-		if err != nil || !door.IsLoopback(oh) {
-			fmt.Fprintln(stderr, "stub: --owner-listen must be a loopback host:port, got", *ownerListen)
+		if err := door.ServeOwner(*ownerListen, v.RevokeHandler(nil), logf); err != nil {
+			fmt.Fprintln(stderr, "stub:", err)
 			return 2
 		}
-		go func() {
-			o := &http.Server{Addr: *ownerListen, Handler: v.RevokeHandler(nil), ReadHeaderTimeout: 10 * time.Second}
-			if err := o.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				logf("stub: owner listener: %v", err)
-			}
-		}()
 	}
 	srv := &http.Server{Addr: *listen, Handler: Gate(v, Handler(), logf), ReadHeaderTimeout: 10 * time.Second}
 	logf("stub: serving e2e scripts on %s", *listen)

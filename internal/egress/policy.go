@@ -71,6 +71,9 @@ var forbidden = mustPrefixes(
 	"ff00::/8",       // multicast
 )
 
+// global6 is IPv6 global unicast; nothing outside it is a public web host.
+var global6 = netip.MustParsePrefix("2000::/3")
+
 func mustPrefixes(ss ...string) []netip.Prefix {
 	out := make([]netip.Prefix, len(ss))
 	for i, s := range ss {
@@ -85,9 +88,11 @@ type Policy struct {
 	Deny []string
 	// DenyNets are extra blocks refused on top of the built-in ones (--deny-cidr).
 	DenyNets []netip.Prefix
-	// NodeAddrs returns the node's own addresses (default: every interface address). An error
-	// refuses the CONNECT: a door that can't tell its own addresses must not guess (inv 17).
-	NodeAddrs func() ([]netip.Addr, error)
+	// NodeNets returns the node's own interface networks (default: every interface address with its
+	// on-link prefix). An address in any of them is refused: the node itself, and its LAN neighbours
+	// even when the LAN prefix is a public one (an ISP IPv6 /64). An error refuses the CONNECT: a door
+	// that can't tell its own networks must not guess (inv 17).
+	NodeNets func() ([]netip.Prefix, error)
 }
 
 // Refusal is a policy "no". Why is the log's result field.
@@ -140,7 +145,7 @@ func (p *Policy) CheckAddrs(addrs []netip.Addr) error {
 	if len(addrs) == 0 {
 		return refuse("refused-resolve", "no address")
 	}
-	nodes, err := p.nodeAddrs()
+	nodes, err := p.nodeNets()
 	if err != nil {
 		return refuse("refused-node-addrs", "cannot list the node's own addresses: %v", err)
 	}
@@ -152,13 +157,16 @@ func (p *Policy) CheckAddrs(addrs []netip.Addr) error {
 	return nil
 }
 
-func (p *Policy) checkAddr(a netip.Addr, nodes []netip.Addr) error {
+func (p *Policy) checkAddr(a netip.Addr, nodes []netip.Prefix) error {
 	a = a.WithZone("").Unmap()
 	if !a.IsValid() {
 		return refuse("refused-private", "invalid address")
 	}
 	if !a.IsGlobalUnicast() || a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() {
 		return refuse("refused-private", "%s is not a public address", a)
+	}
+	if a.Is6() && !global6.Contains(a) { // RFC 2765/6052-style and other odd spellings live outside 2000::/3
+		return refuse("refused-private", "%s is outside IPv6 global unicast 2000::/3", a)
 	}
 	for _, n := range forbidden {
 		if n.Contains(a) {
@@ -171,32 +179,43 @@ func (p *Policy) checkAddr(a netip.Addr, nodes []netip.Addr) error {
 		}
 	}
 	for _, n := range nodes {
-		if n.WithZone("").Unmap() == a {
-			return refuse("refused-private", "%s is this node's own address", a)
+		if n.Contains(a) {
+			return refuse("refused-private", "%s is on this node's own network %s", a, n)
 		}
 	}
 	return nil
 }
 
-func (p *Policy) nodeAddrs() ([]netip.Addr, error) {
-	if p.NodeAddrs != nil {
-		return p.NodeAddrs()
+func (p *Policy) nodeNets() ([]netip.Prefix, error) {
+	if p.NodeNets != nil {
+		return p.NodeNets()
 	}
-	return InterfaceAddrs()
+	return InterfaceNets()
 }
 
-// InterfaceAddrs lists every address on this node's interfaces.
-func InterfaceAddrs() ([]netip.Addr, error) {
+// InterfaceNets lists this node's interface networks (address + on-link prefix, masked).
+func InterfaceNets() ([]netip.Prefix, error) {
 	as, err := net.InterfaceAddrs()
 	if err != nil {
 		return nil, err
 	}
-	var out []netip.Addr
+	var out []netip.Prefix
 	for _, a := range as {
-		if n, ok := a.(*net.IPNet); ok {
-			if x, ok := netip.AddrFromSlice(n.IP); ok {
-				out = append(out, x.Unmap())
-			}
+		n, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		x, ok := netip.AddrFromSlice(n.IP)
+		if !ok {
+			continue
+		}
+		x = x.Unmap()
+		ones, _ := n.Mask.Size()
+		if x.Is4() && ones > 32 {
+			ones -= 96
+		}
+		if pf, err := x.Prefix(ones); err == nil {
+			out = append(out, pf, netip.PrefixFrom(x, x.BitLen()))
 		}
 	}
 	return out, nil

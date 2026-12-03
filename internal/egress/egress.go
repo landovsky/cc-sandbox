@@ -57,9 +57,62 @@ type Door struct {
 	DialTimeout time.Duration
 	// MaxTunnels caps open tunnels; past it a CONNECT gets 503 (default 256).
 	MaxTunnels int
-	Now        func() time.Time
+	// Progress is how often an open tunnel logs a "progress" line with its bytes so far, so a crash
+	// or kill -9 loses at most this much of the byte count (default 60s).
+	Progress time.Duration
+	Now      func() time.Time
 
-	open atomic.Int64
+	open    atomic.Int64
+	tunMu   sync.Mutex
+	tunnels map[chan struct{}]struct{} // open tunnels; Shutdown closes each
+	tunWG   sync.WaitGroup
+	closing bool
+}
+
+// Shutdown cuts every open tunnel ("cut-shutdown") and waits until each has written its closing
+// line with bytes, or until ctx ends. New tunnels are refused from the first call on. It exists so a
+// restart or a deploy (SIGTERM) doesn't leave tunnels with an "open" line and no byte count.
+func (d *Door) Shutdown(ctx context.Context) error {
+	d.tunMu.Lock()
+	d.closing = true
+	for ch := range d.tunnels {
+		close(ch)
+	}
+	d.tunnels = nil
+	d.tunMu.Unlock()
+	done := make(chan struct{})
+	go func() { d.tunWG.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// register adds a tunnel; false means the door is shutting down.
+func (d *Door) register() (chan struct{}, bool) {
+	d.tunMu.Lock()
+	defer d.tunMu.Unlock()
+	if d.closing {
+		return nil, false
+	}
+	if d.tunnels == nil {
+		d.tunnels = map[chan struct{}]struct{}{}
+	}
+	ch := make(chan struct{})
+	d.tunnels[ch] = struct{}{}
+	d.tunWG.Add(1)
+	return ch, true
+}
+
+func (d *Door) unregister(ch chan struct{}) {
+	d.tunMu.Lock()
+	if _, ok := d.tunnels[ch]; ok {
+		delete(d.tunnels, ch)
+	}
+	d.tunMu.Unlock()
+	d.tunWG.Done()
 }
 
 func (d *Door) now() time.Time {
@@ -143,7 +196,7 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	start := d.now()
-	rec := Record{Egress: "connect", Host: r.RequestURI}
+	rec := Record{Egress: "connect", Host: trunc(r.RequestURI)} // unauthenticated so far: bounded
 	fail := func(code int, result, why string) {
 		rec.Result, rec.Why, rec.TS = result, why, d.now().UTC().Format(time.RFC3339Nano)
 		if err := d.Log.Write(rec); err != nil && code < 500 {
@@ -157,7 +210,7 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c, err := d.V.Verify(tok, r.Header.Get(token.ProofHeader), http.MethodConnect, r.RequestURI, nil, start)
 	if err != nil {
 		if uc, e := token.UnverifiedClaims(tok); e == nil {
-			rec.UnverifiedSub = uc.Sub
+			rec.UnverifiedSub = trunc(uc.Sub)
 		}
 		fail(http.StatusUnauthorized, "refused-auth", err.Error())
 		return
@@ -219,37 +272,66 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 4. No log line, no tunnel.
+	// 4. No log line, no tunnel. From the "open" line on, every path writes a closing line.
+	stop, ok := d.register()
+	if !ok {
+		up.Close()
+		fail(http.StatusServiceUnavailable, "refused-shutdown", "the door is shutting down")
+		return
+	}
+	defer d.unregister(stop)
 	rec.Result, rec.TS = "open", d.now().UTC().Format(time.RFC3339Nano)
 	if err := d.Log.Write(rec); err != nil {
 		up.Close()
 		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 		return
 	}
+	var upN, downN atomic.Int64
+	end := func(result, why string) {
+		u, dn, dur := upN.Load(), downN.Load(), d.now().Sub(start).Milliseconds()
+		rec.Result, rec.Why, rec.Up, rec.Down, rec.DurMS = result, why, &u, &dn, &dur
+		rec.TS = d.now().UTC().Format(time.RFC3339Nano)
+		d.Log.Write(rec) // Logger writes to every sink even if one fails (stderr/journald stays)
+	}
 	hj, ok := w.(http.Hijacker)
 	if !ok {
 		up.Close()
-		fail(http.StatusInternalServerError, "refused-internal", "cannot hijack")
+		end("cut-internal", "cannot hijack")
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 	}
 	down, dbuf, err := hj.Hijack()
 	if err != nil {
 		up.Close()
+		end("cut-internal", "hijack: "+err.Error())
 		return
 	}
 	if _, err := down.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); err != nil {
 		up.Close()
 		down.Close()
+		end("cut-client-gone", "writing 200: "+err.Error())
 		return
 	}
-	upN, downN, cut := d.splice(c, down, dbuf.Reader, up)
-	dur := d.now().Sub(start).Milliseconds()
-	rec.Result, rec.Why, rec.Up, rec.Down, rec.DurMS = "closed", "", &upN, &downN, &dur
-	if cut != "" {
-		rec.Result = "cut-" + cut
+	progress := func() {
+		u, dn, dur := upN.Load(), downN.Load(), d.now().Sub(start).Milliseconds()
+		p := rec
+		p.Result, p.Up, p.Down, p.DurMS, p.TS = "progress", &u, &dn, &dur, d.now().UTC().Format(time.RFC3339Nano)
+		d.Log.Write(p)
 	}
-	rec.TS = d.now().UTC().Format(time.RFC3339Nano)
-	d.Log.Write(rec) // the tunnel is over; a failed write here has nothing left to refuse
+	cut := d.splice(c, down, dbuf.Reader, up, &upN, &downN, stop, progress)
+	if cut != "" {
+		end("cut-"+cut, "")
+	} else {
+		end("closed", "")
+	}
+}
+
+// trunc bounds a field taken from an unauthenticated request, so refused CONNECTs can't fill the log.
+func trunc(s string) string {
+	if len(s) > 255 {
+		return s[:255] + "…"
+	}
+	return s
 }
 
 func (d *Door) dialTimeout() time.Duration {
@@ -295,27 +377,52 @@ func (d *Door) recheck() time.Duration {
 	return 5 * time.Second
 }
 
-// splice copies both ways until either side ends or the token stops being live, then closes both.
-// It returns the bytes fence→host (up), host→fence (down) and why it cut the tunnel ("" = ended).
-func (d *Door) splice(c *token.Claims, down net.Conn, dr *bufio.Reader, up net.Conn) (upN, downN int64, cut string) {
+func (d *Door) progress() time.Duration {
+	if d.Progress > 0 {
+		return d.Progress
+	}
+	return 60 * time.Second
+}
+
+// counter counts bytes as they pass, so the count is known while the tunnel is still open.
+type counter struct {
+	w io.Writer
+	n *atomic.Int64
+}
+
+func (c counter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n.Add(int64(n))
+	return n, err
+}
+
+// splice copies both ways until either side ends, the token stops being live, or stop is closed
+// (Shutdown), then closes both. Bytes fence→host go to upN, host→fence to downN, live. It calls
+// progress every Progress interval and returns why it cut the tunnel ("" = it ended by itself).
+func (d *Door) splice(c *token.Claims, down net.Conn, dr *bufio.Reader, up net.Conn, upN, downN *atomic.Int64, stop <-chan struct{}, progress func()) string {
 	var once sync.Once
 	done := make(chan struct{})
-	var why atomic.Value
-	why.Store("")
+	why := ""
 	closeBoth := func(reason string) {
-		once.Do(func() { why.Store(reason); down.Close(); up.Close(); close(done) })
+		once.Do(func() { why = reason; down.Close(); up.Close(); close(done) })
 	}
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); upN, _ = io.Copy(up, dr); closeBoth("") }()
-	go func() { defer wg.Done(); downN, _ = io.Copy(down, up); closeBoth("") }()
+	go func() { defer wg.Done(); io.Copy(counter{up, upN}, dr); closeBoth("") }()
+	go func() { defer wg.Done(); io.Copy(counter{down, downN}, up); closeBoth("") }()
 	t := time.NewTicker(d.recheck())
 	defer t.Stop()
+	pt := time.NewTicker(d.progress())
+	defer pt.Stop()
 	for {
 		select {
 		case <-done:
 			wg.Wait()
-			return upN, downN, why.Load().(string)
+			return why
+		case <-stop:
+			closeBoth("shutdown")
+		case <-pt.C:
+			progress()
 		case <-t.C:
 			if !d.V.Live(c, d.now()) {
 				closeBoth("token-not-live")

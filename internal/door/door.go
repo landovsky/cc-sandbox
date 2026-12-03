@@ -6,7 +6,9 @@ package door
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -75,4 +77,26 @@ func Persist(v *token.Verifier, state, aud, listen string) error {
 func IsLoopback(h string) bool {
 	ip := net.ParseIP(strings.Trim(h, "[]"))
 	return ip != nil && ip.IsLoopback()
+}
+
+// ServeOwner binds the owner listener (POST /_ccsbx/revoke for hostd) on a loopback address and
+// serves it in the background. It binds BEFORE returning, so a taken port or a bad address stops
+// the door at start: a door that can't hear revocations would keep honouring a dead generation's
+// token until it expires (inv 9, fail closed).
+func ServeOwner(addr string, h http.Handler, logf func(string, ...any)) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || !IsLoopback(host) {
+		return fmt.Errorf("--owner-listen must be a loopback host:port, got %q", addr)
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("owner listener: %w", err)
+	}
+	go func() {
+		o := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
+		if err := o.Serve(ln); err != nil && err != http.ErrServerClosed && logf != nil {
+			logf("owner listener stopped: %v", err)
+		}
+	}()
+	return nil
 }

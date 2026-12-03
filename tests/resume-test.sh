@@ -26,7 +26,7 @@ sid=$(spec rid-g1-$$ null | "${A[0]}" start "${A[@]:1}" --launcher none --spec -
 [ -e "$STATE/s/$sid/g1/CLOSED" ] || fail "g1 outbox not closed"
 rep=$(spec rid-g2-$$ "{\"sid\":\"$sid\"}" | "$BIN" start "${A[@]:1}" --launcher none --spec - --json) || fail "resume start: $rep"
 echo "$rep" | python3 -c "import sys,json;d=json.load(sys.stdin);assert d['sid']=='$sid' and d['gen']==2, d" || fail "reply is not $sid gen 2: $rep"
-out=$("$BIN" run "${A[@]:1}" --sid "$sid" --gen 2 --image "$IMG" -- sh -c 'cat $HOME/.claude/projects/p/t.jsonl; echo claude-dir=$(ls -A $HOME/.claude | tr -d "\n"); test -e $HOME/.bashrc && echo bashrc-present; echo out-entries=$(ls -A /run/ccsbx/out | wc -l); cat /run/ccsbx/in/session.json' 2>/dev/null) || fail "run g2"
+out=$("$BIN" run "${A[@]:1}" --sid "$sid" --gen 2 --image "$IMG" -- sh -c 'cat $HOME/.claude/projects/p/t.jsonl; echo claude-dir=$(ls -A $HOME/.claude | tr -d "\n"); test -e $HOME/.bashrc && echo bashrc-present; echo out-entries=$(find /run/ccsbx/out -mindepth 1 ! \( -path /run/ccsbx/out/requests -type d -empty \) | wc -l); cat /run/ccsbx/in/session.json' 2>/dev/null) || fail "run g2"
 if [ "$MODE" != block ]; then
 echo "$out" | grep -qx old-transcript || fail "g2 does not see g1's transcript: $out"
 fi

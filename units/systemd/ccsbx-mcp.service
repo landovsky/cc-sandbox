@@ -1,0 +1,53 @@
+# ccsbx-mcp.service (docs/mcp-layer-path.md step 1). The MCP endpoint: one address on hp for every MCP server,
+# a policy check on every tools/call, one log line per call.
+# Why: a host service on hp under its own uid (the doors' pattern, decision 2bv6), so tool credentials live
+# with a uid no agent runs as, and every call is decided and logged in one place (irreversibles (a), (d)).
+# Installed by units/mcp-install.sh (dry run by default); tunables live in /etc/ccsbx/mcp.env as
+# CCSBX_MCP_* (see `ccsbx mcp --help`), so changing one never means editing this file.
+[Unit]
+Description=ccsbx MCP endpoint (proxy to registered MCP servers, policy check per tools/call, logged)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ccsbx-mcp
+Group=ccsbx-mcp
+EnvironmentFile=/etc/ccsbx/mcp.env
+ExecStart=/usr/local/bin/ccsbx mcp serve
+Restart=on-failure
+RestartSec=2
+StateDirectory=ccsbx-mcp
+StateDirectoryMode=0700
+LogsDirectory=ccsbx-mcp
+LogsDirectoryMode=0700
+# hardening: it needs the network, the registry (read only), the policy socket, its state and log dirs
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+LimitCORE=0
+LimitNOFILE=4096
+# /proc/net/tcp must stay readable: the log's caller uid comes from it (ProtectProc hides processes, not it)
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

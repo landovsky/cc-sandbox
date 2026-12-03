@@ -22,7 +22,7 @@ Written by cc-sandbox:#45xw on 2026-12-03 from main `a3f6961` (9b checked at `e2
 |---|---|---|
 | Gate M step 9b (#2dcd, root timers) | **merged** (`e241b5c`), just before this list | Phase 2 follows gate-m.md step 9b as it is on main. Check: `grep -n '^#* *9b' docs/gate-m.md` prints the heading. |
 | C25 run block (#2ttf) | **written** (Phase 8): installed mode, a real agent, no docker for you; never run yet | Phase 8 runs only if 55b2 is yes (F2 #6q45 is merged). A9 (manager reply) needs Phase 7f–7h (F5 #22rq, merged: hostd on the hub). |
-| Dotfiles `n1-c`, `n1-f`, `n1-g-cc` (#2xq4) | merged onto dotfiles main in branch `n1-deploy-5xs3` (`53dd26f`, pushed), **not** in dotfiles main | Phase 7: you fast-forward main to it and deploy, with the dev manager reading along. |
+| Dotfiles `n1-c`, `n1-f`, `n1-g-cc` (#2xq4) | merged onto dotfiles main in branch `n1-deploy-5xs3` (`837ac79`, pushed), **not** in dotfiles main | Phase 7: you fast-forward main to it and deploy, with the dev manager reading along. |
 | FD5 Ruby image (#5s5a), FD2 model door (#4fgv), FD3 | **merged** to local main | they get into the install by building from main. The new fence image exists only after you push (Phase 0). |
 | New image digests | **not built**: local main is 12 commits ahead of `origin/main` | They are the FILL-AFTER-PUSH slot in Phase 4. |
 
@@ -265,7 +265,7 @@ Checkpoint: registered with a green hand run, OR not registered and the table se
 
 ## 7. The dotfiles deploy (#2xq4), with the dev manager · ~30 min
 
-Your decision on 2026-12-03 was: deploy `n1-c`, `n1-f` and `n1-g-cc` at one gate right after Gate M, with you present and the rollback ready. They are merged onto dotfiles main in one branch, **`n1-deploy-5xs3` at `53dd26f`** (pushed; not in dotfiles main). It holds `n1-c` (which contains `n1-g-cc` and N2-F's chain up to `faacfd0`), `n1-f` (its 15 commits are byte-for-byte copies already inside `n1-c`, so that merge changes no file), and two small fixes: `SB_DOCKER`, so the hub build can run with `sudo docker` now that you are out of the docker group, and a test that loaded cc-tree without its library path. Suites on the merge: see 7a.
+Your decision on 2026-12-03 was: deploy `n1-c`, `n1-f` and `n1-g-cc` at one gate right after Gate M, with you present and the rollback ready. They are merged onto dotfiles main in one branch, **`n1-deploy-5xs3` at `837ac79`** (pushed; not in dotfiles main). It holds `n1-c` (which contains `n1-g-cc` and N2-F's chain up to `faacfd0`), `n1-f` (its 15 commits are byte-for-byte copies already inside `n1-c`, so that merge changes no file), and three fixes: `SB_DOCKER`, so the hub build can run with `sudo docker` now that you are out of the docker group; a test that loaded cc-tree without its library path; and the fence gate now refuses a node whose tree file doesn't parse, instead of starting it unfenced (`837ac79`, one review round). Suites on the merge: see 7a.
 
 **You type every line below.** The runbook's deny list keeps builders off live services (§9, §10), so the dev manager reads the output with you and does not run it. All of it runs on hp, as you, in `~/.dotfiles` unless a line says otherwise. Three things change: `~/.dotfiles` main moves to the branch (cc-tree, cc-pick, cc-tree-web, ccmsg/ccq are live from that checkout), cc-tree-web restarts, and the hub moves from the docker container to the native release under your user unit (B9). The bus is down for about a minute while the hub moves (the release built in 16 s on hp in a dry rehearsal). Running Claude sessions keep working, only messages sent in that minute fail.
 
@@ -279,9 +279,9 @@ comm -12 <(git status --porcelain | cut -c4- | sort) <(git diff --name-only main
 git tag -f pre-n1-deploy main
 ```
 
-Expect: main is `6c19381` (or newer), the branch is `53dd26f`, then `FF-OK`, then **no** line from `comm` (other sessions' uncommitted files in `~/.dotfiles` are fine, as long as none of them is a file the deploy changes). No `FF-OK`: main moved overnight, so stop and ask the dev manager to merge main into the branch and re-run the suites. A `comm` line: stop, that file belongs to a live session, so ask the dev manager.
+Expect: main is `6c19381` (or newer), the branch is `837ac79`, then `FF-OK`, then **no** line from `comm` (other sessions' uncommitted files in `~/.dotfiles` are fine, as long as none of them is a file the deploy changes). No `FF-OK`: main moved overnight, so stop and ask the dev manager to merge main into the branch and re-run the suites. A `comm` line: stop, that file belongs to a live session, so ask the dev manager.
 
-Suites on the merge (3 Dec evening, `make standalone` incl. the Elixir hub tests: **all steps passed**). Five cc-tree suites are red, and they are the same five that are red on dotfiles main today: `artifacts-who`, `closedms`, `create`, `longtext`, `words`. They are on the known-red list and are not caused by the merge. Two ccf suites, `ccf-hook` and `ccf-cctask`, are red on one check each, "host hooks/settings byte-identical to the P0 tag". Main changed those files after 19 Nov, and the merge changes no `claude/` file compared with main, so the thing the check protects still holds. A real native hub build was rehearsed on a spare port (127.0.0.1:4991): built in 16 s, `/health` ok, `/v1/nodes` 401. It was removed afterwards.
+Suites on the merge (3 Dec evening, re-run on `837ac79`; `make standalone` incl. the Elixir hub tests: **all steps passed**). Five cc-tree suites are red, and they are the same five that are red on dotfiles main today: `artifacts-who`, `closedms`, `create`, `longtext`, `words`. They are on the known-red list and are not caused by the merge. Two ccf suites, `ccf-hook` and `ccf-cctask`, are red on one check each, "host hooks/settings byte-identical to the P0 tag". Main changed those files after 19 Nov, and the merge changes no `claude/` file compared with main, so the thing the check protects still holds. A real native hub build was rehearsed on a spare port (127.0.0.1:4991): built in 16 s, `/health` ok, `/v1/nodes` 401. It was removed afterwards.
 
 **7b. cc-tree and cc-tree-web**
 
@@ -296,7 +296,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: evil.example' http://127.0.0.
 grep -c '^class Daemons' ~/.dotfiles/bin/cc-tree-web
 ```
 
-Expect: `Fast-forward`, the push succeeds, `git log` shows `53dd26f`, `active`, then
+Expect: `Fast-forward`, the push succeeds, `git log` shows `837ac79`, `active`, then
 
 ```
 hp-ubuntu hp-ubuntu  (this machine)
@@ -319,7 +319,7 @@ sudo docker update --restart=no session-bus && sudo docker stop session-bus
 SB_DOCKER="sudo docker" session-bus/bin/sb-deploy-hub --host local native-deploy
 ```
 
-Expect: `404` (today's hub has no `/v1/nodes`). The dry run's first line says `ref=main (53dd26f)` and `port=4011 bind=100.101.219.96`. The deploy ends with `==> 6. wait for http://100.101.219.96:4011/health  ok`. The order matters: `native-deploy` refuses while anything else holds :4011, and `--restart=no` keeps the container from coming back at the next reboot and taking the port. If the deploy says `FAILED`, go to the hub rollback below.
+Expect: `404` (today's hub has no `/v1/nodes`). The dry run's first line says `ref=main (837ac79)` and `port=4011 bind=100.101.219.96`. The deploy ends with `==> 6. wait for http://100.101.219.96:4011/health  ok`. The order matters: `native-deploy` refuses while anything else holds :4011, and `--restart=no` keeps the container from coming back at the next reboot and taking the port. If the deploy says `FAILED`, go to the hub rollback below.
 
 **7d. The claims file, and the check that the hub is native and yours.** Do not read or print `hub.env`: it holds the hub secret.
 
@@ -331,7 +331,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://100.101.219.96:4011/v1/nodes
 ss -ltnpH 'sport = :4011'
 ```
 
-Expect: `unit session-bus-hub.service: active`, `current : releases/<time>-53dd26f/rel`, `previous: (none)`, `health  : {"ok":true,"role":"hub+spoke"}`. Then **`401`**: the new hub, whose `/v1/nodes` asks for credentials. Then exactly one line, ending in `users:(("beam.smp",pid=…))`: your process. A line without `users:` is a root process, so the container is still there. The hub creates the claims directory itself at the first claim.
+Expect: `unit session-bus-hub.service: active`, `current : releases/<time>-837ac79/rel`, `previous: (none)`, `health  : {"ok":true,"role":"hub+spoke"}`. Then **`401`**: the new hub, whose `/v1/nodes` asks for credentials. Then exactly one line, ending in `users:(("beam.smp",pid=…))`: your process. A line without `users:` is a root process, so the container is still there. The hub creates the claims directory itself at the first claim.
 
 **7e. The hp hooks' copy of sb-hook.** hp's Claude hooks run `~/sb-m2/bin/sb-hook.sh`, not the one in `~/.dotfiles`, and the native deploy does not touch `~/sb-m2`:
 
@@ -399,7 +399,7 @@ Expect `HOOK-OK`.
   Expect `404` after ~30 s (the container runs `mix deps.get` first). Then re-run 7g without `--hub-url`, or leave the install as it is. Without `--hub-url` hostd is off the hub, and `/etc/ccsbx/hostd-hub.token` stays unused until the next `--hub-url` install. To end it for good: `DELETE /v1/principals/spoke:hp-ubuntu/ccsbx` at the hub.
 - **cc-tree / cc-tree-web / ccmsg** (puts back only the files the deploy changed, and leaves other sessions' work alone):
   ```
-  cd ~/.dotfiles && P=$(git diff --name-only pre-n1-deploy 53dd26f)
+  cd ~/.dotfiles && P=$(git diff --name-only pre-n1-deploy 837ac79)
   git restore --source=pre-n1-deploy --staged --worktree -- $P
   git commit -m "roll back n1-deploy-5xs3 to pre-n1-deploy (#2xq4)" -- $P && git push origin main
   systemctl --user restart cc-tree-web; cc-tree machines

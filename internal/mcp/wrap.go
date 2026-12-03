@@ -63,15 +63,24 @@ type Bridge struct {
 	Stderr      io.Writer
 
 	mu      sync.Mutex
-	stdin   io.WriteCloser
-	gen     int // child generation; pending calls belong to one
+	gen     int
+	cur     *child        // the running child; nil between children
+	up      chan struct{} // closed when cur is ready (initialized, if a handshake is known)
 	next    int64
-	pending map[int64]chan []byte
-	initRes json.RawMessage // the first initialize's result
-	inited  bool            // notifications/initialized was sent to this child
-	initMu  sync.Mutex
-	up      chan struct{} // closed when a child is running
+	initReq json.RawMessage // params of the first initialize, replayed to every new child
+	initRes json.RawMessage // the current child's initialize result
+	initMu  sync.Mutex      // one initialize at a time
 	dropped int64
+}
+
+// child is one generation of the stdio process. Only its writer goroutine touches stdin, so no lock
+// is ever held across I/O (a child blocked writing a big reply can't stall the bridge).
+type child struct {
+	gen     int
+	writes  chan []byte
+	done    chan struct{}
+	ready   bool                  // guarded by Bridge.mu
+	pending map[int64]chan []byte // guarded by Bridge.mu
 }
 
 func (b *Bridge) logf(f string, a ...any) {
@@ -125,34 +134,75 @@ func (b *Bridge) runOnce(ctx context.Context) error {
 	}
 	b.mu.Lock()
 	b.gen++
-	gen := b.gen
-	b.stdin, b.pending, b.initRes, b.inited = in, map[int64]chan []byte{}, nil, false
+	c := &child{gen: b.gen, writes: make(chan []byte, 64), done: make(chan struct{}), pending: map[int64]chan []byte{}}
+	b.cur, b.initRes = c, nil
 	if b.up == nil {
 		b.up = make(chan struct{})
 	}
-	close(b.up)
+	replay := b.initReq
 	b.mu.Unlock()
 
-	b.readLoop(out, gen)
-	werr := cmd.Wait()
+	go func() { // the only writer of stdin
+		for {
+			select {
+			case m := <-c.writes:
+				if _, err := in.Write(m); err != nil {
+					return
+				}
+			case <-c.done:
+				return
+			}
+		}
+	}()
+	readDone := make(chan struct{})
+	go func() { b.readLoop(out, c); close(readDone) }()
 
-	b.mu.Lock()
-	for id, ch := range b.pending {
-		close(ch)
-		delete(b.pending, id)
+	// A restarted child gets the first caller's handshake again: callers that already initialized
+	// won't send it, and a stdio server may refuse calls before it.
+	ready := true
+	if replay != nil {
+		hctx, cancel := context.WithTimeout(ctx, b.CallTimeout)
+		res, err := b.handshake(hctx, c, replay)
+		cancel()
+		if err != nil {
+			b.logf("mcp wrap: replayed initialize failed (%v); stopping this child", err)
+			syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+			ready = false
+		} else {
+			b.mu.Lock()
+			b.initRes = res
+			b.mu.Unlock()
+		}
 	}
-	b.stdin = nil
-	b.up = make(chan struct{})
+	if ready {
+		b.mu.Lock()
+		c.ready = true
+		close(b.up)
+		b.mu.Unlock()
+	}
+
+	<-readDone
+	werr := cmd.Wait()
+	close(c.done)
+	b.mu.Lock()
+	for id, ch := range c.pending {
+		close(ch)
+		delete(c.pending, id)
+	}
+	if !c.ready {
+		close(b.up) // release waiters; they find no child and wait on the next one
+	}
+	b.cur, b.up = nil, make(chan struct{})
 	b.mu.Unlock()
 	return werr
 }
 
-func (b *Bridge) readLoop(out io.Reader, gen int) {
+func (b *Bridge) readLoop(out io.Reader, c *child) {
 	r := bufio.NewReaderSize(out, 64<<10)
 	for {
 		line, err := readLine(r)
 		if len(bytes.TrimSpace(line)) > 0 {
-			b.fromChild(line, gen)
+			b.fromChild(line, c)
 		}
 		if err != nil {
 			return
@@ -184,7 +234,7 @@ func readLine(r *bufio.Reader) ([]byte, error) {
 }
 
 // fromChild routes one message from the child.
-func (b *Bridge) fromChild(line []byte, gen int) {
+func (b *Bridge) fromChild(line []byte, c *child) {
 	top, err := objectKeys(line, "jsonrpc", "method", "id", "params", "result", "error")
 	if err != nil {
 		b.logf("mcp wrap: child sent a non-object line (%d bytes); dropped", len(line))
@@ -193,8 +243,11 @@ func (b *Bridge) fromChild(line []byte, gen int) {
 	_, hasMethod := top["method"]
 	rawID, hasID := top["id"]
 	switch {
-	case hasMethod && hasID: // a request from the child: nobody to ask, so refuse it
-		b.toChild(gen, rpcError(rawID, -32601, "the ccsbx MCP endpoint has no client to ask"))
+	case hasMethod && hasID: // a request from the child: nobody to ask, so refuse it (never blocks)
+		select {
+		case c.writes <- append(rpcError(rawID, -32601, "the ccsbx MCP endpoint has no client to ask"), '\n'):
+		default:
+		}
 	case hasMethod: // a notification
 		b.mu.Lock()
 		b.dropped++
@@ -205,11 +258,8 @@ func (b *Bridge) fromChild(line []byte, gen int) {
 			return
 		}
 		b.mu.Lock()
-		ch, ok := b.pending[id]
-		ok = ok && b.gen == gen
-		if ok {
-			delete(b.pending, id)
-		}
+		ch, ok := c.pending[id]
+		delete(c.pending, id)
 		b.mu.Unlock()
 		if ok {
 			ch <- line // buffered (1), never blocks
@@ -217,61 +267,65 @@ func (b *Bridge) fromChild(line []byte, gen int) {
 	}
 }
 
-func (b *Bridge) toChild(gen int, msg []byte) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.stdin == nil || b.gen != gen {
-		return errors.New("child not running")
+// send queues one message for c's stdin.
+func send(ctx context.Context, c *child, msg []byte) error {
+	select {
+	case c.writes <- append(append([]byte(nil), msg...), '\n'):
+		return nil
+	case <-c.done:
+		return errors.New("the wrapped server exited")
+	case <-ctx.Done():
+		return errors.New("the wrapped server did not take the call in time")
 	}
-	_, err := b.stdin.Write(append(append([]byte(nil), msg...), '\n'))
-	return err
 }
 
-// waitUp waits for a running child and returns its generation.
-func (b *Bridge) waitUp(ctx context.Context) (int, error) {
+// waitUp waits for a ready child.
+func (b *Bridge) waitUp(ctx context.Context) (*child, error) {
 	for {
 		b.mu.Lock()
 		if b.up == nil {
 			b.up = make(chan struct{})
 		}
-		up, gen, running := b.up, b.gen, b.stdin != nil
+		up, c := b.up, b.cur
 		b.mu.Unlock()
-		if running {
-			return gen, nil
+		if c != nil && func() bool { b.mu.Lock(); defer b.mu.Unlock(); return c.ready }() {
+			return c, nil
 		}
 		select {
 		case <-ctx.Done():
-			return 0, errors.New("the wrapped server is not running")
+			return nil, errors.New("the wrapped server is not running")
 		case <-up:
 		}
 	}
 }
 
-// call sends one request (id renumbered) and returns the child's response with the caller's id.
-func (b *Bridge) call(ctx context.Context, top map[string]json.RawMessage) ([]byte, error) {
+// callOn sends one request to c with a fresh internal id and returns the child's response with the
+// caller's id put back.
+func (b *Bridge) callOn(ctx context.Context, c *child, top map[string]json.RawMessage) ([]byte, error) {
 	callerID := top["id"]
-	ctx, cancel := context.WithTimeout(ctx, b.CallTimeout)
-	defer cancel()
-	gen, err := b.waitUp(ctx)
-	if err != nil {
-		return nil, err
-	}
 	ch := make(chan []byte, 1)
 	b.mu.Lock()
-	b.next++
-	id := b.next
-	if b.gen != gen {
+	if b.cur != c {
 		b.mu.Unlock()
 		return nil, errors.New("the wrapped server restarted")
 	}
-	b.pending[id] = ch
+	b.next++
+	id := b.next
+	c.pending[id] = ch
 	b.mu.Unlock()
-	top["id"] = json.RawMessage(strconv.FormatInt(id, 10))
-	msg, err := json.Marshal(top)
+	forget := func() { b.mu.Lock(); delete(c.pending, id); b.mu.Unlock() }
+	out := map[string]json.RawMessage{}
+	for k, v := range top {
+		out[k] = v
+	}
+	out["id"] = json.RawMessage(strconv.FormatInt(id, 10))
+	msg, err := json.Marshal(out)
 	if err != nil {
+		forget()
 		return nil, err
 	}
-	if err := b.toChild(gen, msg); err != nil {
+	if err := send(ctx, c, msg); err != nil {
+		forget()
 		return nil, err
 	}
 	select {
@@ -283,14 +337,43 @@ func (b *Bridge) call(ctx context.Context, top map[string]json.RawMessage) ([]by
 		if err != nil {
 			return nil, err
 		}
+		if callerID == nil {
+			callerID = json.RawMessage("null")
+		}
 		resp["id"] = callerID
 		return json.Marshal(resp)
 	case <-ctx.Done():
-		b.mu.Lock()
-		delete(b.pending, id)
-		b.mu.Unlock()
+		forget()
 		return nil, errors.New("the wrapped server did not answer in time")
 	}
+}
+
+// call sends one request (id renumbered) to the ready child.
+func (b *Bridge) call(ctx context.Context, top map[string]json.RawMessage) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.CallTimeout)
+	defer cancel()
+	c, err := b.waitUp(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return b.callOn(ctx, c, top)
+}
+
+// handshake sends initialize with params, then notifications/initialized, and returns the result.
+func (b *Bridge) handshake(ctx context.Context, c *child, params json.RawMessage) (json.RawMessage, error) {
+	out, err := b.callOn(ctx, c, map[string]json.RawMessage{"jsonrpc": json.RawMessage(`"2.0"`), "id": json.RawMessage(`0`),
+		"method": json.RawMessage(`"initialize"`), "params": params})
+	if err != nil {
+		return nil, err
+	}
+	resp, err := objectKeys(out)
+	if err != nil || resp["result"] == nil {
+		return nil, errors.New("initialize was refused")
+	}
+	if err := send(ctx, c, []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)); err != nil {
+		return nil, err
+	}
+	return resp["result"], nil
 }
 
 // ServeHTTP is the streamable-HTTP side: POST /mcp only (no server-initiated stream: GET is 405).
@@ -315,29 +398,11 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	top, _ := objectKeys(body)
-	_, hasMethod := top["method"]
-	switch {
-	case !hasMethod: // a response to a request we already answered ourselves
-		w.WriteHeader(http.StatusAccepted)
-		return
-	case len(msg.ID) == 0: // a notification
-		if msg.Method == "notifications/initialized" {
-			b.mu.Lock()
-			first := !b.inited
-			b.inited = true
-			gen := b.gen
-			b.mu.Unlock()
-			if !first {
-				w.WriteHeader(http.StatusAccepted)
-				return
-			}
-			b.toChild(gen, compact(body))
-		} else {
-			b.mu.Lock()
-			gen := b.gen
-			b.mu.Unlock()
-			b.toChild(gen, compact(body))
-		}
+	if _, hasMethod := top["method"]; !hasMethod || len(msg.ID) == 0 {
+		// Responses (to requests we answered ourselves) and every caller notification stop here. One
+		// child serves all callers: notifications/cancelled carries a request id of the child's
+		// numbering and would let one caller cancel another's call, and notifications/initialized is
+		// the bridge's own to send (handshake).
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
@@ -355,26 +420,36 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Write(out)
 }
 
-// initialize sends the first initialize to the child and answers later ones from its result.
+// initialize hands the first initialize to the child (with notifications/initialized after it) and
+// answers later ones from its result. The protocol version is the first caller's.
 func (b *Bridge) initialize(ctx context.Context, top map[string]json.RawMessage) ([]byte, error) {
 	b.initMu.Lock()
 	defer b.initMu.Unlock()
-	b.mu.Lock()
-	cached := b.initRes
-	b.mu.Unlock()
-	if cached != nil {
-		return json.Marshal(map[string]json.RawMessage{"jsonrpc": json.RawMessage(`"2.0"`), "id": top["id"], "result": cached})
-	}
-	out, err := b.call(ctx, top)
+	ctx, cancel := context.WithTimeout(ctx, b.CallTimeout)
+	defer cancel()
+	c, err := b.waitUp(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if resp, err := objectKeys(out); err == nil && resp["result"] != nil {
+	b.mu.Lock()
+	cached, same := b.initRes, b.cur == c
+	b.mu.Unlock()
+	if cached == nil || !same {
+		params := top["params"]
+		if params == nil {
+			params = json.RawMessage("{}")
+		}
+		if cached, err = b.handshake(ctx, c, params); err != nil {
+			return nil, err
+		}
 		b.mu.Lock()
-		b.initRes = resp["result"]
+		if b.initReq == nil {
+			b.initReq = params
+		}
+		b.initRes = cached
 		b.mu.Unlock()
 	}
-	return out, nil
+	return json.Marshal(map[string]json.RawMessage{"jsonrpc": json.RawMessage(`"2.0"`), "id": top["id"], "result": cached})
 }
 
 func compact(b []byte) []byte {
@@ -482,7 +557,10 @@ func wrap(args []string, stderr io.Writer) int {
 		return 1
 	}
 	// 0666: the directory decides nothing; SO_PEERCRED does (peerGate).
-	os.Chmod(*sock, 0o666)
+	if err := os.Chmod(*sock, 0o666); err != nil {
+		fmt.Fprintln(stderr, "mcp wrap:", err)
+		return 1
+	}
 	b := &Bridge{Cmd: srv.Run, Env: childEnv(*path, *home, srv.KeyEnv, key), CallTimeout: *timeout, Logf: logf, Stderr: stderr}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()

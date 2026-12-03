@@ -180,7 +180,8 @@ outbox-per-gen/block)
   fence "$sid" true && fail "the same generation ran twice, sharing its outbox"
   [ "$(cat "$STATE/s/$sid/g1/out/events.jsonl")" = secret ] || fail "g1's outbox was disturbed by the refused rerun"
   sid2=$(new_session ob2) || fail "start 2"
-  seen=$(fence "$sid2" sh -c 'ls -A /run/ccsbx/out | wc -l; ls /run/ccsbx; find / -xdev -name events.jsonl 2>/dev/null | grep -v "^/run/ccsbx/out" | wc -l') || fail "run 2"
+  # out/requests is made empty at start (c2f04a1: the git shim never creates it); anything else is carried over
+  seen=$(fence "$sid2" sh -c 'find /run/ccsbx/out -mindepth 1 ! \( -path /run/ccsbx/out/requests -type d -empty \) | wc -l; ls /run/ccsbx; find / -xdev -name events.jsonl 2>/dev/null | grep -v "^/run/ccsbx/out" | wc -l') || fail "run 2"
   echo "$seen" | head -1 | grep -qx 0 || fail "a new session's out/ is not empty: $seen"
   echo "$seen" | tail -1 | grep -qx 0 || fail "another outbox is visible in the fence: $seen"
   ok "per-generation outbox, rerun refused, new session starts empty";;

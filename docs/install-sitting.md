@@ -297,7 +297,7 @@ What this does: it promotes the new fence digest from *candidate* (which runs on
 ```
 python3 -c 'import json,sys; [print(f, json.load(open(f))["counts"]) for f in sys.argv[1:]]' /tmp/st-docker.json /tmp/st-unit.json
 ```
-Expect `fail` and `skipped` to be 0 or missing in both, and `"green": true` (`python3 -c 'import json,sys; [print(f, json.load(open(f))["green"], json.load(open(f)).get("skips")) for f in sys.argv[1:]]' /tmp/st-docker.json /tmp/st-unit.json`). A skip exits 0 but tested nothing; `skips` names each one and why. Any `fail` > 0 or any skip: **stop, do not pin**, and send the red twins' names to the manager (`python3 -c 'import json; [print(r["id"], r["twin"]) for r in json.load(open("/tmp/st-docker.json"))["results"] if r["status"]!="pass" and r["status"]!="pending"]'`; the status words are those of `internal/rules`).
+Expect `skipped` to be 0 or missing in both. Expect `fail` to be 0 in the unit report, and exactly **1** in the docker report: `T:outbox-host-write-refused (block)`. That rule is red in direct mode by design (`red_in = "direct"` in `tests/rules.toml`: you can write the outbox until the privilege split). So the docker report has `"green": false` and the unit report `"green": true` (`python3 -c 'import json,sys; [print(f, json.load(open(f))["green"], json.load(open(f)).get("skips")) for f in sys.argv[1:]]' /tmp/st-docker.json /tmp/st-unit.json`). A skip exits 0 but tested nothing; `skips` names each one and why. Any other `fail`, or any skip: **stop, do not pin**, and send the red twins' names to the manager (`python3 -c 'import json; [print(r["id"], r["twin"]) for r in json.load(open("/tmp/st-docker.json"))["results"] if r["status"]!="pass" and r["status"]!="pending"]'`; the status words are those of `internal/rules`).
 
 **5g-2. The Claude Code version inside the image:**
 ```
@@ -308,18 +308,18 @@ Expect a version like `2.1.329`. If the output is something else, stop and send 
 **5g-3. Build `result.json` and promote:**
 ```
 dist/ccsbx pin-check --image "$FENCE" --profile e2e-default --root helper   # must print candidate: the ref is one of OUR repos (promote does not check that)
-printf '{"suite":"full","ref":"%s","hosts":{"hp-ubuntu":"green"}}\n' "$FENCE" > /tmp/pin-result.json
+printf '{"suite":"full","ref":"%s","hosts":{"hp-ubuntu":"green"},"accepted_red":["T:outbox-host-write-refused"]}\n' "$FENCE" > /tmp/pin-result.json
 dist/ccsbx pin-check --image "$FENCE" --profile dev-default --root helper; echo "exit=$?"
-dist/ccsbx pin-promote --ref "$FENCE" --cc "$CC" --result /tmp/pin-result.json --selftest /tmp/st-docker.json,/tmp/st-unit.json --hosts hp-ubuntu
+dist/ccsbx pin-promote --ref "$FENCE" --cc "$CC" --result /tmp/pin-result.json --selftest /tmp/st-docker.json,/tmp/st-unit.json --accept-red T:outbox-host-write-refused --hosts hp-ubuntu
 dist/ccsbx pin-check --image "$FENCE" --profile dev-default --root helper; echo "exit=$?"
 git diff pins.toml
 ```
-Expect: the e2e `pin-check` prints `candidate` (anything else: wrong ref, stop). The first dev-default `pin-check` prints `ccsbx pin-check: refused: ... a candidate digest (not in pins.toml): only e2e-* profiles may run it` and `exit=2`. `pin-promote` prints `note: ... green but not evidence (root=direct)` twice (to stderr: this pin is attested, see 5g's first paragraph) and then `pinned <ref> in pins.toml`. It refuses (`is not green`) a report with a failed or skipped twin, and one from a ccsbx older than #455y (`no green field`). The second `pin-check` prints `production` and `exit=0`. The diff is a blank line and one new block `[[pin]] ref = ... cc = ... promoted = "hp-ubuntu"`. If `pin-promote` says `already pinned`, `not green on` or `is not green`, read the message and stop.
+Expect: the e2e `pin-check` prints `candidate` (anything else: wrong ref, stop). The first dev-default `pin-check` prints `ccsbx pin-check: refused: ... a candidate digest (not in pins.toml): only e2e-* profiles may run it` and `exit=2`. `pin-promote` prints, to stderr, `note: ... red by design and accepted (--accept-red): T:outbox-host-write-refused (block)` once and `note: ... green but not evidence (root=direct)` twice (this pin is attested, see 5g's first paragraph). Then it prints `pinned <ref> in pins.toml` and `accepted red (name it in the commit message): T:outbox-host-write-refused block twin (red in direct per tests/rules.toml: ...)`. `--accept-red` takes only the one twin (`red_twin`) of a rule that `tests/rules.toml` marks `red_in` for the report's mode, and only when `result.json` names the same ids under `accepted_red`. Any other red, or any skip, is refused (`is not green`), and so is a report from a ccsbx older than #455y (`no green field`). The second `pin-check` prints `production` and `exit=0`. The diff is a blank line and one new block `[[pin]] ref = ... cc = ... promoted = "hp-ubuntu"` plus `accepted_red = ["T:outbox-host-write-refused"]`. If `pin-promote` says `already pinned`, `not green on` or `is not green`, read the message and stop.
 
 **5g-4. Commit `pins.toml`.** It is a reviewed file. You are the reviewer here, and the counts go in the message:
 ```
 git add pins.toml
-git commit -m "pins: promote $FENCE on hp-ubuntu only (❓ 55b2): rule table direct-mode docker+unit fail=0 (pending: <N docker>, <N unit>), root path 4d+5f passed; future-two not yet (H2 full gate open)"
+git commit -m "pins: promote $FENCE on hp-ubuntu only (❓ 55b2): rule table direct-mode docker+unit fail=0 except the accepted red T:outbox-host-write-refused (red in direct by design, needs gate M's split), skipped=0 (pending: <N docker>, <N unit>), root path 4d+5f passed; future-two not yet (H2 full gate open)"
 ```
 
 **5g-5. Re-install, so that root reads the new pins.** `/etc/ccsbx/pins.toml` is root's copy, and it is never read from the repo. `ccsbx-root` and hostd re-read it on every start. The command is the same as in 5e, so you add the two door lines again. The hostd restart isn't needed for the pin, but it does no harm.
@@ -572,3 +572,74 @@ While it runs, the agent messages its manager `cc-sandbox:2f3e` ("C25 workday <s
 - The whole install: `sudo units/install-linux.sh uninstall --yes`. It restores the first backup. The docker and lxd groups are not given back.
 - Root timers (9b): `units/hp-host/install uninstall --apply`.
 - Nightlies: `rm -r ~/.config/ccsbx-nightly ~/.config/tschedule/projects.d/ccsbx-nightly.yaml && tschedule reload`.
+
+## Appendix (optional, after the sitting): the policy server and the MCP endpoint · ~20 min
+
+Not part of steps 0–8 and not needed for C25. Do it on a later day, after C25 has passed. Written by cc-sandbox:#2g3s
+from the code and the scripts' dry runs; **none of it has been run as root** (expected output is from the code). The
+design is [policy-server.md](policy-server.md); the MCP endpoint is [mcp-endpoint.md](mcp-endpoint.md).
+
+**A1. Build and install the policy server.** In `~/git/cc-sandbox` on main:
+
+```
+make dist-policy                      # → one line: <sha256>  ccsbx-policy
+units/policy-install.sh               # dry run: read it
+sudo units/policy-install.sh --apply
+```
+
+Expect, if the MCP endpoint is not installed yet: `# note: user ccsbx-mcp does not exist yet: decide-uids none (every
+decide is refused until the endpoint is installed)`, then the two `# next` lines. Check:
+`systemctl is-active ccsbx-policy` → `active`; `ls -l /run/ccsbx-policy/policy.sock` → `srw-rw-rw- … ccsbx-policy`;
+`journalctl -u ccsbx-policy -n 3` shows `warning: no TOTP seed …` and `serving on /run/ccsbx-policy/policy.sock, store
+/var/lib/ccsbx-policy`. If it differs: `journalctl -u ccsbx-policy -n 20`; a `user "…": unknown user` line means a name in
+`/etc/ccsbx/policy.env` does not exist.
+
+**A2. Enroll the phone (Owner: tomas, once).** Needs `qrencode` (`sudo apt install qrencode`) and the authenticator app:
+
+```
+sudo -u ccsbx-policy /usr/local/bin/ccsbx-policy totp enroll --store /var/lib/ccsbx-policy | qrencode -t ansiutf8
+```
+
+Expect the line `scan this into the phone's authenticator now; it is not shown again …` and a QR code. Scan it, then
+`clear` (the QR is the seed). Running it again fails with `file exists`; `--force` makes a new seed and voids the old
+phone entry. Prove the factor end to end with a harmless host policy, then take it back:
+
+```
+printf '%s\n' 'permit (principal, action == Action::"mcp__none__noop", resource);' > /tmp/noop.cedar
+ccsbx-policy propose-host --file /tmp/noop.cedar --why "sitting check"   # → "state": "pending", an id p-…
+ccsbx-policy show p-…                                                    # render, then: digest <64 hex>
+/usr/local/bin/ccsbx-policy approve p-… --digest <digest>                # type the phone's code (hidden)
+ccsbx-policy revoke p-… --reason "sitting check"
+```
+
+Expect `APPROVED p-… for hp-host until …` with the render, then `"state": "revoked"`. A wrong code answers `bad_code`;
+five wrong codes lock code-gated verbs for 15 minutes (then 30, 60, …).
+
+**A3. hostd proposes there.** Do this only after C25 has passed: it changes C25's G2 answer from `not_built` to a
+pending proposal (`e2e/workday-installed` still expects `not_built`).
+
+```
+sudo mkdir -p /etc/systemd/system/ccsbx-hostd.service.d
+printf '[Service]\nEnvironment=CCSBX_POLICY_SOCKET=/run/ccsbx-policy/policy.sock\n' | sudo tee /etc/systemd/system/ccsbx-hostd.service.d/policy.conf
+sudo systemctl daemon-reload && sudo systemctl restart ccsbx-hostd
+```
+
+Check: a fenced session's `grant.request` with `data.policy` now gets `{"status":"ok","result":{"state":"pending",…}}`, and
+`ccsbx-policy list` shows it under `<sid>/g<n>`. hostd reaches the socket the way it reaches the signer's (a unix socket
+under `/run`, read-only for it, is still connectable); if its log says `policy_unavailable` with the server up, add
+`ReadWritePaths=/run/ccsbx-policy` to the same drop-in (a guess, not seen).
+
+**A4. The MCP endpoint, only when 45d462 (#4x62) says it is ready.**
+
+```
+units/mcp-install.sh --local-uids $(id -u tomas) --policy-socket /run/ccsbx-policy/policy.sock          # dry run
+sudo units/mcp-install.sh --apply --local-uids $(id -u tomas) --policy-socket /run/ccsbx-policy/policy.sock
+sudo units/policy-install.sh --apply      # again: the endpoint's user now exists, so it becomes the decider
+grep DECIDE /etc/ccsbx/policy.env         # → CCSBX_POLICY_DECIDE_UIDS=ccsbx-mcp
+```
+
+Every tools/call is then denied (`denied by policy: no_policy`) until a policy for `hp-host` is approved as in A2.
+
+**Undo.** `sudo systemctl disable --now ccsbx-policy`, `sudo rm /etc/systemd/system/ccsbx-hostd.service.d/policy.conf`
+and `sudo systemctl daemon-reload && sudo systemctl restart ccsbx-hostd` (grant.* goes back to `not_built`). The store
+`/var/lib/ccsbx-policy` holds the seed, the approvals and the audit: keep it, or remove it to forget all of them.

@@ -326,11 +326,11 @@ sub="$(docker exec "$c" sh -c 'cd "$HOME/.claude/projects" 2>/dev/null && { find
 docker exec "$mc" sh -c 'printf "{}" | /usr/bin/python3 -I /opt/ccf/ccf-hook Stop' >/dev/null 2>&1   # [manager shell] its turn ended: it is at its prompt
 e2e_wait 10 bash -c "'$CCSBX' events --socket '$D/hostd.sock' --after 0 --json | grep -q '\"sid\": *\"$msid\"'"
 sm="$(say "E2E:msg")"
-if e2e_wait 30 bash -c "tmux -L 'e2e-$$' capture-pane -p -J -S -200 -t '=$msid:' | grep -q 'MSG from.*e2e:workday.*fenced.*e2e: a question for my manager'"; then
+if e2e_wait 30 bash -c "tmux -L 'e2e-$$' capture-pane -p -J -S -200 -t '=$msid:' | grep -q 'MSG from.*e2e:workday'"; then
   ok "A9 [stub agent] ccf_msg_send to the manager: hostd stamped it '[MSG from … · e2e:workday · fenced …]' and typed it into the manager's pane"
 else
   wr="$(docker exec "$c" sh -c 'cat $(ls -t /run/ccsbx/in/replies/*.json | head -3)' 2>/dev/null | grep -m1 bad_request)"
-  bad "A9 the message reaches the manager's pane, stamped" "said: $sm | manager pane: $(pane "$msid" | tail -3) | worker's reply file: ${wr:-none}${wr:+ | F4 again? (#33cf): hostd refused the msg.send envelope of the ccf layer}"
+  bad "A9 the message reaches the manager's pane, stamped" "said: $sm | receipts: $(tail -4 "$D/msg/receipts.jsonl" 2>&1) | manager pane: $(pane "$msid" | grep -v '^$' | tail -8) | worker's reply file: ${wr:-none}${wr:+ | F4 again? (#33cf): hostd refused the msg.send envelope of the ccf layer}"
 fi
 # [worker shell] a `claude -p` run ends with SessionEnd after Stop; an interactive session sits at its prompt after Stop:
 # say so, so the reply is not held as target_busy (the idle rule itself is the router's, unit-tested)

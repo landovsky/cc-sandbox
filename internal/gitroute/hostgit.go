@@ -49,10 +49,13 @@ type Runner struct {
 	Author, Email         string        // commit identity; default "ccsbx" / "ccsbx@localhost"
 	Path                  string        // PATH for git's own helpers, default /usr/bin:/bin
 	Timeout               time.Duration // per git process; default 60s (a FIFO or a huge file must not hang the host)
-	MaxFiles              int           // Commit refuses a worktree with more entries than this; default 200000
-	MaxFileBytes          int64         // ... or a file larger than this; default 256 MiB
-	empty                 string        // cached empty-tree id for this repo's object format
-	probed                bool          // GIT_ATTR_SOURCE was seen to work with this git binary
+	// Deadline, when set, also bounds every git process: none starts after it, a running one is killed
+	// at it. gitship sets it inside the freeze cap, so no git reads the worktree once the fence may run.
+	Deadline     time.Time
+	MaxFiles     int    // Commit refuses a worktree with more entries than this; default 200000
+	MaxFileBytes int64  // ... or a file larger than this; default 256 MiB
+	empty        string // cached empty-tree id for this repo's object format
+	probed       bool   // GIT_ATTR_SOURCE was seen to work with this git binary
 }
 
 // emptyTree is the empty tree of this repository's object format (SHA-1 or SHA-256), asked of git
@@ -276,10 +279,16 @@ var gpgPlaceholder = regexp.MustCompile(`%[-+ ]*G`)
 var gitVersionRe = regexp.MustCompile(`git version (\d+)\.(\d+)`)
 
 func (r *Runner) timeout() time.Duration {
+	t := 60 * time.Second
 	if r.Timeout > 0 {
-		return r.Timeout
+		t = r.Timeout
 	}
-	return 60 * time.Second
+	if !r.Deadline.IsZero() {
+		if left := time.Until(r.Deadline); left < t {
+			t = left
+		}
+	}
+	return t
 }
 
 func (r *Runner) git() string {
@@ -480,6 +489,9 @@ func (r *Runner) cmd(args ...string) (*exec.Cmd, error) {
 }
 
 func (r *Runner) build(ctx context.Context, args ...string) (*exec.Cmd, error) {
+	if !r.Deadline.IsZero() && !time.Now().Before(r.Deadline) {
+		return nil, fmt.Errorf("%w: past the deadline (the fence may be running again)", ErrRefused)
+	}
 	if err := r.checkRepo(); err != nil {
 		return nil, err
 	}

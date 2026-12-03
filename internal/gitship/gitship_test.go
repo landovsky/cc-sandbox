@@ -591,3 +591,19 @@ func TestOutboxToReplyThroughHostd(t *testing.T) {
 		t.Fatalf("reply: %s", b)
 	}
 }
+
+// context (review of the root verbs, M1): root's watchdog thaws the fence FreezeMax after the freeze,
+// so no git of the commit may run past that; a commit that cannot finish in time is refused, not
+// finished against a live fence.
+func TestNoGitRunsPastTheFreezeWindow(t *testing.T) {
+	f := setup(t)
+	f.reset(func(c *Config) { c.FreezeMax = time.Nanosecond })
+	before := git(t, f.wt, "rev-parse", "HEAD")
+	os.WriteFile(filepath.Join(f.wt, "a.txt"), []byte("x\n"), 0o644)
+	if r := f.do("c1", `{"type":"git.commit","message":"m"}`); code(r) != "commit_refused" {
+		t.Fatalf("want commit_refused: %+v", r)
+	}
+	if git(t, f.wt, "rev-parse", "HEAD") != before || f.frz.frozen {
+		t.Fatal("committed past the window, or left frozen")
+	}
+}

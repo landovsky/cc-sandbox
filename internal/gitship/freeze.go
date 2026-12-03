@@ -51,7 +51,8 @@ func ThawLive(f Freezer, recs []*start.Record, logf func(string, ...any)) {
 // and `thaw -- <sid>`. Root takes only the sid and derives the container from its own record of the
 // session's current generation; the gen hostd passes is not sent (it checked it against its record).
 type HelperFreezer struct {
-	Timeout time.Duration // default 30s (root's freeze waits for the pause and verifies it)
+	Timeout time.Duration // default 90s (root's freeze: three docker calls of up to 10s each, plus systemd-run)
+	Max     time.Duration // freeze --max: root's watchdog thaws after this (gitship's FreezeMax)
 }
 
 func (h HelperFreezer) call(verb, sid string) error {
@@ -60,11 +61,15 @@ func (h HelperFreezer) call(verb, sid string) error {
 	}
 	to := h.Timeout
 	if to == 0 {
-		to = 30 * time.Second
+		to = 90 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), to)
 	defer cancel()
-	c := exec.CommandContext(ctx, start.SudoBin, "-n", start.RootBin, verb, "--", sid)
+	args := []string{"-n", start.RootBin, verb}
+	if verb == "freeze" && h.Max > 0 {
+		args = append(args, "--max", h.Max.String())
+	}
+	c := exec.CommandContext(ctx, start.SudoBin, append(args, "--", sid)...)
 	c.WaitDelay = time.Second
 	c.Env = []string{"PATH=/usr/bin:/bin", "LANG=C.UTF-8"}
 	var out bytes.Buffer

@@ -89,8 +89,11 @@ type Config struct {
 	CommitsPerHour, PushesPerHour, PRsPerHour int
 	PRsPerSession                             int           // PRs a session may open in its lifetime (default 3)
 	Timeout                                   time.Duration // per push / gh call (default 120s)
-	Now                                       func() time.Time
-	Logf                                      func(format string, args ...any)
+	// FreezeMax: the longest a fence stays frozen (helper mode: root's watchdog thaws then; default 5m,
+	// at most 10m); every git process of a commit ends FreezeMargin (default FreezeMax/10) before it.
+	FreezeMax, FreezeMargin time.Duration
+	Now                     func() time.Time
+	Logf                    func(format string, args ...any)
 }
 
 // Service is the handler. Handle is a hostd.Handler.
@@ -137,6 +140,12 @@ func New(c Config) *Service {
 	}
 	if c.Now == nil {
 		c.Now = time.Now
+	}
+	if c.FreezeMax <= 0 {
+		c.FreezeMax = 5 * time.Minute
+	}
+	if c.FreezeMargin <= 0 || c.FreezeMargin >= c.FreezeMax {
+		c.FreezeMargin = c.FreezeMax / 10
 	}
 	if c.Logf == nil {
 		c.Logf = func(string, ...any) {}
@@ -356,7 +365,12 @@ func (s *Service) runner(rec *start.Record) *gitroute.Runner {
 }
 
 func (s *Service) commit(r hostd.Request, rec *start.Record, msg string) hostd.Reply {
-	sha, err := s.runner(rec).Commit(rec.Reply.ID, msg, frozen{s.cfg.Freezer, r.Sid, r.Gen, s.cfg.Logf})
+	run := s.runner(rec)
+	// every git process of the commit ends inside the freeze: root's watchdog thaws FreezeMax after the
+	// freeze, so git stops FreezeMargin before that (counted from before the freeze is asked for, so the
+	// deadline is never later than root's)
+	run.Deadline = s.cfg.Now().Add(s.cfg.FreezeMax - s.cfg.FreezeMargin)
+	sha, err := run.Commit(rec.Reply.ID, msg, frozen{s.cfg.Freezer, r.Sid, r.Gen, s.cfg.Logf})
 	switch {
 	case err == nil:
 		return hostd.Reply{Status: "ok", Result: map[string]string{"sha": sha}}

@@ -5,9 +5,12 @@
 // The caller is hostile (it is whoever may sudo the verb: root, the service user, the session's
 // owner). So each verb takes ONLY the sid; the container is derived from the validated session record
 // (its current generation), and a freeze never outlives its cap: freeze starts a detached watchdog,
-// `ccsbx-root thaw --if-nonce N --after D -- <sid>`, that thaws when D has passed unless a thaw or a
-// newer freeze came first (the nonce in <run>/freeze/<sid> no longer matches). If the watchdog cannot
-// be started the freeze is undone: a fence is never frozen with nothing to thaw it.
+// `ccsbx-root thaw --if-nonce N --after D -- <sid>` run as the transient systemd unit ccsbx-thaw-<sid>
+// (outside hostd's cgroup: stopping hostd does not kill it; one per session: a newer freeze replaces
+// it), that thaws when D has passed unless a thaw or a newer freeze came first (the nonce in
+// <run>/freeze/<sid> no longer matches). The watchdog is armed BEFORE the pause, and if it cannot be
+// started nothing is paused: a fence is never frozen with nothing to thaw it. The caller (gitship)
+// ends every git process of its commit before D, so the watchdog never thaws a commit in progress.
 //
 // SOLO-ONLY with the rest of FD3: only the host-commit path (internal/gitship) uses it.
 package rootcmd
@@ -145,21 +148,20 @@ func (e *env) freezeCmd() *cli.Command {
 				return fail(stderr, "freeze", err)
 			}
 			nonce := hex.EncodeToString(nb)
-			// the marker first: a watchdog is only ever started for a freeze it can recognise
+			// marker, then watchdog, then pause: a pause only ever happens with a watchdog already armed
+			// that will recognise it (if this process dies right after the pause, the fence still thaws)
 			if err := e.writeMarker(sid, nonce, rec.Gen); err != nil {
 				return fail(stderr, "freeze", err)
 			}
-			if err := b.Freeze(spec); err != nil {
-				b.Thaw(spec) // a half-done pause must not stick
-				return fail(stderr, "freeze", err)
-			}
 			argv := []string{self, "thaw", "--if-nonce", nonce, "--after", max.String(), "--", sid}
-			if err := e.d.Spawn(argv, []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8", "SUDO_UID=" + strconv.Itoa(w.uid)}); err != nil {
-				if terr := b.Thaw(spec); terr != nil {
-					fmt.Fprintf(stderr, "ccsbx-root freeze: THE FENCE IS STILL FROZEN: the watchdog did not start (%v) and thaw failed (%v)\n", err, terr)
-					return cli.ExitFail
-				}
-				return fail(stderr, "freeze", fmt.Errorf("the thaw watchdog did not start (%v); the fence was thawed", err))
+			env := []string{"SUDO_UID=" + strconv.Itoa(w.uid)}
+			if err := e.d.Spawn("ccsbx-thaw-"+sid, argv, env); err != nil {
+				os.Remove(filepath.Join(e.freezeDir(), sid))
+				return fail(stderr, "freeze", fmt.Errorf("the thaw watchdog did not start (%v); nothing was frozen", err))
+			}
+			if err := b.Freeze(spec); err != nil {
+				b.Thaw(spec) // a half-done pause must not stick (the watchdog would undo it later anyway)
+				return fail(stderr, "freeze", err)
 			}
 			fmt.Fprintf(stdout, "frozen %s g%d\n", rec.Sid, rec.Gen)
 			return cli.ExitOK

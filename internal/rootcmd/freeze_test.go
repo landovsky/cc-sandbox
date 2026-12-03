@@ -33,8 +33,11 @@ func TestFreezePausesTheRecordsGenerationAndArmsTheWatchdog(t *testing.T) {
 	if nonce == "" || strings.Join(w[:len(w)-1], " ") != strings.Join(want, " ") {
 		t.Fatalf("watchdog argv %q, want %q", w, want)
 	}
-	if env := w[len(w)-1]; !strings.Contains(env, "SUDO_UID="+fmt.Sprint(os.Getuid())) {
-		t.Fatalf("the watchdog must act as the same caller: %q", env)
+	if env := w[len(w)-1]; env != "SUDO_UID="+fmt.Sprint(os.Getuid()) {
+		t.Fatalf("the watchdog must act as the same caller, with nothing else passed: %q", env)
+	}
+	if f.units[0] != "ccsbx-thaw-"+sid || f.pausedAtSpawn {
+		t.Fatalf("one watchdog unit per session, armed before the pause: %q pausedAtSpawn=%v", f.units, f.pausedAtSpawn)
 	}
 }
 
@@ -82,13 +85,30 @@ func TestAPlainThawDisarmsTheWatchdog(t *testing.T) {
 	}
 }
 
-// context: never a frozen fence with nothing to thaw it: a watchdog that cannot start undoes the freeze.
+// context: never a frozen fence with nothing to thaw it: when the watchdog cannot start, nothing is paused.
 func TestNoWatchdogMeansNoFreeze(t *testing.T) {
 	f := newFx(t)
 	f.fb.running = map[int]bool{2: true}
-	f.spawnErr = fmt.Errorf("fork failed")
-	if c, _ := f.call("freeze", "--", sid); c == 0 || f.fb.paused[2] {
-		t.Fatal("frozen without a watchdog")
+	f.spawnErr = fmt.Errorf("systemd-run failed")
+	if c, _ := f.call("freeze", "--", sid); c == 0 || f.fb.paused[2] || len(f.fb.freezes) != 0 {
+		t.Fatal("paused without a watchdog")
+	}
+}
+
+// context: the marker names the generation that was frozen; a thaw after the record moved on (a
+// replace) still unpauses that one, not only the record's current one.
+func TestThawUnpausesTheGenerationTheFreezeNamed(t *testing.T) {
+	f := newFx(t)
+	f.call("freeze", "--", sid) // gen 2
+	f.rec.Gen = 3
+	f.writeRecord()
+	f.call("thaw", "--", sid)
+	got := map[int]bool{}
+	for _, s := range f.fb.thaws {
+		got[s.Gen] = true
+	}
+	if !got[2] || !got[3] {
+		t.Fatalf("thawed %+v, want gens 2 and 3", f.fb.thaws)
 	}
 }
 
@@ -99,8 +119,8 @@ func TestAFailedFreezeIsThawed(t *testing.T) {
 	if c, out := f.call("freeze", "--", sid); c == 0 || strings.Contains(out, "frozen "+sid) {
 		t.Fatalf("%d %q", c, out)
 	}
-	if len(f.fb.thaws) != 1 || len(f.spawned) != 0 {
-		t.Fatalf("thaws %+v spawned %v", f.fb.thaws, f.spawned)
+	if len(f.fb.thaws) != 1 || f.fb.paused[2] {
+		t.Fatalf("a failed pause must be undone at once: thaws %+v", f.fb.thaws)
 	}
 }
 

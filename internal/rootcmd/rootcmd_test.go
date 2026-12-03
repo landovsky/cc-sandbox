@@ -160,6 +160,8 @@ type fx struct {
 	execs             []execCall
 	spawned           [][]string // freeze's watchdog argv (+ env as the last element, joined)
 	spawnErr          error
+	units             []string
+	pausedAtSpawn     bool // the watchdog was armed only after the pause (it must be armed before)
 	slept             []time.Duration
 	dropped           [][2]int
 	dropErr           error
@@ -266,10 +268,14 @@ func (f *fx) writeConfig(extra string) {
 		},
 		Chown:    func(string, int, int) error { return nil },
 		SelfPath: func() (string, error) { return "/usr/local/sbin/ccsbx-root", nil },
-		Spawn: func(argv, env []string) error {
+		Spawn: func(unit string, argv, env []string) error {
 			if f.spawnErr != nil {
 				return f.spawnErr
 			}
+			if f.fb.paused[2] {
+				f.pausedAtSpawn = true
+			}
+			f.units = append(f.units, unit)
 			f.spawned = append(f.spawned, append(append([]string{}, argv...), strings.Join(env, " ")))
 			return nil
 		},

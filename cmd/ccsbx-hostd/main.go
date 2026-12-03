@@ -149,6 +149,7 @@ func app() *cli.App {
 				f.Int("git-pushes-per-hour", 30, "git.push requests one session may make per hour")
 				f.Int("git-prs-per-hour", 3, "git.pr requests one session may make per hour")
 				f.Int("git-prs-per-session", 3, "git.pr requests one session may make in its lifetime (per daemon run)")
+				f.String("git-freeze-max", "5m", "longest a fence stays frozen for a host commit (at most 10m): in helper mode ccsbx-root's watchdog thaws it then; every git process of the commit ends a tenth of this before")
 				f.String("git-timeout", "120s", "longest a push or a gh call may run (a Go duration)")
 				f.String("interval", "250ms", "time between scans")
 				f.Bool("once", false, "scan once and print the stats as a line, then exit")
@@ -611,6 +612,10 @@ func wtLimits(get func(string) string, num func(string) int) worktree.Limits {
 // and opens PRs with the owner's credential (decision 4a3g); a company deployment uses the egress door.
 func gitService(get func(string) string, num func(string) int, d *start.Daemon, runRoot, mode string, logf func(string, ...any)) *gitship.Service {
 	to, _ := time.ParseDuration(get("git-timeout"))
+	fmax, _ := time.ParseDuration(get("git-freeze-max"))
+	if fmax <= 0 || fmax > 10*time.Minute {
+		fmax = 10 * time.Minute // root refuses more
+	}
 	gh := get("gh")
 	if gh == "" {
 		gh, _ = exec.LookPath("gh")
@@ -621,7 +626,7 @@ func gitService(get func(string) string, num func(string) int, d *start.Daemon, 
 	var fz gitship.Freezer
 	if mode == "helper" {
 		// hostd has no docker in helper mode: the freeze is ccsbx-root's (freeze/thaw verbs)
-		fz = gitship.HelperFreezer{}
+		fz = gitship.HelperFreezer{Max: fmax}
 	} else {
 		fz = gitship.DockerFreezer{Docker: "docker"}
 	}
@@ -634,5 +639,5 @@ func gitService(get func(string) string, num func(string) int, d *start.Daemon, 
 	return gitship.New(gitship.Config{Records: d, RunRoot: runRoot, Freezer: fz, Gh: gh, TokenFile: get("git-token-file"),
 		Author: get("git-author"), Email: get("git-email"), Draft: get("git-pr-draft") == "true",
 		CommitsPerHour: num("git-commits-per-hour"), PushesPerHour: num("git-pushes-per-hour"),
-		PRsPerHour: num("git-prs-per-hour"), PRsPerSession: num("git-prs-per-session"), Timeout: to, Logf: logf})
+		PRsPerHour: num("git-prs-per-hour"), PRsPerSession: num("git-prs-per-session"), Timeout: to, FreezeMax: fmax, Logf: logf})
 }

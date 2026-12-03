@@ -108,8 +108,9 @@ type Deps struct {
 	// runs a pod attach: the launch user's kubectl on a pty, the owner's terminal served by a credential-
 	// less process through the terminal filter. It returns the session's exit status.
 	SelfPath func() (string, error)
-	// Spawn starts argv detached (own session, no stdio, not waited for): freeze's thaw watchdog.
-	Spawn         func(argv, env []string) error
+	// Spawn starts argv as the transient unit <unit> outside the caller's cgroup, replacing one of the
+	// same name: freeze's thaw watchdog.
+	Spawn         func(unit string, argv, env []string) error
 	AttachSession func(AttachSpec) (int, error)
 }
 
@@ -245,7 +246,7 @@ func Real(getenv func(string) string) *Deps {
 		Euid: os.Geteuid(), Getenv: getenv, LookupUser: lookupUser,
 		NewBackend: func(docker string, m Mounter) Backend { return &dockerBackend{docker: docker, mounter: m} },
 		DropPrivs:  dropPrivs, Exec: syscall.Exec, Stdin: os.Stdin,
-		OpenDir: OpenDir, Mounter: RealMounter(), HomeOf: homeOf, Strip: backend.StripSetid, SameMountNS: sameMountNS, LivePodUID: livePodUID, NewPod: realPod, Mint: realMint, RevokeToken: realRevokeToken, Sleep: time.Sleep, Now: time.Now, HubListeners: procListeners, LocalAddrs: localAddrs, SelfPath: selfPath, Spawn: spawnDetached, AttachSession: realAttachSession,
+		OpenDir: OpenDir, Mounter: RealMounter(), HomeOf: homeOf, Strip: backend.StripSetid, SameMountNS: sameMountNS, LivePodUID: livePodUID, NewPod: realPod, Mint: realMint, RevokeToken: realRevokeToken, Sleep: time.Sleep, Now: time.Now, HubListeners: procListeners, LocalAddrs: localAddrs, SelfPath: selfPath, Spawn: spawnWatchdog, AttachSession: realAttachSession,
 	}
 }
 
@@ -322,14 +323,29 @@ func upAddrs(list func() ([]net.Interface, error), addrsOf func(*net.Interface) 
 	return out, nil
 }
 
-// spawnDetached starts argv in its own session with no stdio and does not wait for it: the freeze
-// watchdog must outlive this sudo invocation and must not hold its caller's pipes open.
-func spawnDetached(argv, env []string) error {
-	c := exec.Command(argv[0], argv[1:]...)
-	c.Env, c.Dir = env, "/"
-	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := c.Start(); err != nil {
-		return err
+// spawnWatchdog runs argv as the transient systemd unit <unit>.service (systemd-run): outside the
+// caller's cgroup, so stopping or restarting ccsbx-hostd.service does not kill it, and one per name, so
+// a newer freeze of the same session replaces the older watchdog instead of piling up sleeping root
+// processes. Not being able to start it is an error (freeze then does not pause).
+func spawnWatchdog(unit string, argv, env []string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	base := []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8"}
+	stop := exec.CommandContext(ctx, "/usr/bin/systemctl", "stop", unit+".service")
+	stop.Env = base
+	stop.Run() // none running is fine
+	reset := exec.CommandContext(ctx, "/usr/bin/systemctl", "reset-failed", unit+".service")
+	reset.Env = base
+	reset.Run()
+	args := []string{"--unit=" + unit, "--collect", "--quiet", "--no-block", "--property=Type=exec"}
+	for _, e := range env {
+		args = append(args, "--setenv="+e)
 	}
-	return c.Process.Release()
+	args = append(append(args, "--"), argv...)
+	c := exec.CommandContext(ctx, "/usr/bin/systemd-run", args...)
+	c.Env, c.Dir = base, "/"
+	if out, err := c.CombinedOutput(); err != nil {
+		return fmt.Errorf("systemd-run: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }

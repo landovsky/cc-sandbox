@@ -44,6 +44,29 @@ func dotGit(wd *os.File) (kind string, content []byte, child *os.File, err error
 	return "", nil, nil, fmt.Errorf(".git is a symlink or not a plain file or directory")
 }
 
+// sameChildDir says whether the directory reached from dir through rel (each component opened with
+// O_NOFOLLOW, so no link is followed) is the same inode as target.
+func sameChildDir(dir *os.File, rel []string, target *os.File) bool {
+	fd, err := syscall.Dup(int(dir.Fd()))
+	if err != nil {
+		return false
+	}
+	for _, c := range rel {
+		n, err := syscall.Openat(fd, c, oPath|syscall.O_NOFOLLOW|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+		syscall.Close(fd)
+		if err != nil {
+			return false
+		}
+		fd = n
+	}
+	defer syscall.Close(fd)
+	var a, b syscall.Stat_t
+	if syscall.Fstat(fd, &a) != nil || syscall.Fstat(int(target.Fd()), &b) != nil {
+		return false
+	}
+	return a.Dev == b.Dev && a.Ino == b.Ino
+}
+
 // readChild reads the regular file `name` directly inside dir (an open directory), without
 // following a link, at most maxDotGit bytes; a larger file is an error.
 func readChild(dir *os.File, name string) ([]byte, error) {

@@ -15,3 +15,4 @@ func dotGit(*os.File) (string, []byte, *os.File, error) {
 }
 func readChild(*os.File, string) ([]byte, error) { return nil, fmt.Errorf("linux only") }
 func hasRegularChild(*os.File, string) bool      { return false }
+func sameChildDir(*os.File, []string, *os.File) bool { return false }

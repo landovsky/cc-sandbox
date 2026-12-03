@@ -118,9 +118,14 @@ func runRun(f *cli.Flags, args []string, stdout, stderr io.Writer) int {
 		cmd = append([]string{"claude"}, rec.Spec.HarnessArgs...)
 	}
 	tty := isTerminal(os.Stdin.Fd())
+	cd, err := backend.CommonDirOf(rec.GitDir) // a linked worktree's main gitdir, mounted ro next to it
+	if err != nil {
+		fmt.Fprintln(stderr, "ccsbx run:", err)
+		return cli.ExitFail
+	}
 	spec := backend.Spec{
 		Sid: rec.Sid, Label: rec.Label, Gen: rec.Gen, Image: get("image"), StateDir: d.StateDir,
-		Workdir: rec.Spec.Workdir.Path, GitDir: rec.GitDir, Uid: rec.Uid, WorktreeRoot: d.WorktreeRoot,
+		Workdir: rec.Spec.Workdir.Path, GitDir: rec.GitDir, CommonDir: cd, Uid: rec.Uid, WorktreeRoot: d.WorktreeRoot,
 		MemoryMB: p.MemoryMB, Pids: p.Pids, Cmd: cmd, TTY: tty, NotEvid: d.Root != "helper", Class: backend.ClassOf(p.E2E),
 	}
 	if spec.NotEvid {

@@ -238,3 +238,17 @@ func TestAnImageTwinMustBeMarked(t *testing.T) {
 		t.Fatal("image must be a boolean")
 	}
 }
+
+// red_in is what pin-promote --accept-red trusts, so a red-by-design mark must carry its reason
+// and name a real mode.
+func TestARedByDesignMarkMustSayWhyAndWhere(t *testing.T) {
+	if p := Validate(mustParse(t, goodRow+"red_in = \"direct\"\nred_twin = \"block\"\nred_why = \"needs gate M\"\n")); len(p) != 0 {
+		t.Fatalf("a sound mark: %v", p)
+	}
+	if p := Validate(mustParse(t, goodRow+"red_in = \"direct\"\nred_twin = \"block\"\n")); len(p) != 1 || !strings.Contains(p[0], "red_why") {
+		t.Fatalf("a mark without a reason: %v", p)
+	}
+	if p := Validate(mustParse(t, goodRow+"red_in = \"always\"\nred_twin = \"block\"\nred_why = \"x\"\n")); len(p) != 1 || !strings.Contains(p[0], "red_in") {
+		t.Fatalf("an unknown mode: %v", p)
+	}
+}

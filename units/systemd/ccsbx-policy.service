@@ -1,0 +1,52 @@
+# ccsbx-policy.service — the policy server (docs/policy-server.md): agent-proposed Cedar policies, approved
+# by Tomas with a TOTP code, stored bound to (sid, gen), every step audited; the MCP endpoint asks it.
+# Why a unit of its own: P2, the store and the TOTP seed belong to a uid no session runs as, and the only
+# way in is the unix socket, where each verb checks the caller's uid. Installed by units/policy-install.sh
+# (dry run by default); tunables live in /etc/ccsbx/policy.env as CCSBX_POLICY_* (`ccsbx-policy serve --help`).
+[Unit]
+Description=ccsbx policy server (Cedar policies, approved outside the agent system, audited)
+After=local-fs.target
+
+[Service]
+Type=simple
+User=ccsbx-policy
+Group=ccsbx-policy
+EnvironmentFile=/etc/ccsbx/policy.env
+ExecStart=/usr/local/bin/ccsbx-policy serve
+Restart=on-failure
+RestartSec=2
+StateDirectory=ccsbx-policy
+StateDirectoryMode=0700
+RuntimeDirectory=ccsbx-policy
+RuntimeDirectoryMode=0755
+# hardening: no network at all (a unix socket only), its own state directory, nothing else
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+LimitCORE=0
+LimitNOFILE=1024
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

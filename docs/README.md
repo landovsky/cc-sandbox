@@ -33,6 +33,7 @@ One picture of how sandboxed agent sessions are placed, fenced, granted access, 
    6. [k3s-amendments-2026-11-19.md](k3s-amendments-2026-11-19.md): the exact spec for the second batch of k3s scope amendments (doors namespace, K11 extension, token renewal, hostd PVC, egress-proxy NetPols, ops SA, ACL fragments).
    - [unified-model.md](unified-model.md): **v1, superseded** by the four docs above. Kept for the history the area docs link to.
    - [mcp-layer-path.md](mcp-layer-path.md): plan. The build steps, with sizes, from today to MCP day one (one MCP endpoint on hp that holds the tool credentials). The small first cut of area A below.
+   - [policy-server.md](policy-server.md): design. The policy server (`ccsbx-policy`): agent-proposed Cedar policies approved with a TOTP code from Tomas's phone, bound to (sid, gen), audited; the decide API the MCP endpoint asks. Built, not installed.
    - [mcp-endpoint.md](mcp-endpoint.md): reference. What `ccsbx mcp` does today (built, not installed): the /mcp/<name> proxy, the policy check on every tools/call, the decide API agreed with the policy server, and the build decisions.
 2. The five area docs (inputs to v1) (each one names its own ❓ nodes):
    - [model/mcp-gateway.md](model/mcp-gateway.md) (A): how agents reach MCP servers through one door with no MCP credential inside the fence.

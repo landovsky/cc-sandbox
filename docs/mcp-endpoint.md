@@ -83,10 +83,15 @@ server. It can also have `key_file` and `key_env`. Everything about it is in the
   with SO_PEERCRED against `--allow-uid` (the endpoint's), and any other uid is closed before
   HTTP is read. The endpoint reaches a `run` entry only there (`--wrap-run-dir`).
 - One child serves every caller. Ids are renumbered so two callers' `"id":1` never meet. The
-  first `initialize` is passed on and its result kept for the later ones. Requests from the
-  child (sampling, roots, elicitation) are refused at once. Its notifications are dropped. A
-  dead child fails its pending calls and is restarted (1 s, doubling to 30 s). `GET` is 405:
-  there is no server-initiated stream.
+  first `initialize` is passed on, followed by the bridge's own `notifications/initialized`. Its
+  result is kept for later callers, and the handshake is replayed to every restarted child, so
+  callers that already initialized go on working. **Every caller notification is dropped.**
+  One reason: `notifications/cancelled` names a request id in the child's numbering, so it would
+  let one caller cancel another's call. Requests from the child (sampling, roots, elicitation)
+  are refused at once, and its notifications are dropped. A dead child fails its pending calls
+  and is restarted (1 s, doubling to 30 s). `GET` is 405: there is no server-initiated stream.
+- Only one goroutine writes the child's stdin, and no lock is held across I/O. A child busy
+  writing a large reply can't stall the bridge.
 
 ## Vendor keys, shape A (step 5)
 
@@ -152,9 +157,10 @@ POST /v1/report   (after the reply, fire and forget, 1 s)
 | E12 | Parse refusals log a fixed reason, never the parser's message | Parser errors can quote a key from `arguments`, and a key can be data, such as an email address used as a map key |
 | E13 | A wrapped server is its own systemd unit (`ccsbx-mcp-wrap@NAME`), not a child of the endpoint | The endpoint holds no capability, so it can't start a process as another uid. Giving it `CAP_SETUID` would let a bug in the proxy become any user. With its own unit, each server also restarts and logs on its own |
 | E14 | The endpoint reaches a wrapped server on a unix socket gated by SO_PEERCRED, not on a loopback port | Any local user (`tomas`'s agents included) can connect to 127.0.0.1, which would skip the policy check. The kernel says who connected, so the caller can't fake it |
-| E15 | The child's environment is built from nothing: `PATH`, `HOME`, `LANG`, the key. `key_env` may not be `PATH`, `HOME`, `LD_*`, `NODE_OPTIONS`, `PYTHONPATH` and similar | Nothing of the wrapper's environment leaks into a third-party package, and the key variable can't choose what runs |
+| E15 | The child's environment is built from nothing: `PATH`, `HOME`, `LANG`, the key. `key_env` may not be `PATH`, `HOME`, `LANG`, `SHELL`, or start with `LD_`, `LC_`, `NODE_`, `NPM_CONFIG_`, `PYTHON`, `PERL`, `RUBY`, `GIT_`, `JAVA_` and similar | Nothing of the wrapper's environment leaks into a third-party package, and the key variable can't choose what runs |
 | E16 | One child per server, shared, with ids renumbered and `initialize` replayed | A stdio server expects one client and one handshake per process. One child per caller would mean a process per agent session for every server |
 | E17 | The endpoint holds url servers' keys under its own uid, re-read per request, as the model door does | One reader per key, with the same file checks as the model door (`model.ReadCredential`). A swap works without a restart |
+| E18 | Caller notifications never reach a shared child, and the bridge does the handshake itself (replayed after a restart) | Review of 6b1d786. `notifications/cancelled` let one caller cancel another's call. A restarted child was never initialized, and stdio SDKs refuse calls before the handshake |
 | E9 | Ports: local 127.0.0.1:8094; fenced listener 8083 and owner (revoke) 127.0.0.1:8093 are reserved for step 7 | The doors use 8081/8091 (egress) and 8082/8092 (model) |
 
 ## Known limitations
@@ -169,6 +175,8 @@ POST /v1/report   (after the reply, fire and forget, 1 s)
   scanned.
 - A wrapped server's child writes its stderr to the wrapper's journal. A package that prints its
   own key would put it there, where `adm`/`systemd-journal` members can read it.
+- The cached `initialize` result carries the first caller's protocol version, even for a later
+  caller that asked for a different one.
 - Wrapped servers are shared: a stateful stdio server (one that keeps per-client state) sees all
   callers as one client. Our own servers (steps 3, 4) must be stateless per call.
 - A wrapped server name is at most 22 characters (`ccsbx-mcp-NAME` must fit a 32-character user name).

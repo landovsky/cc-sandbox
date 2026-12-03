@@ -56,7 +56,8 @@ getent passwd ccsbx-mcp >/dev/null 2>&1 && echo "# user ccsbx-mcp exists" ||
 run install -d -o root -g root -m 0755 /etc/ccsbx
 run install -d -o root -g root -m 0755 /etc/ccsbx/mcp
 if [ "$APPLY" = 1 ]; then
-  umask 027; printf '%s\n' "$ENV" > /etc/ccsbx/mcp.env; chown root:ccsbx-mcp /etc/ccsbx/mcp.env; chmod 0640 /etc/ccsbx/mcp.env
+  umask 027; printf '%s\n' "$ENV" > /etc/ccsbx/.mcp.env.tmp; chown root:ccsbx-mcp /etc/ccsbx/.mcp.env.tmp; chmod 0640 /etc/ccsbx/.mcp.env.tmp
+  mv -f /etc/ccsbx/.mcp.env.tmp /etc/ccsbx/mcp.env
 else
   printf 'write /etc/ccsbx/mcp.env (0640 root:ccsbx-mcp):\n%s\n' "$ENV" | sed 's/^/  /;1s/^  //'
 fi
@@ -72,7 +73,8 @@ if [ -n "$WRAP" ]; then
   MCPUID=$(id -u ccsbx-mcp 2>/dev/null || echo '<uid of ccsbx-mcp>')
   WENV="CCSBX_MCP_WRAP_ALLOW_UID=$MCPUID"
   if [ "$APPLY" = 1 ]; then
-    umask 022; printf '%s\n' "$WENV" > /etc/ccsbx/mcp-wrap.env; chmod 0644 /etc/ccsbx/mcp-wrap.env
+    umask 022; printf '%s\n' "$WENV" > /etc/ccsbx/.mcp-wrap.env.tmp; chmod 0644 /etc/ccsbx/.mcp-wrap.env.tmp
+    mv -f /etc/ccsbx/.mcp-wrap.env.tmp /etc/ccsbx/mcp-wrap.env
   else
     printf 'write /etc/ccsbx/mcp-wrap.env (0644 root):\n%s\n' "$WENV" | sed 's/^/  /;1s/^  //'
   fi

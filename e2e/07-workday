@@ -8,8 +8,9 @@
 #   A5 commit by the host · A6 push of its own branch by the host as owner · A7 PR · A8 force-push / push to main refused ·
 #   A9 message the manager and get a reply · A10 tree verbs outcome/checkpoint/question/done · A11 web search via the
 #   model door · A12 web fetch via the egress door, logged with sid+host · A13 private / tailnet address refused ·
-#   A14 subagent · A15 resume after a restart · G1 MCP is ccf only (52da) · G2 a grant gets a clean not_built, the
-#   session carries on (2rvs) · I1.. the real install (helper mode, host-service doors, real model, GitHub).
+#   A14 subagent · A15 resume after a restart · G1 MCP is ccf only (52da) · G2 a grant request becomes a pending proposal
+#   at the policy server (ccsbx-policy, #2g3s) under hostd's stamp, the old route form is refused, the session carries on
+#   · I1.. the real install (helper mode, host-service doors, real model, GitHub).
 #
 # MODES (E2E_WORKDAY_MODE):
 #   direct (default; before Gate M): docker as the caller, NOT evidence. Real pieces: the fence image (FD5 Ruby) with the
@@ -56,6 +57,7 @@ BTO="${E2E_WORKDAY_BUNDLE_TIMEOUT:-900}"
 LAYOUT="${E2E_WORKDAY_LAYOUT:-linked}"
 GO="${GO:-$HOME/.local/go/bin/go}"
 HOSTD="${CCSBX_HOSTD_BIN:-$(dirname "$CCSBX")/ccsbx-hostd}"
+POLICY="${CCSBX_POLICY_BIN:-$(dirname "$CCSBX")/ccsbx-policy}"
 gm() { skip "$1" "before gate M: $2"; }   # a step only the real install can prove
 
 # INSTALLED-MODE-HELP
@@ -86,6 +88,7 @@ gate_m_lines() {
 why=""
 have_image || why="the fence image $E2E_IMAGE (image/build.sh; FD5 Ruby)"
 [ -z "$why" ] && [ ! -x "$HOSTD" ] && why="bin/ccsbx-hostd (make build)"
+[ -z "$why" ] && [ ! -x "$POLICY" ] && why="bin/ccsbx-policy (make build)"
 [ -z "$why" ] && ! git -C "$SRC" rev-parse -q --verify "$BRANCH^{commit}" >/dev/null 2>&1 && why="$SRC with branch $BRANCH (E2E_WORKDAY_REPO / E2E_WORKDAY_BRANCH)"
 [ -z "$why" ] && [ ! -x "$GO" ] && why="the go toolchain at $GO (builds e2e/gitremote; set GO)"
 [ -z "$why" ] && ! e2e_candidate && why="the ccf client layer as a candidate image: $E2E_CAND_WHY"
@@ -152,11 +155,17 @@ if [ "$got_url" != "$RURL" ]; then
   exit 0
 fi
 
+# ---- the policy server (direct: this user is admin and proposer), then hostd proposing there
+PSOCK="$E2E_ROOT/policy.sock"
+"$POLICY" serve --socket "$PSOCK" --store "$E2E_ROOT/policy" --admin-uids "$(id -u)" --propose-uids "$(id -u)" --decide-uids none \
+  >"$E2E_ROOT/policy.log" 2>&1 & E2E_PIDS+=("$!")
+e2e_wait 10 test -S "$PSOCK" || { bad "ccsbx-policy serve comes up" "$(tail -3 "$E2E_ROOT/policy.log")"; exit 0; }
+
 # ---- hostd (direct mode) with the git handler as the owner, the manager session, then the workday session
 D="$E2E_ROOT/dstate"; mkdir -p "$D"; export CCSBX_STATE="$D"
 "${OWNER_ENV[@]}" "$HOSTD" run --state "$D" --run-dir "$D" --root direct --machine hp-ubuntu --interval 100ms --worktree-root /var/tmp \
   --local-socket "$D/hostd.sock" --tmux-socket "e2e-$$" --git-creds owner --gh "$E2E_ROOT/bin/gh" --git-timeout 60s \
-  >"$E2E_ROOT/hostd.log" 2>&1 & E2E_PIDS+=("$!")
+  --policy-socket "$PSOCK" >"$E2E_ROOT/hostd.log" 2>&1 & E2E_PIDS+=("$!")
 e2e_wait 15 test -S "$D/hostd.sock" || { bad "ccsbx-hostd run comes up" "$(tail -3 "$E2E_ROOT/hostd.log")"; exit 0; }
 export CCSBX_IMAGE="$IMG" CCSBX_BASE_URL=http://fwd:8080/stub CCSBX_FETCH_URL=http://fwd:8081
 events() { "$CCSBX" events --socket "$D/hostd.sock" --after 0 --json 2>&1; }
@@ -311,11 +320,19 @@ L=[json.loads(l) for l in sys.stdin]; print(sum(1 for e in L if e.get("node")=="
     || bad "A10 ccf_$v lands once on the session's node" "said: $out; journalled: $n"
 done
 
-# ---- G2 a grant request gets a clean not_built and the session carries on
-docker exec "$c" sh -c 'printf "%s" "{\"v\":1,\"type\":\"grant.request\",\"rid\":\"grant1\",\"data\":{\"route\":\"api.github.com\",\"why\":\"e2e\"}}" > /run/ccsbx/out/requests/.g.tmp && mv /run/ccsbx/out/requests/.g.tmp /run/ccsbx/out/requests/grant1.json'
-e2e_wait 20 test -s "$D/s/$sid/g1/in/replies/grant1.json"
-gr="$(cat "$D/s/$sid/g1/in/replies/grant1.json" 2>/dev/null)"
-[ "$(jget result.code <<<"$gr" 2>/dev/null)" = not_built ] && ok "G2 known gap (2rvs), asserted: a grant.request gets a clean answer, code not_built" || bad "G2 a grant request is answered not_built" "$gr"
+# ---- G2 a grant request becomes a proposal at the policy server, under hostd's stamp; the session carries on
+greq() { # rid, json data: written the way the fence's shell would
+  docker exec "$c" sh -c "printf '%s' '{\"v\":1,\"type\":\"grant.request\",\"rid\":\"$1\",\"sid\":\"sforged1\",\"data\":$2}' > /run/ccsbx/out/requests/.g.tmp && mv /run/ccsbx/out/requests/.g.tmp /run/ccsbx/out/requests/$1.json"
+  e2e_wait 20 test -s "$D/s/$sid/g1/in/replies/$1.json"; cat "$D/s/$sid/g1/in/replies/$1.json" 2>/dev/null
+}
+gr="$(greq grant1 '{"route":"api.github.com","why":"e2e"}')"
+[ "$(jget result.code <<<"$gr" 2>/dev/null)" = no_policy_text ] && ok "G2 [fence shell] the old route-form grant.request (2rvs) is refused: no_policy_text, grants are Cedar policies now" || bad "G2 the route form is refused" "$gr"
+gr="$(greq grant2 '{"policy":"permit (principal, action == Action::\"mcp__k8s-ops__logs\", resource);","why":"e2e: read logs","sid":"sforged1"}')"
+pid="$(jget result.id <<<"$gr" 2>/dev/null)"
+[ "$(jget result.state <<<"$gr" 2>/dev/null)" = pending ] && [ -n "$pid" ] && ok "G2 [fence shell] a Cedar grant.request becomes proposal $pid, pending for Tomas (no template, escalation human)" || bad "G2 a Cedar proposal is pending" "$gr"
+pl="$("$POLICY" show "$pid" --socket "$PSOCK" --json 2>&1)"
+[ "$(jget key <<<"$pl" 2>/dev/null)" = "$sid/g1" ] && ok "G2 the proposal is bound to this session ($sid/g1) by hostd's stamp, not to the sid the body claims" || bad "G2 the proposal's principal is hostd's stamp" "$pl"
+skip "G2 Tomas approves it with the code from his phone" "a human step: the TOTP code (rule twins T:policy-approve-needs-code); approval is not part of this run"
 [ "$(say "E2E:hi")" = STUB-OK ] && ok "G2 ... and the session carries on: the next model turn works" || bad "G2 the session carries on after the grant answer" "no STUB-OK"
 
 # ---- A14 a subagent

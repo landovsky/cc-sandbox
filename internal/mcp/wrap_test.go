@@ -37,19 +37,22 @@ func TestMain(m *testing.M) {
 // ask (sends the client a sampling request and reports the answer), crash (exits).
 func fakeChild() {
 	in := bufio.NewScanner(os.Stdin)
-	in.Buffer(make([]byte, 1<<20), 1<<20)
+	in.Buffer(make([]byte, 8<<20), 8<<20)
 	out := json.NewEncoder(os.Stdout)
 	var mu sync.Mutex
 	send := func(v any) { mu.Lock(); out.Encode(v); mu.Unlock() }
-	inits := 0
+	inits, initialized := 0, false
 	waiting := map[string]chan json.RawMessage{}
+	slowCancel := map[string]chan struct{}{}
+	var smu sync.Mutex
 	for in.Scan() {
 		var m struct {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
 			Params struct {
-				Name string          `json:"name"`
-				Args json.RawMessage `json:"arguments"`
+				Name      string          `json:"name"`
+				Args      json.RawMessage `json:"arguments"`
+				RequestID json.RawMessage `json:"requestId"`
 			} `json:"params"`
 			Result json.RawMessage `json:"result"`
 			Error  json.RawMessage `json:"error"`
@@ -63,6 +66,17 @@ func fakeChild() {
 			if ch, ok := waiting[string(m.ID)]; ok {
 				ch <- append(m.Error, m.Result...)
 			}
+		case m.Method == "notifications/initialized":
+			initialized = true
+		case m.Method == "notifications/cancelled":
+			smu.Lock()
+			if ch, ok := slowCancel[string(m.Params.RequestID)]; ok {
+				close(ch)
+				delete(slowCancel, string(m.Params.RequestID))
+			}
+			smu.Unlock()
+		case m.Method == "tools/call" && !initialized:
+			send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32002, "message": "not initialized"}})
 		case m.Method == "initialize":
 			inits++
 			send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": map[string]any{"protocolVersion": "2025-06-18", "serverInfo": map[string]any{"name": "fake"}, "capabilities": map[string]any{"tools": map[string]any{}}}})
@@ -83,10 +97,20 @@ func fakeChild() {
 			case "slow":
 				id := m.ID
 				args := string(m.Params.Args)
+				cancel := make(chan struct{})
+				smu.Lock()
+				slowCancel[string(id)] = cancel
+				smu.Unlock()
 				go func() {
-					time.Sleep(200 * time.Millisecond)
-					send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"content": []any{map[string]any{"type": "text", "text": args}}}})
+					select {
+					case <-time.After(200 * time.Millisecond):
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"content": []any{map[string]any{"type": "text", "text": args}}}})
+					case <-cancel:
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32800, "message": "cancelled"}})
+					}
 				}()
+			case "big":
+				reply(strings.Repeat("x", 1<<20))
 			case "ask":
 				ch := make(chan json.RawMessage, 1)
 				waiting[`"q1"`] = ch
@@ -113,7 +137,14 @@ func startBridge(t *testing.T, key string) (*Bridge, *httptest.Server) {
 	go b.Run(ctx)
 	srv := httptest.NewServer(b)
 	t.Cleanup(func() { srv.Close(); cancel() })
+	if got := rpc(t, srv.URL, initBody("first")); !strings.Contains(got, "fake") {
+		t.Fatalf("initialize: %s", got)
+	}
 	return b, srv
+}
+
+func initBody(id string) string {
+	return `{"jsonrpc":"2.0","id":"` + id + `","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`
 }
 
 func rpc(t *testing.T, url, body string) string {
@@ -163,9 +194,8 @@ func TestWrappedChild(t *testing.T) {
 	})
 
 	t.Run("each caller may initialize, but the stdio child sees one handshake", func(t *testing.T) {
-		init := `{"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`
-		r1 := rpc(t, srv.URL, init)
-		r2 := rpc(t, srv.URL, strings.Replace(init, `"a"`, `"b"`, 1))
+		r1 := rpc(t, srv.URL, initBody("a"))
+		r2 := rpc(t, srv.URL, initBody("b"))
 		if !strings.Contains(r1, `"id":"a"`) || !strings.Contains(r2, `"id":"b"`) || !strings.Contains(r2, "fake") {
 			t.Fatalf("%s / %s", r1, r2)
 		}
@@ -181,12 +211,60 @@ func TestWrappedChild(t *testing.T) {
 		}
 	})
 
-	t.Run("a child that dies fails the call in flight and is started again", func(t *testing.T) {
+	t.Run("a child that dies fails the call in flight, is started again and gets the handshake replayed, so callers that already initialized go on working", func(t *testing.T) {
 		if got := rpc(t, srv.URL, tool("crash", "4")); !strings.Contains(got, `"error"`) {
 			t.Fatalf("%s", got)
 		}
 		if got := rpc(t, srv.URL, tool("env", "6")); !strings.Contains(got, "key=k-123") {
-			t.Fatalf("not restarted: %s", got)
+			t.Fatalf("not restarted or not initialized: %s", got)
+		}
+		if got := rpc(t, srv.URL, tool("inits", "7")); !strings.Contains(got, `"text":"1"`) {
+			t.Fatalf("the new child should have seen exactly the replayed initialize: %s", got)
+		}
+	})
+
+	// Review of 6b1d786 (contract 3): internal ids are a counter, so a caller that could pass
+	// notifications/cancelled could cancel another caller's call by guessing.
+	t.Run("one caller can't cancel another caller's call", func(t *testing.T) {
+		done := make(chan string, 1)
+		go func() {
+			done <- rpc(t, srv.URL, `{"jsonrpc":"2.0","id":"B-1","method":"tools/call","params":{"name":"slow","arguments":{"caller":"B"}}}`)
+		}()
+		time.Sleep(50 * time.Millisecond)
+		for i := 1; i < 40; i++ {
+			rpc(t, srv.URL, fmt.Sprintf(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":%d}}`, i))
+		}
+		if got := <-done; !strings.Contains(got, `\"caller\":\"B\"`) {
+			t.Fatalf("B's call was cancelled by another caller: %s", got)
+		}
+	})
+
+	// Review of 6b1d786: a lock held while writing to a child that is itself blocked writing a big reply
+	// hung the bridge for good.
+	t.Run("big concurrent requests and replies don't deadlock the bridge", func(t *testing.T) {
+		big := strings.Repeat("y", 3<<20)
+		var wg sync.WaitGroup
+		errs := make(chan string, 8)
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				got := rpc(t, srv.URL, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"big","arguments":{"pad":"%s"}}}`, 100+i, big))
+				if len(got) < 1<<20 {
+					errs <- got[:min(len(got), 200)]
+				}
+			}(i)
+		}
+		ch := make(chan struct{})
+		go func() { wg.Wait(); close(ch) }()
+		select {
+		case <-ch:
+		case <-time.After(20 * time.Second):
+			t.Fatal("bridge hung")
+		}
+		close(errs)
+		for e := range errs {
+			t.Fatalf("short reply: %s", e)
 		}
 	})
 
@@ -272,6 +350,9 @@ func TestEndpointReachesRunServerThroughItsSocket(t *testing.T) {
 		b, _ := io.ReadAll(resp.Body)
 		return string(b)
 	}
+	if got := post(initBody("i")); !strings.Contains(got, "fake") {
+		t.Fatalf("initialize through the endpoint: %s", got)
+	}
 	t.Run("an allowed call reaches the wrapped child and the key stays out of the log", func(t *testing.T) {
 		if got := post(tool("env", "1")); !strings.Contains(got, "key=kk") {
 			t.Fatalf("%s", got)
@@ -295,6 +376,9 @@ func TestRunRegistryEntriesFailClosed(t *testing.T) {
 		"a relative command would be found through whatever PATH is in force": {Name: "a", Run: []string{"npx"}},
 		"PATH as the key variable would let the key file choose what runs":    {Name: "a", Run: []string{"/usr/bin/npx"}, KeyFile: "/k", KeyEnv: "PATH"},
 		"NODE_OPTIONS as the key variable would inject code":                  {Name: "a", Run: []string{"/usr/bin/npx"}, KeyFile: "/k", KeyEnv: "NODE_OPTIONS"},
+		"LD_AUDIT loads a library into the child":                             {Name: "a", Run: []string{"/usr/bin/npx"}, KeyFile: "/k", KeyEnv: "LD_AUDIT"},
+		"PERL5OPT runs code in a perl child":                                  {Name: "a", Run: []string{"/usr/bin/npx"}, KeyFile: "/k", KeyEnv: "PERL5OPT"},
+		"NPM_CONFIG_* changes what npx installs":                              {Name: "a", Run: []string{"/usr/bin/npx"}, KeyFile: "/k", KeyEnv: "NPM_CONFIG_REGISTRY"},
 		"a key file without a variable is a key nobody gets":                  {Name: "a", Run: []string{"/usr/bin/npx"}, KeyFile: "/k"},
 		"a url server with a key needs step 5":                                {Name: "a", URL: "https://x/mcp", KeyFile: "/k", KeyEnv: "K"},
 		"both url and run is ambiguous":                                       {Name: "a", URL: "https://x/mcp", Run: []string{"/bin/x"}},

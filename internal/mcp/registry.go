@@ -56,9 +56,24 @@ var keyHeaderBlocked = map[string]bool{"Host": true, "Content-Length": true, "Co
 
 var envRe = regexp.MustCompile(`^[A-Z_][A-Z0-9_]{0,63}$`)
 
-// childEnvBlocked are names a registry may not use for the key: they would change what runs.
-var childEnvBlocked = map[string]bool{"PATH": true, "HOME": true, "LD_PRELOAD": true, "LD_LIBRARY_PATH": true,
-	"NODE_OPTIONS": true, "PYTHONPATH": true, "PYTHONSTARTUP": true, "BASH_ENV": true, "ENV": true}
+// childEnvBlocked and childEnvBlockedPrefix: names a registry may not use for the key, because a
+// value there changes what runs or how (loader, interpreter, package manager, locale).
+var childEnvBlocked = map[string]bool{"PATH": true, "HOME": true, "ENV": true, "BASH_ENV": true, "LANG": true,
+	"SHELL": true, "IFS": true, "TMPDIR": true, "CDPATH": true, "PS4": true, "PROMPT_COMMAND": true}
+var childEnvBlockedPrefix = []string{"LD_", "LC_", "DYLD_", "NODE_", "NPM_CONFIG_", "PYTHON", "PIP_", "UV_", "PERL",
+	"RUBY", "GEM_", "BUNDLE_", "GCONV_", "JAVA_", "_JAVA_", "GIT_", "BUN_", "DENO_", "GLIBC_", "MALLOC_"}
+
+func keyEnvAllowed(n string) bool {
+	if !envRe.MatchString(n) || childEnvBlocked[n] {
+		return false
+	}
+	for _, p := range childEnvBlockedPrefix {
+		if strings.HasPrefix(n, p) {
+			return false
+		}
+	}
+	return true
+}
 
 var nameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,40}$`)
 
@@ -102,7 +117,7 @@ func (s *Server) Validate() error {
 			}
 		}
 		if s.KeyFile != "" {
-			if !envRe.MatchString(s.KeyEnv) || childEnvBlocked[s.KeyEnv] {
+			if !keyEnvAllowed(s.KeyEnv) {
 				return fmt.Errorf("server %s: key_env %q is not an allowed variable name", s.Name, s.KeyEnv)
 			}
 		}

@@ -9,6 +9,9 @@
 #   invariants  the doc-1 invariant numbers the rule enforces
 #   backends    docker | k8s | unit (a rule runs on every backend it lists)
 #   where       hp | mac | mac-kubeconfig | any
+#   red_in      direct | helper: the mode in which this rule is red BY DESIGN; red_twin (allow | block)
+#               is the one twin that is red, red_why says why (all three or none). Only such a rule may be named in `ccsbx pin-promote --accept-red`, and
+#               only against a selftest report of that mode.
 #   image       true when the twins run (or build, or scan) the fence image: they need docker, so in
 #               helper mode they must go through ccsbx-root or skip naming the verb they lack, and
 #               `selftest --root helper` is evidence only if every one of them ran through the helper.
@@ -234,6 +237,9 @@ block = "CCSBX_TWIN=1 tests/twin-go.sh ./internal/hostd TestOutboxHostWriteRefus
 invariants = [10, 14]
 backends = ["docker"]
 where = "hp"
+red_in = "direct"
+red_twin = "block"
+red_why = "in direct mode the host user owns the outbox and can write it; only the privilege split (gate M, helper mode: root-owned outbox paths) makes the write fail"
 
 # ---- U3a: flood bound. Direct mode: not evidence. ----
 
@@ -345,7 +351,7 @@ where = "hp"
 id = "root-attach-pod-as-keys-user"
 title = "ccsbx-root attach on a pod session runs kubectl as the launch user (ccsbx-launch, never the signer's own user) on a pty and serves the owner's terminal from a credential-less process (ccsbx-term) through a filter that drops OSC/DCS/APC/PM/SOS, C1 controls and every reply-provoking query, for the owner or root only, and only after the pod's live UID equals the one recorded at create, with the server and CA from a root-owned file on kubectl's command line, every file kubectl reads owned by the keys user or root and not writable by others, a keys user that is neither the caller nor the service user, and a rebuilt environment; the docker verbs refuse a pod session"
 suite = "keys"
-allow = "tests/twin-go.sh ./internal/rootcmd TestAttachToAPodRunsKubectlAsTheKeysUserAfterTheUIDCheck"
+allow = "tests/twin-go.sh ./internal/rootcmd TestAttachToAPodStartsTheSessionForTheRightUsersAndTouchesNothingItself && tests/twin-go.sh ./internal/rootcmd TestTheLaunchUsersProcessChecksTheLivePodThenExecsKubectl"
 block = "tests/twin-go.sh ./internal/rootcmd TestAttachExecRefusesEveryoneButTheLaunchUserAndAnyPodButTheRecordedOne && tests/twin-go.sh ./internal/rootcmd TestAttachToAPodIsRefusedWithoutARecordedUID && tests/twin-go.sh ./internal/rootcmd TestAttachToAPodRefusesWhatTheOwnerCouldSwap && tests/twin-go.sh ./internal/rootcmd TestTheLaunchAndTerminalUsersAreNobodyElse && tests/twin-go.sh ./internal/rootcmd TestOnlyTheOwnerOrRootAttachesToAPod && tests/twin-go.sh ./internal/rootcmd TestAttachToAPodRefusesACredentialOthersCanRead && tests/twin-go.sh ./internal/rootcmd TestGcLeavesAPodSessionAlone && tests/twin-go.sh ./internal/rootcmd TestPodSessionsAreOnlyAttachable && tests/twin-go.sh ./internal/rootcmd TestK8sConfigKeysAreValidated && tests/twin-go.sh ./internal/rootcmd TestAttachToAPodTakesOnlyAPlausibleTERM && tests/twin-go.sh ./internal/termfilter TestDropsWhatActs && tests/twin-go.sh ./internal/termfilter TestPassesWhatDraws && tests/twin-go.sh ./internal/termfilter TestPiecesDoNotMatter && tests/twin-go.sh ./internal/termfilter TestAnUnterminatedStringIsAbandoned && tests/twin-go.sh ./internal/rootcmd TestThePtySessionFiltersWhatTheChildWritesAndPassesWhatTheOwnerTypes && tests/twin-go.sh ./internal/rootcmd TestAFailedDropKillsTheChildAndSendsNothing"
 invariants = [8]
 backends = ["k8s"]
@@ -1636,7 +1642,7 @@ id = "hub-spoke-registers"
 title = "hostd registers its fenced sessions on the real hub (B11, a test hub on a spare port) and receives a test frame whose ack reaches the waiting /deliver; a spoke credential others can read or write is refused"
 suite = "msg"
 allow = "tests/hub-spoke-test.sh"
-block = "tests/twin-go.sh ./cmd/ccsbx-hostd TestHubTokenFileModesAndShape"
+block = "tests/twin-go.sh ./cmd/ccsbx-hostd TestHubTokenFileModesShapeAndKind"
 invariants = [13]
 backends = ["unit"]
 where = "hp"
@@ -2036,3 +2042,76 @@ invariants = [13]
 backends = ["unit"]
 where = "any"
 
+
+# ---- policy server (docs/policy-server.md, cc-sandbox:#2g3s). The Block twins are the "this must be denied"
+# set of Tomas's note, open question 7. Unit level: the server over a real unix socket, callers by SO_PEERCRED.
+
+[[rule]]
+id = "policy-bound-to-session"
+title = "an approved policy is used only by the session generation it is bound to: another sid, the next gen, hp-host or a pending proposal get nothing"
+suite = "approvals"
+allow = "tests/twin-go.sh ./policy/server TestPolicyBoundToSessionAllow"
+block = "tests/twin-go.sh ./policy/server TestPolicyBoundToSessionBlock"
+invariants = [14]
+backends = ["unit"]
+where = "any"
+
+[[rule]]
+id = "policy-approve-needs-code"
+title = "approval needs a fresh TOTP code from Tomas's phone and the digest he was shown; a missing, wrong or replayed code, a wrong digest or a non-admin uid approves nothing, and wrong codes lock"
+suite = "approvals"
+allow = "tests/twin-go.sh ./policy/server TestApproveNeedsCodeAllow"
+block = "tests/twin-go.sh ./policy/server TestApproveNeedsCodeBlock"
+invariants = [14]
+backends = ["unit"]
+where = "any"
+
+[[rule]]
+id = "policy-caller-uids"
+title = "each caller gets only its verbs (hostd proposes, the endpoint decides, Tomas administers); a uid in no list, such as a fence, gets nothing"
+suite = "approvals"
+allow = "tests/twin-go.sh ./policy/server TestCallerUIDsAllow"
+block = "tests/twin-go.sh ./policy/server TestCallerUIDsBlock"
+invariants = [14]
+backends = ["unit"]
+where = "any"
+
+[[rule]]
+id = "policy-must-deny"
+title = "decide denies what the approved policy does not cover: another action or entity, a forbid (also one that errors), over-quota (charged only on allow, kept across a restart), revoked, expired, uncheckable arguments, a caller-filled tally, a policy naming its principal; no argument value reaches the audit"
+suite = "approvals"
+allow = "tests/twin-go.sh ./policy/server TestMustDenyAllow"
+block = "tests/twin-go.sh ./policy/server TestMustDenyBlock"
+invariants = [14]
+backends = ["unit"]
+where = "any"
+
+[[rule]]
+id = "policy-template-resource"
+title = "a template auto-approves only an exact match with the resource the task's starter bound (with a code); another resource or no bind waits for Tomas with a diff, or is rejected per profile"
+suite = "approvals"
+allow = "tests/twin-go.sh ./policy/server TestTemplateResourceAllow"
+block = "tests/twin-go.sh ./policy/server TestTemplateResourceBlock"
+invariants = [14]
+backends = ["unit"]
+where = "any"
+
+[[rule]]
+id = "grant-principal-from-hostd"
+title = "a grant.request is proposed with hostd's stamp (outbox sid/gen, record profile), never an identity from the body; no record or no policy text proposes nothing"
+suite = "approvals"
+allow = "tests/twin-go.sh ./cmd/ccsbx-hostd TestGrantPrincipalFromHostdAllow"
+block = "tests/twin-go.sh ./cmd/ccsbx-hostd TestGrantPrincipalFromHostdBlock"
+invariants = [14]
+backends = ["unit"]
+where = "any"
+
+[[rule]]
+id = "grant-fails-closed"
+title = "a policy server that is down, errors, answers garbage or hangs grants nothing: the session gets policy_unavailable"
+suite = "approvals"
+allow = "tests/twin-go.sh ./cmd/ccsbx-hostd TestGrantFailsClosedAllow"
+block = "tests/twin-go.sh ./cmd/ccsbx-hostd TestGrantFailsClosedBlock"
+invariants = [14]
+backends = ["unit"]
+where = "any"

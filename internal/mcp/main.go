@@ -81,7 +81,8 @@ add: write <DIR>/NAME.json (0644, atomically). Refuses to replace an existing fi
   --header NAME           url servers: the header that carries the key, e.g. Authorization or
                           X-Api-Key (not Host, Content-*, Accept, Mcp-*, X-Ccsbx-*, hop-by-hop)
   --key-prefix P          url servers: text before the key, e.g. "Bearer " (printable ASCII, <= 32)
-  --key-env VAR           run servers: the env var the child gets the key in (not PATH, HOME, LD_*, ...)
+  --key-env VAR           run servers: the env var the child gets the key in (not PATH, HOME, LANG,
+                          LD_*, LC_*, NODE_*, NPM_CONFIG_*, PYTHON*, PERL*, RUBY*, GIT_*, ...)
   --registry DIR          (default /etc/ccsbx/mcp, or CCSBX_MCP_REGISTRY)
   --force                 replace an existing entry
 
@@ -90,8 +91,10 @@ User=ccsbx-mcp-NAME) and serve it as streamable HTTP (POST /mcp) on a unix socke
 --allow-uid (SO_PEERCRED), so the only way to the server is through the endpoint's policy check. The
 key file is read once at start (0600, owned by this uid) and given to the child as $KEY_ENV; the child
 gets no other variable of ours (PATH, HOME, LANG=C.UTF-8 only). One child serves every caller: ids are
-renumbered, the first initialize is kept and replayed, requests from the child are refused, a child
-that exits is restarted with backoff (1 s .. 30 s) and its pending calls get an error.
+renumbered, the first initialize is kept and replayed (to later callers and to a restarted child),
+callers' notifications are dropped (a cancel would reach another caller's call), requests from the
+child are refused, a child that exits is restarted with backoff (1 s .. 30 s) and its pending calls
+get an error.
   --allow-uid LIST        uids that may connect (the endpoint's; comma-separated)         (required)
   --registry DIR          (default /etc/ccsbx/mcp)
   --socket PATH           (default /run/ccsbx-mcp-wrap-NAME/mcp.sock, the unit's RuntimeDirectory)

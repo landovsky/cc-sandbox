@@ -39,7 +39,7 @@ Source column: `file:line` in `docs/`, or a cc-tree node id (`#xxxx`).
 | Item | Why it matters for a company | Size | Source | Blocker |
 |---|---|---|---|---|
 | Open web route: any process in the fence reaches any public host on 443 (a logged tunnel; private addresses and a short deny list are refused) | Anything in the fence can send company data to any public host. Solo accepted it (Q19, 455v); a company will not | M | cc-unified-model.md:256, :344; #6v2c; #455v | **yes** |
-| Package mirrors (U15b) and a per-profile allowlist are the planned fix for the open route | The fix for the row above | M | cc-unified-model.md:263; cc-unified-model-build-plan.md:1158 | yes (with the row above) |
+| Package mirrors (U15b) and a per-profile allowlist are the planned fix for the open route. The allowlist is built (#5qvc: profile `web: {mode: allowlist, allow: [...]}`, checked by the egress door on every CONNECT); no shipped profile uses it yet, and mirrors are not built | The fix for the row above | M | cc-unified-model.md:263; cc-unified-model-build-plan.md:1158 | yes (with the row above) |
 | No second layer under the egress door (systemd `IPAddressDeny`, `TasksMax`, tunnel cap) | One bug in the door's address check has nothing behind it | S | backlog-security.md:29, :53 | no |
 | Runaway cost: only the vendor's monthly cap; the doors keep no budgets | A looping session spends the company's money, or one person's plan window | M | cc-unified-model.md:340; #24wy | no (yes if keys are company-paid) |
 | Redaction misses what rules cannot detect; tool results are not scanned | Personal data in logs or query results reaches the agent and the vendor | L | cc-unified-model.md:334; mcp-endpoint.md:462 | no |

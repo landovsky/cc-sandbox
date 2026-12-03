@@ -34,7 +34,9 @@ var (
 // Config is every tunable of the server (all reachable as ccsbx-policy serve flags).
 type Config struct {
 	AdminUIDs, ProposeUIDs, DecideUIDs map[int]bool
-	Escalate                           map[string]string // profile -> human|reject; "*" is the default
+	// ReportUIDs may only report web use (the egress door); DecideUIDs may report too.
+	ReportUIDs map[int]bool
+	Escalate   map[string]string // profile -> human|reject; "*" is the default
 	// Entities maps a server to the entity its tools act on: the argument named Arg (a string) becomes
 	// the Cedar resource Type::"<value>", a child of Tool::"<server>/<tool>". A server with no entry,
 	// or a call without that argument, has the resource Tool::"<server>/<tool>".
@@ -926,6 +928,7 @@ func (s *Server) evaluate(req *DecideReq) (Decision, *charge) {
 		ctx["tally"] = cedar.NewRecord(cedar.RecordMap{
 			"calls": cedar.NewRecord(by), "total_calls": cedar.Long(t.Calls),
 			"bytes_in": cedar.Long(t.BytesIn), "bytes_out": cedar.Long(t.BytesOut),
+			"web_requests": cedar.Long(t.WebRequests), "web_bytes_out": cedar.Long(t.WebBytesOut), "web_bytes_in": cedar.Long(t.WebBytesIn),
 		})
 		return cedar.Request{
 			Principal: principalUID(req.Principal),
@@ -974,18 +977,30 @@ func entities(p Principal) cedar.EntityMap {
 	return cedar.EntityMap{uid: cedar.Entity{UID: uid, Attributes: cedar.NewRecord(attrs)}}
 }
 
+// report adds a call's after-the-fact sizes to the principal's tally: the MCP endpoint's bytes_in, and
+// the egress door's web use (web_requests, web_bytes_out, web_bytes_in; #5qvc). A --report-uids
+// caller (the door) may send web fields only, so it can't charge MCP bytes.
 func (s *Server) report(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.gate(w, r, s.cfg.DecideUIDs); !ok {
+	uid, ok := s.gate(w, r, s.cfg.DecideUIDs, s.cfg.ReportUIDs)
+	if !ok {
 		return
 	}
 	var req struct {
-		V         int       `json:"v"`
-		RequestID string    `json:"request_id"`
-		Principal Principal `json:"principal"`
-		BytesIn   int64     `json:"bytes_in"`
+		V           int       `json:"v"`
+		RequestID   string    `json:"request_id"`
+		Principal   Principal `json:"principal"`
+		BytesIn     int64     `json:"bytes_in"`
+		WebRequests int64     `json:"web_requests"`
+		WebBytesOut int64     `json:"web_bytes_out"`
+		WebBytesIn  int64     `json:"web_bytes_in"`
 	}
-	if err := decode(r, &req); err != nil || req.V != 1 || req.BytesIn < 0 {
-		fail(w, 400, "bad_request", "want {v:1, request_id, principal, bytes_in}")
+	if err := decode(r, &req); err != nil || req.V != 1 || req.BytesIn < 0 || req.WebRequests < 0 || req.WebBytesOut < 0 || req.WebBytesIn < 0 {
+		fail(w, 400, "bad_request", "want {v:1, request_id, principal, bytes_in, web_requests?, web_bytes_out?, web_bytes_in?}, none negative")
+		return
+	}
+	if !s.cfg.DecideUIDs[uid] && (req.BytesIn != 0 || req.Principal.Kind != "session") {
+		s.auditLine(map[string]any{"event": "refused_caller", "path": r.URL.Path, "uid": uid, "why": "report-only caller: web use of a session only"})
+		fail(w, http.StatusForbidden, "caller_not_allowed", "this uid may report a session's web use only")
 		return
 	}
 	key, err := req.Principal.Key()
@@ -1000,10 +1015,18 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request) {
 		t = &Tally{ByAction: map[string]int64{}}
 		s.st.Tally[key] = t
 	}
+	prev := *t
 	t.BytesIn += req.BytesIn
-	s.auditLine(map[string]any{"event": "report", "key": key, "bytes_in": req.BytesIn, "request_id": trunc(req.RequestID, 64)})
+	t.WebRequests += req.WebRequests
+	t.WebBytesOut += req.WebBytesOut
+	t.WebBytesIn += req.WebBytesIn
+	line := map[string]any{"event": "report", "key": key, "bytes_in": req.BytesIn, "request_id": trunc(req.RequestID, 64)}
+	if req.WebRequests != 0 || req.WebBytesOut != 0 || req.WebBytesIn != 0 {
+		line["web_requests"], line["web_bytes_out"], line["web_bytes_in"] = req.WebRequests, req.WebBytesOut, req.WebBytesIn
+	}
+	s.auditLine(line)
 	if err := s.st.SaveTally(); err != nil {
-		t.BytesIn -= req.BytesIn
+		*t = prev
 		fail(w, 503, "store_unavailable", "tally not writable")
 		return
 	}

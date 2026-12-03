@@ -2,7 +2,8 @@
 // because the web route is open by decision (Q19, 455v): any public host on 443 is allowed, so the
 // door's whole job is to keep "public" honest. That means no private, tailnet, loopback,
 // link-local or node address, judged on the RESOLVED address and never on the name (DNS
-// rebinding), plus a small fixed deny list of paste sites, gists and URL shorteners.
+// rebinding), plus a small fixed deny list of paste sites, gists and URL shorteners. A profile may
+// narrow the route to an allow list of names (CheckWeb, #5qvc); the open route stays the default.
 
 package egress
 
@@ -16,6 +17,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/landovsky/cc-sandbox/internal/profile"
 )
 
 // DefaultDeny is the built-in deny list (decision 455v): places made for dropping text where anyone
@@ -127,6 +130,21 @@ func Target(rt string) (host string, ip netip.Addr, err error) {
 		return "", netip.Addr{}, refuse("refused-target", "not a host name")
 	}
 	return h, netip.Addr{}, nil
+}
+
+// CheckWeb applies the session profile's web mode (#5qvc): open passes; allowlist passes only a
+// name on its list, never an IP literal (lit valid). The deny list and address checks are separate.
+func CheckWeb(prof *profile.Profile, host string, lit netip.Addr) error {
+	if prof.WebMode() == profile.WebOpen {
+		return nil
+	}
+	if lit.IsValid() {
+		return refuse("refused-allowlist", "profile %s is allowlist: an IP literal is on no list", prof.Name)
+	}
+	if !prof.WebAllows(host) {
+		return refuse("refused-allowlist", "not on profile %s's web allow list", prof.Name)
+	}
+	return nil
 }
 
 // CheckHost refuses a name on the deny list. IP literals are not checked here (they get CheckAddrs).

@@ -709,6 +709,30 @@ backends = ["unit"]
 where = "hp"
 
 [[rule]]
+id = "webfetch-allowlist"
+title = "an allowlist profile's session reaches only the hosts on its list; off-list is refused and logged"
+suite = "doors"
+# #5qvc: Tomas's note, "a network egress proxy with a domain allowlist and logging". Open stays the default
+# (455v); the allow twin also proves open mode is unchanged.
+allow = "tests/go-test.sh ./internal/egress 'TestWebAllowlistPassesListedHosts$|TestOpenModeIsUnchanged$'"
+block = "tests/go-test.sh ./internal/egress 'TestWebAllowlistRefusesOffListHostAndLogsIt$|TestUnknownProfileIsRefusedNotOpen$'"
+invariants = [4, 9]
+backends = ["unit"]
+where = "hp"
+
+[[rule]]
+id = "webfetch-bytes-tally"
+title = "a session's web bytes and tunnels reach the policy server's per-session tally"
+suite = "doors"
+# #5qvc: "byte counts ... from the egress proxy ... all in the same per-session tally". The door reports,
+# the policy server counts and shows them to Cedar; a report-only uid can't decide or charge MCP bytes.
+allow = "tests/go-test.sh ./internal/egress 'TestWebBytesReachTheTally$|TestPolicyReporterSpeaksTheReportContract$|TestTallyOutageNeverHoldsATunnel$'"
+block = "tests/twin-go.sh ./policy/server TestReportOnlyCallerIsTheEgressDoorsLeastPrivilege"
+invariants = [9]
+backends = ["unit"]
+where = "hp"
+
+[[rule]]
 id = "websearch-through-model-door"
 title = "web search goes provider-side through the model door"
 suite = "doors"

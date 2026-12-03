@@ -28,7 +28,7 @@ func TestHelpListsEveryFlagAndStartsNothing(t *testing.T) {
 		t.Fatalf("--help exit %d", code)
 	}
 	for _, f := range []string{"--listen", "--keyring", "--machines-dir", "--aud", "--state", "--owner-listen", "--log",
-		"--deny-file", "--deny-cidr", "--recheck", "--dial-timeout", "--max-tunnels", "--print-deny", "--check", "Recipes:"} {
+		"--deny-file", "--deny-cidr", "--recheck", "--dial-timeout", "--max-tunnels", "--print-deny", "--check", "--profile", "--policy-socket", "--report-timeout", "allowlist", "Recipes:"} {
 		if !strings.Contains(out, f) {
 			t.Errorf("--help does not mention %s", f)
 		}
@@ -97,6 +97,20 @@ func TestCheckSaysWhyWithoutConnecting(t *testing.T) {
 	}
 	if code, out, _ := run("--check", "93.184.215.14:22"); code != 1 || !strings.Contains(out, "443") {
 		t.Fatalf("%d %q", code, out)
+	}
+}
+
+// --check --profile judges as a session of that embedded profile would be judged (#5qvc); a shipped
+// profile is open, and --profile alone or an unknown one is a usage error, not a silent open.
+func TestCheckWithProfile(t *testing.T) {
+	if code, out, _ := run("--check", "93.184.215.14", "--profile", "dev-default"); code != 0 || !strings.Contains(out, "allowed") {
+		t.Fatalf("open profile: %d %q", code, out)
+	}
+	if code, _, e := run("--check", "93.184.215.14", "--profile", "dev-gone"); code != 2 || !strings.Contains(e, "not approved") {
+		t.Fatalf("unknown profile: %d %q", code, e)
+	}
+	if code, _, e := run("--profile", "dev-default", "--listen", "127.0.0.1:1"); code != 2 || !strings.Contains(e, "--check") {
+		t.Fatalf("--profile without --check: %d %q", code, e)
 	}
 }
 

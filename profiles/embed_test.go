@@ -75,3 +75,22 @@ func TestDevMCPProfilesGrantExactlyTheirServers(t *testing.T) {
 		}
 	}
 }
+
+// Every shipped profile's web route is open (decision 455v, #5qvc): an allow list arrives in a
+// profile of its own, so a rebuild can't quietly narrow tomorrow's sitting or C25.
+func TestShippedProfilesKeepTheOpenWebRoute(t *testing.T) {
+	ents, err := files.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		name := e.Name()[:len(e.Name())-len(".json")]
+		p, err := Load(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.WebMode() != "open" {
+			t.Errorf("%s: web mode %s; a non-open shipped profile is a decision for Tomas", name, p.WebMode())
+		}
+	}
+}

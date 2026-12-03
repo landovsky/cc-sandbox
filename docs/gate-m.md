@@ -302,6 +302,7 @@ sudo systemctl restart ccsbx-hostd.service
 - **Repo form in helper mode and pods is `not_built`** (step 6). Starts by `workdir.path` work everywhere.
 - **The hub is still the docker container.** relay-mint and pod relays refuse cleanly (no hub secret, no `hub_url`); fenced-to-unfenced-manager messages wait for the hub spoke. After the reboot you manage the hub container with `sudo docker`.
 - **No doors before M1:** `revoke_doors` is empty, so pod tokens are not revoked at the end of a generation; they expire by themselves.
+- **The egress door's web route (FD4, `ccsbx egress`) is built, not installed.** Once the `ccsbx-doors` network exists (FD1), install it as root: `sudo units/egress-install.sh --keyring <door keyring> --apply`. Run it once without `--apply` first: it prints every step. It adds the user `ccsbx-egress`, `/etc/ccsbx/egress.env` (listen = the `ccsbx-doors` gateway, port 8081), the unit `ccsbx-egress.service` and the only inbound hole, `ufw allow in on <ccsbx-doors bridge> to <gateway> port 8081 proto tcp`. Then put `docker_doors egress=http://<gateway>:8081` in the root config and check with `ccsbx egress --check example.com` (allowed) and `ccsbx egress --check 10.0.0.1` (refused).
 - Nothing in this document starts a pod: a pod needs the launcher kubeconfig (LATER, first item).
 
 ## LATER (not needed for the fenced day on hp; kept, not dropped)

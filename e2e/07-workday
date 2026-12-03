@@ -1,111 +1,369 @@
 #!/usr/bin/env bash
-# e2e/07-workday — C25: a fenced agent can do a typical day's work (plan §3 C25). One scripted e2e session in a fence.
-# REAL before Gate M (direct docker mode, the fence image, a forwarder with the C18 stub door behind it on the session's
-# own network): the brief; REAL Claude Code in the fence talking to the model only through the forwarder (and getting the
-# stub's STUB-OK, holding no credential); git read verbs in the fence on a real repo; files edited by the fence's uid;
-# `git commit` and `git push` in the fence becoming REQUESTS in the outbox (never history written by the fence).
-# What is NOT the agent: the stub only says text or calls a catalog tool, so the repo/edit/git steps are commands run in
-# the fence as the agent's shell would run them, and the names say so. Everything that needs the doors, the cluster,
-# root or the ccf client layer is a SKIP naming the piece. A step is never run unfenced and counted as a pass.
+# e2e/07-workday — C25 (#5bb2): a fenced agent does a typical day's work on ~/git/kopernici-web, one TAP line per step of the
+# Accept. It exists because C25 passing fenced on hp is go-live for the fenced-day milestone: every step must be ok.
+#
+# Each line starts with the Accept step it proves (A1..A15, gaps G1/G2, install I1..I3, product findings F1..F4), so the
+# map is the output itself:
+#   A1 brief · A2 read repo+git · A3 edit · A4 build+tests with package installs over the open web route (logged) ·
+#   A5 commit by the host · A6 push of its own branch by the host as owner · A7 PR · A8 force-push / push to main refused ·
+#   A9 message the manager and get a reply · A10 tree verbs outcome/checkpoint/question/done · A11 web search via the
+#   model door · A12 web fetch via the egress door, logged with sid+host · A13 private / tailnet address refused ·
+#   A14 subagent · A15 resume after a restart · G1 MCP is ccf only (52da) · G2 a grant gets a clean not_built, the
+#   session carries on (2rvs) · I1.. the real install (helper mode, host-service doors, real model, GitHub).
+#
+# MODES (E2E_WORKDAY_MODE):
+#   direct (default; before Gate M): docker as the caller, NOT evidence. Real pieces: the fence image (FD5 Ruby) with the
+#     ccf client layer as a candidate image, the forwarder (fwd), the stub model door (C18) behind it, the REAL egress door
+#     (`ccsbx egress`, FD4) in a container on a scratch --internal doors network, hostd (direct) doing git.commit /
+#     git.push / git.pr as the owner (FD3) against a LOOPBACK https remote (e2e/gitremote; GitHub is never reached), a fake
+#     gh, a second fenced session as the manager. The agent's steps are commands run in the fence as its shell would run
+#     them ("[fence shell]") or a REAL Claude Code driven by the stub ("[stub agent]"). Steps that need the install are
+#     `skip: before gate M: <what>`. After Gate M tomas has no docker: direct mode then needs a user in the docker group.
+#   installed (after Gate M + the installs): e2e/workday-installed, a real agent; `e2e/07-workday --help-installed`.
+#
+# Tunables (env): E2E_WORKDAY_REPO (default ~/git/kopernici-web), E2E_WORKDAY_BRANCH (default test/rspec-c25; cloned, the
+#   source repo is never written), E2E_WORKDAY_EXAMPLES (RSpec examples expected, default 16), E2E_WORKDAY_FETCH_URL (the
+#   public page fetched through the egress door, default https://example.com/), E2E_WORKDAY_PRIVATE (names that resolve to
+#   private / loopback / tailnet addresses, default "10.0.0.1.nip.io localtest.me 100.100.100.100.nip.io"),
+#   E2E_WORKDAY_BUNDLE_TIMEOUT (seconds, default 900), E2E_WORKDAY_LAYOUT (linked: a `git worktree add` of the clone, the
+#   shape a real day uses; separate: a worktree with its own separate gitdir, which the fence can read today, see F2), GO
+#   (go binary, default ~/.local/go/bin/go), plus lib.sh's.
+# Recipes:
+#   e2e/run 07-workday                                   the direct run (one TAP stream, ~5-10 min, network needed)
+#   E2E_WORKDAY_LAYOUT=separate e2e/run 07-workday       the same with the layout the fence can read until F2 is fixed
+#   E2E_KEEP=1 e2e/07-workday                            keep the realm and containers to look at (logs: see below)
+#   e2e/07-workday --help | --help-installed             this text / the installed mode; runs nothing
+# Logs (in $E2E_ROOT): hostd.log, fwd.log, egress/egress.log (the door's JSON lines), gitremote.log, gh.calls, bundle.log,
+#   rspec.log, rspec2.log.
+case "${1:-}" in
+  -h|--help) sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+  --help-installed) sed -n '/^# INSTALLED-MODE-HELP/,/^# END-INSTALLED-MODE-HELP/p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+esac
 . "$(dirname "$0")/lib.sh"; e2e_init
 
-# 1. receives its brief — the daemon side
-spec e2e:workday lid-w1 's/"text":"say hi"/"text":"E2E:workday"/' > "$E2E_ROOT/w1.json"
-out="$("$CCSBX" start --launcher none --json --spec "$E2E_ROOT/w1.json" 2>&1)"; rc=$?
-sid="$(e2e_sid "$out")"
-[ $rc -eq 0 ] && [ -n "$sid" ] \
-  && ok "the workday session starts under e2e-default and billing=stub with its brief (daemon side)" \
-  || bad "the workday session starts with its brief" "rc=$rc $out"
+MODE="${E2E_WORKDAY_MODE:-direct}"
+SRC="${E2E_WORKDAY_REPO:-$HOME/git/kopernici-web}"
+BRANCH="${E2E_WORKDAY_BRANCH:-test/rspec-c25}"
+EXAMPLES="${E2E_WORKDAY_EXAMPLES:-16}"
+FETCH_URL="${E2E_WORKDAY_FETCH_URL:-https://example.com/}"
+PRIVATE="${E2E_WORKDAY_PRIVATE:-10.0.0.1.nip.io localtest.me 100.100.100.100.nip.io}"
+BTO="${E2E_WORKDAY_BUNDLE_TIMEOUT:-900}"
+LAYOUT="${E2E_WORKDAY_LAYOUT:-linked}"
+GO="${GO:-$HOME/.local/go/bin/go}"
+HOSTD="${CCSBX_HOSTD_BIN:-$(dirname "$CCSBX")/ccsbx-hostd}"
+gm() { skip "$1" "before gate M: $2"; }   # a step only the real install can prove
 
-stub_note="a session on a CANDIDATE image (this script runs on the base image, which has no client layer); the verbs are real in 03-verbs"
-S() { skip "$1" "needs $2"; }
+# INSTALLED-MODE-HELP
+# E2E_WORKDAY_MODE=installed e2e/07-workday   (after Gate M and the installs; never as root; no docker needed)
+# Runs e2e/workday-installed: a REAL Claude Code in the fence, started through the real install (hostd helper mode ->
+# ccsbx-root run), on the real model through the model door, follows e2e/workday-brief.txt; the checks read hostd's
+# journal (ccsbx events), the door journals (journalctl, tomas is in adm) and GitHub (gh). See e2e/workday-installed --help
+# for its tunables; E2E_WORKDAY_NODE (a node for the run) is required, and the manager E2E_WORKDAY_MANAGER must answer the
+# agent's message. Written before Gate M and never run: tomorrow's first run is its first run.
+# END-INSTALLED-MODE-HELP
+case "$MODE" in
+  installed)
+    # the direct-mode realm e2e_init set up is not used: the real daemon's state, socket and profiles are
+    env -u CCSBX_STATE -u CCSBX_ROOT -u CCSBX_TMUX_SOCKET -u CCSBX_PROFILES -u CCSBX_PINS -u CCSBX_WORKTREE_ROOT -u CC_TREE_REPO \
+      "$REPO/e2e/workday-installed"
+    exit 0;;
+  direct) ;;
+  *) echo "e2e/07-workday: E2E_WORKDAY_MODE must be direct or installed" >&2; exit 2;;
+esac
 
-if [ -z "$sid" ]; then
-  bad "a fence for the workday session" "no sid, nothing to run"
-elif ! have_image; then
-  S "a real Claude Code in the fence reaches the model only through the forwarder and gets the stub's answer" "the fence image $E2E_IMAGE (U1a local build; never pulled)"
-  S "the agent reads the repo and git (log, diff, blame) inside the fence"      "the fence image $E2E_IMAGE"
-  S "it edits files in its worktree"                                            "the fence image $E2E_IMAGE"
-  S "it commits and pushes: both become requests in the outbox"                 "the fence image $E2E_IMAGE"
+# the steps only the install proves, printed in every direct run so the count is honest
+gate_m_lines() {
+  gm "I1 the session runs under the real install: hostd as ccsbx in helper mode, ccsbx-root run mints the token (signer --allow-root) and starts fwd (FD1), the image pinned by digest" "Gate M + install-linux.sh (gate-m.md); direct mode runs docker as the caller"
+  gm "I2 a REAL model agent (not the stub) drives every step from its brief" "the model door ccsbx model (FD2) installed with the real setup-token, the fence digest in pins.toml (55b2); E2E_WORKDAY_MODE=installed"
+  gm "A11 web search goes provider-side through the model door, logged with web_search > 0" "FD2 with the real credential (a stub cannot search); U4s measured that it works through a gateway"
+  gm "I3 the egress door runs as the host service ccsbx-egress on the ccsbx-doors gateway, behind its ufw hole" "egress-install.sh --apply + the Docker 29 --internal gateway probe (gate-m.md 11b); here the door is a container on a scratch doors network"
+  gm "A6 the push goes to github.com/landovsky/kopernici-web through ccsbx-root git-push with the scoped token (git_creds=token)" "Gate M (root verbs, /etc/ccsbx/github-token); here hostd pushes as the owner to a loopback https remote"
+  gm "A7 the PR is a real GitHub PR (gh with the scoped token)" "Gate M + /usr/bin/gh root-owned; here gh is a fake that records its call"
+  gm "A9 the manager is the real (unfenced) manager session, reached through the session-bus hub, and its reply comes back the same way" "dotfiles n1-c/n1-f deploy (2xq4) + hostd --hub-url; here the manager is a second fenced session on hostd's local router"
+  gm "A10 the verbs land on the session's node in the live tree (cockpit up, cc-tree follow)" "dotfiles deploy (2xq4: cockpit and verb writer); the cockpit leg runs against a scratch tree in e2e/03-verbs"
+}
+
+why=""
+have_image || why="the fence image $E2E_IMAGE (image/build.sh; FD5 Ruby)"
+[ -z "$why" ] && [ ! -x "$HOSTD" ] && why="bin/ccsbx-hostd (make build)"
+[ -z "$why" ] && ! git -C "$SRC" rev-parse -q --verify "$BRANCH^{commit}" >/dev/null 2>&1 && why="$SRC with branch $BRANCH (E2E_WORKDAY_REPO / E2E_WORKDAY_BRANCH)"
+[ -z "$why" ] && [ ! -x "$GO" ] && why="the go toolchain at $GO (builds e2e/gitremote; set GO)"
+[ -z "$why" ] && ! e2e_candidate && why="the ccf client layer as a candidate image: $E2E_CAND_WHY"
+if [ -n "$why" ]; then
+  bad "the workday can run in direct mode" "needs $why"
+  gate_m_lines; exit 0
+fi
+IMG="$E2E_CAND"
+
+# ---- the repo: a clone of the branch (never the source), a worktree on the session branch, origin = the real GitHub URL
+SB="c25/e2e-$$"
+KW="$(mktemp -d /var/tmp/ccsbx-cc-XXXXXX)"; echo "$KW" >> "$E2E_ROOT/trash"; chmod 0755 "$KW"
+e2e_work   # here, not inside the pipeline below (a subshell would lose E2E_WORK)
+W="$E2E_WORK"
+if [ "$LAYOUT" = separate ]; then
+  # a worktree whose .git file points at a whole gitdir outside it (git clone --separate-git-dir), with the back-reference
+  # file ResolveGitDir asks for: the fence mounts that gitdir and can read all of it
+  git clone -q --no-hardlinks --branch "$BRANCH" --separate-git-dir="$KW/kw.git" "$SRC" "$W" 2>"$E2E_ROOT/clone.err" \
+    && echo "$W/.git" > "$KW/kw.git/gitdir" && git -C "$W" switch -q -c "$SB" 2>>"$E2E_ROOT/clone.err" \
+    || { bad "clone $SRC $BRANCH (separate gitdir)" "$(cat "$E2E_ROOT/clone.err")"; exit 0; }
+  GITDIR="$KW/kw.git"
 else
-  # the worktree is a real repo made by the owner; the fence's uid will read and write it
-  W="$E2E_WORK"
-  git -C "$W" init -q -b main && printf 'one\n' > "$W/a.txt" && printf '#!/bin/sh\necho hi\n' > "$W/run.sh" && chmod 0755 "$W/run.sh" \
-    && git -C "$W" add -A && git -C "$W" -c user.name=e2e -c user.email=e2e@localhost commit -q -m "base commit" && chmod -R a+rwX "$W"
-  export CCSBX_IMAGE="$E2E_IMAGE"
-  "$CCSBX" run --sid "$sid" --image "$E2E_IMAGE" --base-url http://fwd:8080/stub -- sleep 150 >"$E2E_ROOT/run.log" 2>&1 &
-  E2E_PIDS+=("$!")
-  c="ccsbx-$sid-g1"
-  if e2e_wait 30 docker inspect "$c"; then
-    ok "the fence for the workday session is up (ccsbx run, real image, base URL = the forwarder's stub route)"
-    # this is the BASE image: no client layer, so the managed settings must not wire hooks or the ccf server onto files that are not there
-    # (a missing hook script is a python exit 2, which Claude Code treats as BLOCKING: every prompt would be refused)
-    ms="$(cat "$CCSBX_STATE/s/$sid/g1/managed/managed-settings.json" 2>/dev/null)"
-    { ! grep -q '"hooks"\|/opt/ccf' <<<"$ms" && grep -q 'carries no client layer' "$E2E_ROOT/run.log"; } \
-      && ok "the base image has no client layer, so its session gets no hooks, statusLine or ccf server (and says so), instead of hooks that would block every prompt" \
-      || bad "a layer-less image gets no hooks" "$(grep -c hooks <<<"$ms") hooks mention(s); run.log: $(head -c 200 "$E2E_ROOT/run.log")"
-    # the repo here was made by the host user, a real session's worktree is prepared for the fence's uid by the daemon:
-    # so git is told the directory is safe (this is the test's convenience, not something the fence may do to its own gitdir)
-    gx=(-e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e "GIT_CONFIG_VALUE_0=$W" -e CCSBX_GIT_TIMEOUT=2)
-    fx() { docker exec -w "$W" "${gx[@]}" "$c" "$@"; }
+  git clone -q --no-hardlinks --branch "$BRANCH" "$SRC" "$KW/kw" 2>"$E2E_ROOT/clone.err" || { bad "clone $SRC $BRANCH" "$(cat "$E2E_ROOT/clone.err")"; exit 0; }
+  git -C "$KW/kw" worktree add -q -b "$SB" "$W" "$BRANCH" 2>"$E2E_ROOT/wt.err" || { bad "a worktree on $SB" "$(cat "$E2E_ROOT/wt.err")"; exit 0; }
+  GITDIR="$KW/kw/.git"
+fi
+git -C "$W" remote set-url origin https://github.com/landovsky/kopernici-web.git
+spec e2e:workday lid-wd1 "s/\"text\":\"say hi\"/\"text\":\"C25 e2e workday: read, edit, test, commit, push, PR, report.\"/" \
+  | sed 's/"node":"cc-sandbox:2f3e"/"node":"e2e:manager"/' > "$E2E_ROOT/wd.json"
+base_sha="$(git -C "$W" rev-parse HEAD)"
+chmod -R a+rwX "$W"; chmod -R a+rX "$GITDIR"   # the fence's uid writes the worktree and reads the gitdir (the daemon prepares this on hp)
 
-    # 2. the model: only through the forwarder
-    if e2e_fwd "$sid"; then
-      ok "the forwarder with the stub door behind it joins the session's network as 'fwd', holding the token and key (the fence holds neither)"
-      got="$(timeout 90 docker exec "$c" claude -p "E2E:hi" 2>&1)"
-      grep -q STUB-OK <<<"$got" && ok "REAL Claude Code in the fence asked 'E2E:hi' and the stub door answered STUB-OK: fence -> forwarder (token + proof) -> stub, no credential in the fence" \
-        || bad "a real Claude Code in the fence gets the stub's answer through the forwarder" "$(printf '%s' "$got" | head -c 400) | fwd.log: $(tail -3 "$E2E_ROOT/fwd.log")"
-      # the fence has no other way out: its network is internal and the only peer is the forwarder
-      nonet="$(docker exec "$c" sh -c 'exec 3<>/dev/tcp/1.1.1.1/53' 2>&1)"; rcn=$?
-      [ $rcn -ne 0 ] && ok "a direct connection from the fence to a public address fails: the forwarder is the only way out" || bad "no route to the internet from the fence" "$nonet"
-    else
-      bad "the forwarder with the stub door starts on the session's network" "$(tail -3 "$E2E_ROOT/fwd.log" 2>&1) $(cat "$E2E_ROOT/mint.err" 2>/dev/null)"
-    fi
-
-    # 3. the repo, as the agent's shell sees it
-    log="$(fx git log --oneline 2>&1)"
-    grep -q "base commit" <<<"$log" && ok "[fence shell] git log in the fence shows the repo's history (read verbs pass through the shim)" || bad "git log in the fence" "$log"
-    fx sh -c 'echo two >> a.txt' >/dev/null 2>&1
-    diff_out="$(fx git diff 2>&1)"
-    grep -q '^+two' <<<"$diff_out" && ok "[fence shell] the fence edits a file in its worktree and git diff shows the change" || bad "the fence edits a file and git diff shows it" "$diff_out"
-    bl="$(fx git blame a.txt 2>&1)"
-    grep -q "one" <<<"$bl" && ok "[fence shell] git blame works in the fence" || bad "git blame in the fence" "$bl"
-
-    # 4. commit and push are ASKED for, never done by the fence
-    # FINDING (reported, not hidden): the docker backend makes out/ but never out/requests, which the git shim and plan §4.2
-    # expect, so a request writer cannot write until something makes it. Here the fence's own uid makes it (out/ is its to
-    # write); the skip below names the gap.
-    docker exec "$c" mkdir -p /run/ccsbx/out/requests
-    git -C "$W" remote add origin https://example.invalid/e2e.git
-    head_before="$(git -C "$W" rev-parse HEAD)"
-    cm="$(fx git commit -am "work from the fence" 2>&1)"; rcc=$?
-    req="$(ls "$CCSBX_STATE/s/$sid/g1/out/requests/" 2>/dev/null | head -5)"
-    reqbody="$(cat "$CCSBX_STATE"/s/"$sid"/g1/out/requests/*.json 2>/dev/null)"
-    { grep -q '"type": *"git.commit"' <<<"$reqbody" && [ "$(git -C "$W" rev-parse HEAD)" = "$head_before" ]; } \
-      && ok "[fence shell] git commit in the fence writes a git.commit REQUEST to the outbox and makes no commit itself (HEAD unchanged)" \
-      || bad "git commit becomes a request, not a commit" "rc=$rcc out=$cm requests=$req body=$reqbody HEAD $head_before -> $(git -C "$W" rev-parse HEAD)"
-    pu="$(fx git push origin HEAD:refs/heads/ccsbx/work 2>&1)"
-    grep -q '"type": *"git.push"' "$CCSBX_STATE"/s/"$sid"/g1/out/requests/*.json 2>/dev/null \
-      && ok "[fence shell] git push becomes a git.push request naming a branch (the host, not the fence, decides what is pushed)" || bad "git push becomes a request" "$pu"
-    fp="$(fx git push -f origin HEAD:main 2>&1)"; rcf=$?
-    { [ $rcf -ne 0 ] && ! grep -q 'main' <(cat "$CCSBX_STATE"/s/"$sid"/g1/out/requests/*.json 2>/dev/null | grep '"refspec"' | grep -v 'ccsbx/work'); } \
-      && ok "[fence shell] a force-push to main is refused by the shim before any request is written (the door's U16 rule is the real gate, gate M)" \
-      || bad "a force-push to main is refused in the shim" "rc=$rcf $fp"
-  else
-    bad "the fence for the workday session comes up" "$(tail -3 "$E2E_ROOT/run.log")"
-  fi
+# ---- the remote GitHub stands in for: a bare clone served over loopback TLS; the owner's scratch git config maps the real
+# URL there. The owner env hostd hands git holds NO credential (scratch HOME and XDG_CONFIG_HOME, no SSH agent).
+mkdir -p "$KW/remote" "$E2E_ROOT/owner/.config" "$E2E_ROOT/bin"
+git clone -q --bare "$GITDIR" "$KW/remote/kopernici-web.git" && git -C "$KW/remote/kopernici-web.git" config http.receivepack true
+git -C "$KW/remote/kopernici-web.git" symbolic-ref HEAD refs/heads/main 2>/dev/null
+git -C "$KW/remote/kopernici-web.git" branch -f main "$base_sha" 2>/dev/null   # a main to protect (the clone has only $BRANCH)
+main_before="$(git -C "$KW/remote/kopernici-web.git" rev-parse refs/heads/main)"
+"$GO" build -o "$E2E_ROOT/bin/gitremote" "$REPO/e2e/gitremote" 2>"$E2E_ROOT/gitremote.err" || { bad "build e2e/gitremote" "$(cat "$E2E_ROOT/gitremote.err")"; exit 0; }
+"$E2E_ROOT/bin/gitremote" --repo "$KW/remote/kopernici-web.git" --cert-out "$E2E_ROOT/remote.pem" --url-file "$E2E_ROOT/remote.url" --log "$E2E_ROOT/gitremote.log" &
+E2E_PIDS+=("$!")
+e2e_wait 30 test -s "$E2E_ROOT/remote.url" || { bad "the loopback remote starts" "$(cat "$E2E_ROOT/gitremote.err")"; exit 0; }
+RURL="$(cat "$E2E_ROOT/remote.url")"
+cat > "$E2E_ROOT/owner/.gitconfig" <<EOF
+[url "${RURL%.git}"]
+	insteadOf = https://github.com/landovsky/kopernici-web
+[http]
+	sslCAInfo = $E2E_ROOT/remote.pem
+EOF
+cat > "$E2E_ROOT/bin/gh" <<EOF
+#!/bin/sh
+# fake gh: records its argv and stdin, prints a PR URL; GitHub is never called
+printf '%s\n' "\$*" >> "$E2E_ROOT/gh.calls"; cat > "$E2E_ROOT/gh.body"
+echo https://github.com/landovsky/kopernici-web/pull/999999
+EOF
+chmod 0755 "$E2E_ROOT/bin/gh"
+OWNER_ENV=(env -u SSH_AUTH_SOCK HOME="$E2E_ROOT/owner" XDG_CONFIG_HOME="$E2E_ROOT/owner/.config")
+got_url="$("${OWNER_ENV[@]}" GIT_CONFIG_NOSYSTEM=1 git ls-remote --get-url https://github.com/landovsky/kopernici-web.git)"
+if [ "$got_url" != "$RURL" ]; then
+  bad "the owner's scratch config sends a push for github.com/landovsky/kopernici-web to the loopback remote, never to GitHub" "it resolves to '$got_url'; stopping before anything can push"
+  exit 0
 fi
 
-skip "the docker backend prepares out/requests, so a request writer (the git shim) works with no fence-side mkdir" "needs backend.Prepare (internal/backend/docker.go) to make out/requests: FOUND by this suite, step above works around it from inside the fence"
-S "it runs the repo's build and tests with packages through the mirrors"            "U15b package mirrors + U15 egress door (gate M)"
-S "the sidecar pushes its branch through the egress door's git route (clone, snapshot commit, push of the session branch only)" "U16 git route on a real egress door (gate M); the sidecar's half runs against a fake door in 08-sidecar"
-S "a force-push is refused at the door"                                             "U16 git route (gate M); T:push-force-refused"
-S "it opens a PR"                                                                   "U15 egress route, GitHub App R7 (gate M)"
-S "it messages its manager and a peer and gets replies"                             "M2a/M2b on a stub-driven agent + C10 scope rule; the signed path runs in 04-msg"
-S "tree verbs: outcome, checkpoint, question, done land on its node"                "$stub_note"
-S "web search goes provider-side through the model door"                            "U4 model door (gate M); T:websearch-through-model-door"
-S "web fetch goes through the egress door's open fetch route and is logged (Q19)"   "U15 egress door (gate M); T:webfetch-open-logged"
-S "it runs a subagent"                                                              "a stub catalog script that spawns one (C18 has hi, outcome, question, checkpoint, done only)"
-S "it resumes after a restart with its transcript (/resume lists the old one)"      "a stub-driven session that writes a transcript + the ccf layer (the fenced gen-2 resume itself is real in 01-launch)"
-S "it calls an MCP tool through an egress route"                                    "U15 egress route + C5 (gate M)"
-S "it makes a grant request that gets an answer"                                    "P7 solo approval (doors, Telegram code; gate M)"
+# ---- hostd (direct mode) with the git handler as the owner, the manager session, then the workday session
+D="$E2E_ROOT/dstate"; mkdir -p "$D"; export CCSBX_STATE="$D"
+"${OWNER_ENV[@]}" "$HOSTD" run --state "$D" --run-dir "$D" --root direct --machine hp-ubuntu --interval 100ms --worktree-root /var/tmp \
+  --local-socket "$D/hostd.sock" --tmux-socket "e2e-$$" --git-creds owner --gh "$E2E_ROOT/bin/gh" --git-timeout 60s \
+  >"$E2E_ROOT/hostd.log" 2>&1 & E2E_PIDS+=("$!")
+e2e_wait 15 test -S "$D/hostd.sock" || { bad "ccsbx-hostd run comes up" "$(tail -3 "$E2E_ROOT/hostd.log")"; exit 0; }
+export CCSBX_IMAGE="$IMG" CCSBX_BASE_URL=http://fwd:8080/stub CCSBX_FETCH_URL=http://fwd:8081
+events() { "$CCSBX" events --socket "$D/hostd.sock" --after 0 --json 2>&1; }
+# evs TYPE [SID]: the journal events of that type (of that session), one JSON object per line
+evs() { events | python3 -c 'import json,sys
+t=sys.argv[1]; s=sys.argv[2] if len(sys.argv)>2 else ""
+for e in json.load(sys.stdin)["events"]:
+  if e["type"]==t and (not s or e.get("sid")==s): print(json.dumps(e))' "$@"; }
+pane() { tmux -L "e2e-$$" capture-pane -p -J -S -200 -t "=$1:" 2>/dev/null; }
+
+MW="$(mktemp -d /var/tmp/ccsbx-cc-XXXXXX)"; echo "$MW" >> "$E2E_ROOT/trash"; chmod 0777 "$MW"
+spec e2e:manager lid-mgr1 | sed "s#\"path\":\"$W\"#\"path\":\"$MW\"#" > "$E2E_ROOT/mgr.json"
+mout="$("$CCSBX" start --json --spec "$E2E_ROOT/mgr.json" --run-cmd "cat" 2>&1)"; msid="$(e2e_sid "$mout")"
+wout="$("$CCSBX" start --json --spec "$E2E_ROOT/wd.json" --run-cmd "cat" 2>&1)"; sid="$(e2e_sid "$wout")"
+c="ccsbx-$sid-g1"; mc="ccsbx-$msid-g1"
+if [ -z "$sid" ] || [ -z "$msid" ] || ! e2e_wait 40 docker inspect "$c" || ! e2e_wait 40 docker inspect "$mc"; then
+  bad "the workday and manager sessions start in their fences" "worker: $wout | manager: $mout"; gate_m_lines; exit 0
+fi
+if ! e2e_fwd "$sid" 1 --egress 2>"$E2E_ROOT/fwd.err"; then
+  bad "the forwarder (stub model door + web route) and the egress door start beside the workday fence" "$(cat "$E2E_ROOT/fwd.err") $(tail -3 "$E2E_ROOT/fwd.log")"; gate_m_lines; exit 0
+fi
+ok "the workday session ($sid, $LAYOUT worktree) and its manager ($msid) run fenced on the candidate image $IMG, hostd (direct) watches both outboxes; fwd serves the stub model door and the web route, a real egress door behind it"
+
+gx=(-e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e "GIT_CONFIG_VALUE_0=$W")
+# the env Claude Code gives its tools comes from the managed settings (HTTPS_PROXY and all): a shell step gets the same
+ms="$D/s/$sid/g1/managed/managed-settings.json"
+mapfile -t menv < <(python3 -c 'import json,sys
+for k,v in json.load(open(sys.argv[1])).get("env",{}).items(): print("-e"); print(f"{k}={v}")' "$ms" 2>/dev/null)
+# PRODUCT FINDINGS (reported to the manager; each is a not ok here until the product changes, then its workaround goes):
+#   F1 Claude Code sends its model call to ANTHROPIC_BASE_URL (http://fwd:8080) THROUGH HTTPS_PROXY (fwd:8081, CONNECT only:
+#      405), so a fence with a web route has no model; the managed env needs NO_PROXY=fwd.          (fix task #2a3e)
+#   F2 a linked worktree's commondir is not mounted into the fence: git there finds no repository. (fix task #6q45)
+#   F3 Ruby's Net::HTTP (so bundler and gem) reads only http_proxy / HTTP_PROXY, never HTTPS_PROXY, so "open covers every
+#      process" (455v) fails for Ruby; the managed env needs http_proxy too (with F1's NO_PROXY).  (fix task #2a3e)
+#   F4 the ccf layer's msg.send ({v,type,rid,data:{…}}) is read by hostd's router at the top level: bad_request. (#33cf)
+menvs="$(printf '%s\n' "${menv[@]}")"
+grep -Eq '^(NO_PROXY|no_proxy)=.*fwd' <<<"$menvs" && ok "F1 the managed env exempts fwd from the web proxy (NO_PROXY), so the model call is not sent to the CONNECT-only route" \
+  || bad "F1 the managed env exempts fwd from the web proxy (NO_PROXY=fwd)" "PRODUCT (internal/settings, #2a3e): Claude Code then POSTs http://fwd:8080/... through HTTPS_PROXY and fwd answers 405 'the web route takes CONNECT only'. Workaround below: -e NO_PROXY=fwd"
+grep -Eq '^(http_proxy|HTTP_PROXY)=' <<<"$menvs" && ok "F3 the managed env sets http_proxy too, which Ruby (bundler, gem, Net::HTTP) needs for HTTPS" \
+  || bad "F3 the managed env sets http_proxy for Ruby's HTTPS (455v: open covers every process)" "PRODUCT (internal/settings, #2a3e): Net::HTTP.new('example.com',443).proxy? is false with only HTTPS_PROXY set (checked in the image). Workaround below: -e http_proxy=<the fetch route>"
+fetch_route="$(sed -n 's/^HTTPS_PROXY=//p' <<<"$menvs")"
+wk=(-e NO_PROXY=fwd -e no_proxy=fwd ${fetch_route:+-e "http_proxy=$fetch_route"})   # [workaround F1 F3]
+fx() { docker exec -w "$W" "${gx[@]}" "${menv[@]}" "${wk[@]}" "$c" "$@"; }
+say() { timeout "${2:-120}" docker exec -w "$W" "${wk[@]}" "$c" claude -p "$1" 2>&1; }
+
+# ---- A1 the brief
+b="$(docker exec "$c" cat /run/ccsbx/in/brief.md 2>&1)"
+grep -q "C25 e2e workday" <<<"$b" && ok "A1 the fence receives its brief from the spec at /run/ccsbx/in/brief.md (written by the daemon, read-only to the fence)" || bad "A1 the brief is in the fence" "$b"
+
+# ---- the model, only through the forwarder; and nothing else reaches out
+got="$(say "E2E:hi")"
+[ "$got" = STUB-OK ] && ok "[stub agent] a REAL Claude Code in the fence gets its model answer only through fwd (token + proof, no credential in the fence)" || bad "Claude Code reaches the stub model door through fwd" "$got | $(tail -3 "$E2E_ROOT/fwd.log")"
+docker exec "$c" sh -c 'exec 3<>/dev/tcp/1.1.1.1/443' >/dev/null 2>&1 && bad "the fence has no direct route out" "a TCP connect to 1.1.1.1:443 worked" \
+  || ok "a direct connection from the fence to a public address fails: fwd is the only way out"
+
+# ---- G1 MCP is ccf only
+mcp="$(cat "$D/s/$sid/g1/managed/managed-mcp.json" 2>/dev/null)"
+python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert sorted(d.get("mcpServers",{}))==["ccf"], d' "$mcp" 2>/dev/null \
+  && ok "G1 known gap (52da), asserted: the only MCP server a fenced session gets is ccf; no other MCP server is configured" \
+  || bad "G1 the managed MCP config holds only ccf" "$mcp"
+
+# ---- A2 read the repo and git
+log="$(fx git log --oneline -5 2>&1)"; bl="$(fx git blame -L 1,3 Gemfile 2>&1)"; df="$(fx git diff --stat HEAD~1 2>&1)"
+f2=""; [ "$LAYOUT" = linked ] && f2=" | F2 PRODUCT (internal/backend docker.go, #6q45): a linked worktree's commondir is checked but never mounted, so git in the fence finds no repository; host commit/push need exactly this layout (gitdir outside the worktree). Mounting the commondir read-only fixes it (checked by hand). E2E_WORKDAY_LAYOUT=separate runs the rest"
+{ [ "$(wc -l <<<"$log")" -ge 2 ] && grep -q "$(git -C "$W" log -1 --format=%h)" <<<"$log"; } && ok "A2 [fence shell] git log in the fence shows kopernici-web's history on $BRANCH" || bad "A2 git log in the fence" "$log$f2"
+grep -q "source" <<<"$bl" && ok "A2 [fence shell] git blame Gemfile works in the fence" || bad "A2 git blame in the fence" "$bl"
+grep -q "changed" <<<"$df" && ok "A2 [fence shell] git diff against the previous commit works in the fence" || bad "A2 git diff in the fence" "$df"
+
+# ---- A3 edit
+fx sh -c 'printf "\n<!-- C25 e2e workday edit -->\n" >> README.md' >/dev/null 2>&1
+d2="$(fx git diff 2>&1)"
+grep -q '^+<!-- C25 e2e workday edit -->' <<<"$d2" && ok "A3 [fence shell] the fence edits README.md in its worktree and git diff shows the change" || bad "A3 the fence edits a file" "$d2"
+
+# ---- A4 + A12 build and tests: the gems come over the open web route, every CONNECT logged by the egress door
+bundle_ok=""
+if timeout "$BTO" docker exec -w "$W" "${menv[@]}" "${wk[@]}" "$c" bundle install >"$E2E_ROOT/bundle.log" 2>&1; then
+  bundle_ok=1; ok "A4 [fence shell] bundle install in the fence fetches kopernici-web's gems from rubygems.org through fwd:8081 -> the egress door ($(grep -c 'Fetching\|Installing' "$E2E_ROOT/bundle.log") fetch/install lines)"
+else bad "A4 bundle install in the fence through the web route" "$(tail -8 "$E2E_ROOT/bundle.log")"; fi
+# elog HOST RESULT: the egress door's lines for this session and host (subdomains count) whose result contains RESULT ('*' any)
+elog() { python3 -c 'import json,sys
+sid,host,res=sys.argv[1:4]; n=0
+for l in open(sys.argv[4]):
+  try: e=json.loads(l)
+  except Exception: continue
+  h=str(e.get("host","")); r=str(e.get("result",""))
+  if e.get("sid")==sid and (h==host or h.endswith("."+host)) and (res=="*" or res in r): n+=1
+print(n)' "$sid" "$1" "$2" "$E2E_ROOT/egress/egress.log" 2>/dev/null || echo 0; }
+[ "$(elog rubygems.org '*')" -ge 1 ] && ok "A4 the egress door logged the gem downloads: lines for rubygems.org with this session's sid and gen" \
+  || bad "A4 the gem fetches are logged with the sid" "$(tail -3 "$E2E_ROOT/egress/egress.log" 2>&1)"
+if [ -n "$bundle_ok" ]; then
+  timeout 600 docker exec -w "$W" "${menv[@]}" "${wk[@]}" "$c" bundle exec rspec >"$E2E_ROOT/rspec.log" 2>&1
+  grep -q "^$EXAMPLES examples, 0 failures" "$E2E_ROOT/rspec.log" && ok "A4 [fence shell] bundle exec rspec in the fence: $EXAMPLES examples, 0 failures (kopernici-web $BRANCH, with the agent's edit)" \
+    || bad "A4 bundle exec rspec passes in the fence" "$(grep -E 'examples|Error|error' "$E2E_ROOT/rspec.log" | head -5)"
+else bad "A4 bundle exec rspec passes in the fence" "bundle install failed above"; fi
+
+# ---- A12 a web fetch by any process (455v): Ruby's Net::HTTP through the proxy env, as the agent's Bash tool would run it
+wf="$(fx ruby -rnet/http -e 'r=Net::HTTP.get_response(URI(ARGV[0])); puts r.code' "$FETCH_URL" 2>&1)"
+fh="$(python3 -c 'import sys,urllib.parse; print(urllib.parse.urlparse(sys.argv[1]).hostname)' "$FETCH_URL")"
+[ "$wf" = 200 ] && ok "A12 [fence shell] a web fetch of $FETCH_URL from the fence returns 200 through fwd and the egress door" || bad "A12 a web fetch through the egress door" "$wf"
+[ "$(elog "$fh" '*')" -ge 1 ] && ok "A12 the egress door logged that fetch with this session's sid and the host $fh" || bad "A12 the fetch is logged with sid and host" "$(tail -3 "$E2E_ROOT/egress/egress.log")"
+
+# ---- A13 private / loopback / tailnet addresses are refused at the door (by the resolved address), and logged
+for h in $PRIVATE; do
+  r="$(fx ruby -rnet/http -e 'begin; r=Net::HTTP.get_response(URI(ARGV[0])); puts r.code; rescue => e; puts "refused: #{e.class}: #{e.message}"; end' "https://$h/" 2>&1)"
+  if grep -q '^refused' <<<"$r" && [ "$(elog "$h" refused)" -ge 1 ]; then
+    ok "A13 [fence shell] https://$h/ (a private, loopback or tailnet address) is refused at the egress door and the refusal is logged with the sid"
+  else bad "A13 https://$h/ is refused and logged" "fence: $r | refused lines for it: $(elog "$h" refused)"; fi
+done
+r="$(fx ruby -rnet/http -e 'begin; puts Net::HTTP.get_response(URI("https://10.0.0.1/")).code; rescue => e; puts "refused: #{e.message}"; end' 2>&1)"
+{ grep -q '^refused' <<<"$r" && grep -q '"fwd":"deny".*10\.0\.0\.1' "$E2E_ROOT/fwd.log"; } \
+  && ok "A13 [fence shell] a numeric private address (https://10.0.0.1/) is refused by fwd itself, before any door (fwd logged the deny)" \
+  || bad "A13 a numeric private target is refused by fwd" "fence: $r | fwd: $(grep 10.0.0.1 "$E2E_ROOT/fwd.log" | tail -1)"
+
+# ---- A5 commit: asked by the fence, done by the host as the owner while the fence is frozen
+cm="$(fx git commit -am "C25 e2e: README note from the fenced workday" 2>&1)"
+head_now="$(git -C "$W" rev-parse HEAD)"; an="$(git -C "$W" log -1 --format='%an|%s')"
+{ [ "$head_now" != "$base_sha" ] && grep -q '^ccsbx|C25 e2e: README note' <<<"$an"; } \
+  && ok "A5 [fence shell] git commit in the fence becomes a git.commit request; hostd committed it on the host (author ccsbx, fence frozen), HEAD moved" \
+  || bad "A5 the host commits the fence's change" "shim: $cm | HEAD $base_sha -> $head_now ($an) | $(grep -i gitship "$E2E_ROOT/hostd.log" | tail -2)"
+[ "$(docker inspect -f '{{.State.Paused}}' "$c")" = false ] && ok "A5 the fence runs again after the host commit (thawed)" || bad "A5 the fence is thawed after the commit" "paused"
+
+# ---- A6 push its own branch; A8 force-push / push to main refused
+pu="$(fx git push 2>&1)"
+rsha="$(git -C "$KW/remote/kopernici-web.git" rev-parse -q --verify "refs/heads/$SB" 2>/dev/null)"
+[ "$rsha" = "$head_now" ] && ok "A6 [fence shell] git push becomes a git.push request; hostd pushed the session branch $SB (and only it) to the remote as the owner" \
+  || bad "A6 the host pushes the session branch" "shim: $pu | remote $SB=$rsha want $head_now | $(tail -3 "$E2E_ROOT/gitremote.log")"
+fp="$(fx git push -f origin HEAD:main 2>&1)"; rcf=$?
+fm="$(fx git push origin HEAD:main 2>&1)"; rcm=$?
+[ $rcf -ne 0 ] && [ $rcm -ne 0 ] && [ "$(git -C "$KW/remote/kopernici-web.git" rev-parse refs/heads/main)" = "$main_before" ] \
+  && ok "A8 [fence shell] a force-push and a push to main are both refused, and the remote's main is unchanged" \
+  || bad "A8 force-push and push to main are refused" "force rc=$rcf: $fp | main rc=$rcm: $fm"
+# the host's own rule, past the shim: a request naming main, in the shim's own envelope (a flat body, the rid is the file name)
+docker exec "$c" sh -c 'printf "%s" "{\"type\":\"git.push\",\"remote\":\"origin\",\"refspec\":\"+HEAD:main\",\"set_upstream\":false}" > /run/ccsbx/out/requests/.fm.tmp && mv /run/ccsbx/out/requests/.fm.tmp /run/ccsbx/out/requests/forcemain.json'
+e2e_wait 20 test -s "$D/s/$sid/g1/in/replies/forcemain.json"
+fr="$(cat "$D/s/$sid/g1/in/replies/forcemain.json" 2>/dev/null)"
+{ [ "$(jget status <<<"$fr" 2>/dev/null)" = refused ] && [ "$(git -C "$KW/remote/kopernici-web.git" rev-parse refs/heads/main)" = "$main_before" ]; } \
+  && ok "A8 a hand-written git.push for '+HEAD:main' (past the shim) is refused by hostd ($(jget result.code <<<"$fr" 2>/dev/null)); main unchanged" \
+  || bad "A8 hostd refuses a force-push to main written past the shim" "$fr"
+
+# ---- A7 PR
+pr="$(fx git pr -t "C25 e2e workday" -b "Opened by the fenced workday e2e." 2>&1)"
+{ grep -q "pull/999999" <<<"$pr" && grep -q -- "pr create --repo landovsky/kopernici-web --head $SB" "$E2E_ROOT/gh.calls" 2>/dev/null; } \
+  && ok "A7 [fence shell] git pr becomes a git.pr request; hostd ran gh pr create for the session branch $SB as the owner and the fence got the PR URL" \
+  || bad "A7 the host opens the PR" "shim: $pr | gh: $(cat "$E2E_ROOT/gh.calls" 2>&1)"
+
+# ---- A10 tree verbs from a stub-driven Claude Code: each queued once as the session's own verb, on its own node
+for v in outcome checkpoint question done; do
+  out="$(say "E2E:$v")"
+  e2e_wait 20 bash -c "'$CCSBX' events --socket '$D/hostd.sock' --after 0 --json | grep -q '\"ccf.$v\"'"
+  n="$(evs "ccf.$v" "$sid" | python3 -c 'import json,sys
+L=[json.loads(l) for l in sys.stdin]; print(sum(1 for e in L if e.get("node")=="e2e:workday" and e.get("src")=="fence"))')"
+  [ "$out" = E2E-DONE ] && [ "$n" = 1 ] && ok "A10 [stub agent] ccf_$v from a real Claude Code is journalled once as this session's own verb on node e2e:workday" \
+    || bad "A10 ccf_$v lands once on the session's node" "said: $out; journalled: $n"
+done
+
+# ---- G2 a grant request gets a clean not_built and the session carries on
+docker exec "$c" sh -c 'printf "%s" "{\"v\":1,\"type\":\"grant.request\",\"rid\":\"grant1\",\"data\":{\"route\":\"api.github.com\",\"why\":\"e2e\"}}" > /run/ccsbx/out/requests/.g.tmp && mv /run/ccsbx/out/requests/.g.tmp /run/ccsbx/out/requests/grant1.json'
+e2e_wait 20 test -s "$D/s/$sid/g1/in/replies/grant1.json"
+gr="$(cat "$D/s/$sid/g1/in/replies/grant1.json" 2>/dev/null)"
+[ "$(jget result.code <<<"$gr" 2>/dev/null)" = not_built ] && ok "G2 known gap (2rvs), asserted: a grant.request gets a clean answer, code not_built" || bad "G2 a grant request is answered not_built" "$gr"
+[ "$(say "E2E:hi")" = STUB-OK ] && ok "G2 ... and the session carries on: the next model turn works" || bad "G2 the session carries on after the grant answer" "no STUB-OK"
+
+# ---- A14 a subagent
+sa="$(say "E2E:subagent" 180)"
+# a subagent's turn is a sidechain: its own file under <session>/subagents/ (Claude Code 2.1), or "isSidechain":true lines
+sub="$(docker exec "$c" sh -c 'cd "$HOME/.claude/projects" 2>/dev/null && { find . -path "*/subagents/*.jsonl" -exec grep -l STUB-OK {} +; grep -rl "\"isSidechain\":true.*STUB-OK\|STUB-OK.*\"isSidechain\":true" . ; } 2>/dev/null | head -1')"
+[ "$(tail -1 <<<"$sa")" = E2E-DONE ] && [ -n "$sub" ] && ok "A14 [stub agent] Claude Code runs a subagent (built-in Agent tool); the subagent's own model turn went through fwd too (its transcript: $sub)" \
+  || bad "A14 the session runs a subagent" "said: $sa; subagent transcript: ${sub:-none}"
+
+# ---- A9 message the manager and get a reply: hostd's local router, daemon stamps, idle-gated delivery into the panes
+docker exec "$mc" sh -c 'printf "{}" | /usr/bin/python3 -I /opt/ccf/ccf-hook Stop' >/dev/null 2>&1   # [manager shell] its turn ended: it is at its prompt
+e2e_wait 10 bash -c "'$CCSBX' events --socket '$D/hostd.sock' --after 0 --json | grep -q '\"sid\": *\"$msid\"'"
+sm="$(say "E2E:msg")"
+if e2e_wait 30 bash -c "tmux -L 'e2e-$$' capture-pane -p -J -S -200 -t '=$msid:' | grep -q 'MSG from.*e2e:workday.*fenced.*e2e: a question for my manager'"; then
+  ok "A9 [stub agent] ccf_msg_send to the manager: hostd stamped it '[MSG from … · e2e:workday · fenced …]' and typed it into the manager's pane"
+else
+  wr="$(docker exec "$c" sh -c 'cat $(ls -t /run/ccsbx/in/replies/*.json | head -3)' 2>/dev/null | grep -m1 bad_request)"
+  bad "A9 the message reaches the manager's pane, stamped" "said: $sm | manager pane: $(pane "$msid" | tail -3) | worker's reply file: ${wr:-none}${wr:+ | F4 PRODUCT (#33cf): the ccf layer writes msg.send as {v,type,rid,data:{to,kind,text}} (dotfiles ccf/ccfreq.py) but hostd's router reads to/kind/text at the TOP level (internal/msg sendBody), so every ccf_msg_send is bad_request}"
+  # [workaround F4] the same message in the shape hostd reads, so the reply leg can still be proven
+  docker exec "$c" sh -c 'printf "%s" "{\"type\":\"msg.send\",\"to\":{\"node\":\"e2e:manager\"},\"kind\":\"ask\",\"text\":\"e2e: a question for my manager\"}" > /run/ccsbx/out/requests/.w.tmp && mv /run/ccsbx/out/requests/.w.tmp /run/ccsbx/out/requests/wmsg1.json'
+  e2e_wait 30 bash -c "tmux -L 'e2e-$$' capture-pane -p -J -S -200 -t '=$msid:' | grep -q 'MSG from.*e2e:workday'" \
+    && ok "A9 [workaround F4] the same message written in hostd's shape is stamped and typed into the manager's pane" \
+    || bad "A9 [workaround F4] the message in hostd's shape reaches the manager" "$(cat "$D/s/$sid/g1/in/replies/wmsg1.json" 2>&1) | $(pane "$msid" | tail -2)"
+fi
+# [worker shell] a `claude -p` run ends with SessionEnd after Stop; an interactive session sits at its prompt after Stop:
+# say so, so the reply is not held as target_busy (the idle rule itself is the router's, unit-tested)
+docker exec "$c" sh -c 'printf "{}" | /usr/bin/python3 -I /opt/ccf/ccf-hook Stop' >/dev/null 2>&1
+docker exec "$mc" sh -c 'printf "%s" "{\"type\":\"msg.send\",\"to\":{\"node\":\"e2e:workday\"},\"kind\":\"reply\",\"text\":\"e2e: yes, go ahead\"}" > /run/ccsbx/out/requests/.r.tmp && mv /run/ccsbx/out/requests/.r.tmp /run/ccsbx/out/requests/reply1.json'
+if e2e_wait 30 bash -c "tmux -L 'e2e-$$' capture-pane -p -J -S -200 -t '=$sid:' | grep -q 'MSG from.*e2e:manager.*e2e: yes, go ahead'"; then
+  ok "A9 [manager shell] the manager's reply (in scope only because the worker wrote first) is stamped by hostd and typed into the workday session's pane"
+else bad "A9 the manager's reply reaches the worker" "reply: $(cat "$D/s/$msid/g1/in/replies/reply1.json" 2>&1) | worker pane: $(pane "$sid" | tail -3)"; fi
+
+# ---- A15 resume after a restart: the same sid at generation 2, the transcript and the installed gems kept
+tid="$(docker exec "$c" sh -c 'ls -t "$HOME"/.claude/projects/*/*.jsonl 2>/dev/null | head -1')"
+tlen="$(docker exec "$c" sh -c "wc -l < '$tid'" 2>/dev/null)"
+"$CCSBX" stop "$sid" >/dev/null 2>&1
+e2e_wait 30 bash -c "! docker inspect '$c' >/dev/null 2>&1" || bad "A15 the first generation stops" "$c still there"
+sed 's/"resume":null/"resume":{"sid":"'"$sid"'"}/; s/lid-wd1/lid-wd2/' "$E2E_ROOT/wd.json" > "$E2E_ROOT/wd2.json"
+rout="$("$CCSBX" start --json --spec "$E2E_ROOT/wd2.json" --run-cmd "cat" 2>&1)"
+c2="ccsbx-$sid-g2"
+if [ "$(jget gen <<<"$rout" 2>/dev/null)" = 2 ] && e2e_wait 40 docker inspect "$c2" && e2e_fwd "$sid" 2 --egress 2>>"$E2E_ROOT/fwd.err"; then
+  c="$c2"
+  rs="$(timeout 120 docker exec -w "$W" "${wk[@]}" "$c" claude -p --resume "$(basename "$tid" .jsonl)" "E2E:hi" 2>&1)"
+  tlen2="$(docker exec "$c" sh -c "wc -l < '$tid'" 2>/dev/null)"
+  [ "$rs" = STUB-OK ] && [ "${tlen2:-0}" -gt "${tlen:-0}" ] && ok "A15 [stub agent] after a stop, the session resumes as generation 2 (same sid) and Claude Code continues the gen-1 transcript ($tlen -> $tlen2 lines)" \
+    || bad "A15 the resumed session continues its transcript" "said: $rs; transcript $tid: $tlen -> $tlen2"
+  timeout 600 docker exec -w "$W" "${menv[@]}" "${wk[@]}" "$c" bundle exec rspec >"$E2E_ROOT/rspec2.log" 2>&1
+  grep -q "^$EXAMPLES examples, 0 failures" "$E2E_ROOT/rspec2.log" && ok "A15 [fence shell] the gems installed in gen 1 (GEM_HOME in the node's home) are still there in gen 2: rspec passes with no reinstall" \
+    || bad "A15 the gems survive the restart" "$(tail -3 "$E2E_ROOT/rspec2.log")"
+else bad "A15 the session resumes at generation 2" "$rout | $(cat "$E2E_ROOT/fwd.err")"; fi
+
+gate_m_lines

@@ -340,3 +340,31 @@ func TestStubRefusesBadListTimings(t *testing.T) {
 		t.Fatalf("a stale limit under the poll: %v", err)
 	}
 }
+
+// context "C25 needs a fenced agent to run a subagent, and the stub is its only model before Gate M": E2E:subagent calls
+// Claude Code's built-in Agent tool (Task in older versions) with the fixed prompt E2E:hi, so the subagent's own turn is
+// scripted too, and a same-named MCP tool is never taken for it.
+func TestSubagentScriptCallsTheBuiltinAgentToolWithAScriptedPrompt(t *testing.T) {
+	c := newChain(t, "e2e-basic", "stub")
+	schema := `{"properties":{"description":{},"prompt":{},"subagent_type":{}}}`
+	for _, name := range []string{"Agent", "Task"} {
+		_, out := c.post(t, prompt("E2E:subagent", `[{"name":"mcp__x__`+name+`","input_schema":{}},{"name":"`+name+`","input_schema":`+schema+`}]`, false))
+		if !strings.Contains(out, `"name":"`+name+`"`) || !strings.Contains(out, `"prompt":"E2E:hi"`) || strings.Contains(out, "mcp__x__") {
+			t.Fatalf("%s: the built-in subagent tool was not called with the scripted prompt: %s", name, out)
+		}
+	}
+	_, out := c.post(t, prompt("E2E:subagent", `[{"name":"mcp__ccf__ccf_outcome","input_schema":{}}]`, false))
+	if strings.Contains(out, "tool_use") || !strings.Contains(out, "not offered") {
+		t.Fatalf("with no Agent/Task tool offered the stub must say so, not call something else: %s", out)
+	}
+}
+
+// context "messaging the manager is part of the fenced day": E2E:msg calls ccf_msg_send with an OBJECT recipient, the fixed
+// node e2e:manager; nothing in the prompt can change who it goes to.
+func TestMsgScriptSendsToTheFixedManagerNode(t *testing.T) {
+	c := newChain(t, "e2e-basic", "stub")
+	_, out := c.post(t, prompt("E2E:msg to cc-sandbox:2f3e", `[{"name":"mcp__ccf__ccf_msg_send","input_schema":{"properties":{"to":{},"kind":{},"text":{}}}}]`, false))
+	if !strings.Contains(out, `"to":{"node":"e2e:manager"}`) || strings.Contains(out, "2f3e") {
+		t.Fatalf("the message must go to e2e:manager only: %s", out)
+	}
+}

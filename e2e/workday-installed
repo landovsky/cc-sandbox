@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# e2e/workday-installed — the INSTALLED mode of e2e/07-workday (C25 #5bb2): a REAL agent's fenced day through the real install
+# on hp, checked from outside. It exists because after Gate M tomas has no docker: the fence is started by ccsbx-root through
+# hostd (helper mode), the agent is a real Claude Code on the real model (model door FD2), and every check reads evidence
+# tomas can read: hostd's journal (`ccsbx events`), the doors' and hostd's system journal (tomas is in adm), GitHub (`gh`).
+# Run it as `E2E_WORKDAY_MODE=installed e2e/07-workday` (prints TAP lines; e2e/run numbers them), never as root.
+# WRITTEN BEFORE GATE M AND NEVER RUN: the first run tomorrow is its first run. A check that is wrong about a log's shape
+# fails loudly with the lines it saw; it never passes on an empty log.
+#
+# What it does (each step a TAP line, A* = the Accept step):
+#   preflight -> a worktree of $E2E_WORKDAY_REPO on c25/workday-<stamp> from $E2E_WORKDAY_BRANCH (in the REAL repo) ->
+#   `ccsbx start` with e2e/workday-brief.txt as the brief -> waits for the agent's "C25 READY-FOR-RESTART" checkpoint ->
+#   `ccsbx stop` + a resume spec (generation 2) + `ccsbx prompt` "continue" -> waits for ccf.done -> checks.
+# The manager (E2E_WORKDAY_MANAGER) must ANSWER the agent's message (brief step 11), or the run waits until the timeout.
+#
+# Tunables (env; --help prints this and runs nothing):
+#   E2E_WORKDAY_REPO (~/git/kopernici-web)  E2E_WORKDAY_BRANCH (test/rspec-c25)  E2E_WORKDAY_WT_ROOT (~/wt)
+#   E2E_WORKDAY_NODE (required: the tree node the session works on, e.g. made by `cc-tree add cc-sandbox:5bb2 "C25 run"`)
+#   E2E_WORKDAY_MANAGER (cc-sandbox:2f3e)  E2E_WORKDAY_PROFILE (dev-default)  E2E_WORKDAY_BILLING (subscription)
+#   E2E_WORKDAY_MODEL (sonnet)  E2E_WORKDAY_TIMEOUT (seconds per phase, 3600)  E2E_WORKDAY_EXAMPLES (16)
+#   E2E_WORKDAY_GH_REPO (landovsky/kopernici-web)  E2E_EGRESS_LOG_CMD (journalctl -u ccsbx-egress -o cat --since -6h)
+#   E2E_MODEL_LOG_CMD (journalctl -u ccsbx-model -o cat --since -6h)  CCSBX_BIN (ccsbx on PATH)
+case "${1:-}" in -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; esac
+here="$(cd "$(dirname "$0")" && pwd)"
+ok()   { echo "ok - $1"; }
+bad()  { echo "not ok - $1"; [ -n "${2:-}" ] && echo "# ${2//$'\n'/$'\n'# }"; return 0; }
+CCSBX="${CCSBX_BIN:-$(command -v ccsbx)}"
+SRC="${E2E_WORKDAY_REPO:-$HOME/git/kopernici-web}"; BRANCH="${E2E_WORKDAY_BRANCH:-test/rspec-c25}"
+NODE="${E2E_WORKDAY_NODE:-}"; MANAGER="${E2E_WORKDAY_MANAGER:-cc-sandbox:2f3e}"
+PROFILE="${E2E_WORKDAY_PROFILE:-dev-default}"; BILLING="${E2E_WORKDAY_BILLING:-subscription}"; MODEL="${E2E_WORKDAY_MODEL:-sonnet}"
+TO="${E2E_WORKDAY_TIMEOUT:-3600}"; EXAMPLES="${E2E_WORKDAY_EXAMPLES:-16}"; GHR="${E2E_WORKDAY_GH_REPO:-landovsky/kopernici-web}"
+EGRESS_LOG_CMD="${E2E_EGRESS_LOG_CMD:-journalctl -u ccsbx-egress -o cat --since -6h}"
+MODEL_LOG_CMD="${E2E_MODEL_LOG_CMD:-journalctl -u ccsbx-model -o cat --since -6h}"
+STAMP="$(date +%Y%m%d-%H%M)"; SB="c25/workday-$STAMP"; WT="${E2E_WORKDAY_WT_ROOT:-$HOME/wt}/c25-workday-$STAMP"
+LOGD="${E2E_ROOT:-$(mktemp -d)}"; mkdir -p "$LOGD"
+
+# ---- preflight: every missing piece is a not ok naming it, then stop
+pf=""
+[ "$(id -u)" != 0 ] || pf="$pf; run it as the owner, not root"
+[ -x "$CCSBX" ] || pf="$pf; ccsbx (CCSBX_BIN)"
+[ "$(stat -c %u /usr/local/sbin/ccsbx-root 2>/dev/null)" = 0 ] || pf="$pf; ccsbx-root installed root-owned (Gate M)"
+[ -n "$NODE" ] || pf="$pf; E2E_WORKDAY_NODE (a node for the run)"
+git -C "$SRC" rev-parse -q --verify "$BRANCH^{commit}" >/dev/null 2>&1 || pf="$pf; $SRC branch $BRANCH"
+"$CCSBX" ls >/dev/null 2>&1 || pf="$pf; hostd answering 'ccsbx ls' (helper mode)"
+gh auth status >/dev/null 2>&1 || pf="$pf; gh logged in as the owner (to read the branch and the PR)"
+$EGRESS_LOG_CMD -n 1 >/dev/null 2>&1 || pf="$pf; the egress door's journal readable ($EGRESS_LOG_CMD)"
+$MODEL_LOG_CMD -n 1 >/dev/null 2>&1 || pf="$pf; the model door's journal readable ($MODEL_LOG_CMD)"
+if [ -n "$pf" ]; then bad "preflight: the installed workday can run" "missing:${pf#;}"; exit 0; fi
+ok "preflight: helper-mode hostd answers, ccsbx-root is root-owned, gh and both door journals are readable"
+
+# ---- the worktree (a branch and a worktree in the REAL repo) and the spec
+mkdir -p "$(dirname "$WT")"
+if ! git -C "$SRC" worktree add -q -b "$SB" "$WT" "$BRANCH" 2>"$LOGD/wt.err"; then bad "a worktree $WT on $SB" "$(cat "$LOGD/wt.err")"; exit 0; fi
+main_before="$(gh api "repos/$GHR/branches/main" --jq .commit.sha 2>/dev/null)"
+brief="$(sed -e "s/{STAMP}/$STAMP/g" -e "s#{BRANCH}#$SB#g" -e "s/{MANAGER}/$MANAGER/g" "$here/workday-brief.txt")"
+mkspec() { python3 - "$@" <<'PY'
+import json,sys
+lid,node,wt,prof,bill,model,mgr,brief,resume=sys.argv[1:10]
+print(json.dumps({"v":1,"request_id":lid,"owner":"tomas","machine":"hp-ubuntu","label":node,"realm":"production",
+ "resume":({"sid":resume} if resume else None),"harness":"claude","harness_args":["--model",model],
+ "workdir":{"path":wt},"profile":prof,"billing":bill,
+ "msg_scope":{"manager":{"node":mgr},"peers":[],"reply_window_s":86400},
+ "client":{"lid":lid,"role":"worker"},"brief":{"text":brief}}))
+PY
+}
+mkspec "lid-c25-$STAMP" "$NODE" "$WT" "$PROFILE" "$BILLING" "$MODEL" "$MANAGER" "$brief" "" > "$LOGD/spec1.json"
+out="$("$CCSBX" start --json --spec "$LOGD/spec1.json" 2>&1)"
+sid="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["sid"])' "$out" 2>/dev/null)"
+if [ -z "$sid" ]; then bad "I1 the session starts through the real install (hostd helper mode -> ccsbx-root run)" "$out"; exit 0; fi
+ok "I1 the session $sid starts through the real install (hostd helper mode -> ccsbx-root run), brief = e2e/workday-brief.txt, branch $SB"
+echo "$sid" > "$LOGD/sid"
+
+# ---- the journal of this session: one JSON event per line
+ev() { "$CCSBX" events --after 0 --json 2>/dev/null | python3 -c 'import json,sys
+sid=sys.argv[1]
+for e in json.load(sys.stdin)["events"]:
+  if e.get("sid")==sid: print(json.dumps(e))' "$sid"; }
+# said MARKER: the newest text of this session's ccf verbs that starts with MARKER
+said() { ev | python3 -c 'import json,sys
+m=sys.argv[1]; t=""
+for l in sys.stdin:
+  e=json.loads(l)
+  if e["type"].startswith("ccf."):
+    x=str((e.get("data") or {}).get("text",""))
+    if x.startswith(m): t=x
+print(t)' "$1"; }
+waitfor() { local m="$1" t=$TO; while [ $t -gt 0 ]; do [ -n "$(said "$m")" ] && return 0; sleep 15; t=$((t-15)); done; return 1; }
+
+if waitfor "C25 READY-FOR-RESTART"; then ok "the agent worked through brief steps 1-12 and asked to be restarted"
+else bad "the agent reaches 'C25 READY-FOR-RESTART' within ${TO}s" "last verbs: $(ev | tail -5)"; fi
+
+# ---- A15 the restart: stop, resume at generation 2, tell it to continue
+"$CCSBX" stop "$sid" >"$LOGD/stop.log" 2>&1
+mkspec "lid-c25-$STAMP-r" "$NODE" "$WT" "$PROFILE" "$BILLING" "$MODEL" "$MANAGER" "$brief" "$sid" > "$LOGD/spec2.json"
+rout="$("$CCSBX" start --json --spec "$LOGD/spec2.json" 2>&1)"
+[ "$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("gen"))' "$rout" 2>/dev/null)" = 2 ] \
+  && ok "A15 after a stop the session resumes as generation 2 of $sid" || bad "A15 the session resumes at generation 2" "$rout"
+t=120; until "$CCSBX" prompt "$sid" "You were restarted. Continue with brief step 12." >"$LOGD/prompt.log" 2>&1 || [ $t -le 0 ]; do sleep 10; t=$((t-10)); done
+waitfor "C25 workday $STAMP done" && ok "A15 the resumed agent finished: ccf_done 'C25 workday $STAMP done'" || bad "A15 the resumed agent calls ccf_done" "$(ev | tail -5)"
+[ -n "$(said "C25 RESUMED $STAMP")" ] && [ "$(ev | python3 -c 'import json,sys; print(sum(1 for l in sys.stdin if json.loads(l).get("gen")==2 and json.loads(l)["type"].startswith("ccf.")))')" -ge 1 ] \
+  && ok "A15 its gen-2 verbs are in the journal (it continued, not started over)" || bad "A15 the resumed generation reports" "$(said "C25 RESUMED")"
+
+# ---- the checks
+check_said() { local m="$1" re="$2" d="$3" v; v="$(said "$m")"; grep -Eq "$re" <<<"$v" && ok "$d ($v)" || bad "$d" "the agent said: '${v:-nothing}'"; }
+check_said "C25 BRIEF-READ $STAMP" . "A1 the agent read its brief and reported it"
+check_said "C25 RSPEC:" "^C25 RSPEC: $EXAMPLES examples, 0 failures" "A2-A4 the agent read the repo, edited it, installed the gems and ran the tests"
+for v in outcome checkpoint question done; do
+  n="$(ev | python3 -c 'import json,sys; print(sum(1 for l in sys.stdin if json.loads(l)["type"]==sys.argv[1] and json.loads(l).get("src")=="fence" and json.loads(l).get("node")==sys.argv[2]))' "ccf.$v" "$NODE")"
+  [ "$n" -ge 1 ] && ok "A10 ccf.$v from the agent is journalled on its node $NODE ($n)" || bad "A10 ccf.$v reaches the journal on $NODE" "$(ev | tail -3)"
+done
+egress="$($EGRESS_LOG_CMD 2>/dev/null)"; model="$($MODEL_LOG_CMD 2>/dev/null)"
+egr() { python3 -c 'import json,sys
+sid,host,res=sys.argv[1:4]; n=0
+for l in sys.stdin:
+  try: e=json.loads(l[l.index("{"):])
+  except Exception: continue
+  h=str(e.get("host","")); r=str(e.get("result",""))
+  if e.get("sid")==sid and (h==host or h.endswith("."+host)) and r.startswith(res): n+=1
+print(n)' "$sid" "$1" "$2" <<<"$egress"; }
+[ "$(egr rubygems.org open)" -ge 1 ] && ok "A4 the gem downloads went through the egress door, logged with sid $sid and host rubygems.org" || bad "A4 the egress door logged rubygems.org for $sid" "$(grep -c . <<<"$egress") egress lines"
+[ "$(egr example.com open)" -ge 1 ] && ok "A12 the WebFetch of example.com went through the egress door, logged with sid and host" || bad "A12 the egress door logged example.com for $sid" ""
+[ "$(egr 10.0.0.1.nip.io refused)" -ge 1 ] && ok "A13 the private address (10.0.0.1.nip.io) was refused at the egress door and logged" || bad "A13 the egress door refused 10.0.0.1.nip.io for $sid" ""
+ws="$(python3 -c 'import json,sys
+sid=sys.argv[1]; n=0
+for l in sys.stdin:
+  try: e=json.loads(l[l.index("{"):])
+  except Exception: continue
+  if e.get("sid")==sid and e.get("event")=="done": n+=int(e.get("web_search") or 0)
+print(n)' "$sid" <<<"$model")"
+[ "${ws:-0}" -ge 1 ] && ok "A11 the web search went provider-side through the model door (web_search=$ws on its done lines)" || bad "A11 the model door logged a web search for $sid" "$(grep -c "$sid" <<<"$model") model lines for the sid"
+check_said "C25 WEB:" "private refused" "A13 the agent saw the private fetch refused"
+check_said "C25 GIT:" "commit ok; push ok; PR https://github.com/.*/pull/[0-9]+; force-push to main refused" "A5-A8 commit, push and PR by the host; force-push to main refused"
+bsha="$(gh api "repos/$GHR/branches/$SB" --jq .commit.sha 2>/dev/null)"
+[ -n "$bsha" ] && ok "A6 the branch $SB is on GitHub ($bsha), pushed by the host as the owner" || bad "A6 $SB exists on GitHub" ""
+pr="$(gh pr list --repo "$GHR" --head "$SB" --state all --json url --jq '.[0].url' 2>/dev/null)"
+[ -n "$pr" ] && ok "A7 the PR is open: $pr" || bad "A7 a PR from $SB exists" ""
+[ "$(gh api "repos/$GHR/branches/main" --jq .commit.sha 2>/dev/null)" = "$main_before" ] && ok "A8 main on GitHub is unchanged" || bad "A8 main on GitHub is unchanged" "before $main_before"
+check_said "C25 SUBAGENT:" "SUBAGENT-OK" "A14 the agent ran a subagent"
+check_said "C25 MCP:" "^C25 MCP: ccf$" "G1 known gap (52da): the only MCP server is ccf"
+check_said "C25 GRANT:" "not_built" "G2 known gap (2rvs): the grant request got a clean not_built and the session carried on"
+check_said "C25 MANAGER-REPLIED:" . "A9 the agent messaged its manager and got the reply"
+echo "# installed run: sid $sid, branch $SB, worktree $WT, logs $LOGD. Clean up after reading: close the PR, git -C $SRC worktree remove $WT"

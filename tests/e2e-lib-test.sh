@@ -49,5 +49,15 @@ grep -q 'ccsbx-sab3cd9fgh2-g1' "$bin/err" && grep -q 'ccsbx-sab3cd9fgh2-g2' "$bi
 [ -d "$R" ]; chk "... and keeps the realm" $?
 rm -rf "$R"; : > "$bin/running"
 
+# 5. e2e_fwd --egress made a door container and a scratch doors network: both go, by exact name, after the fences; a
+# malformed network line is never passed to docker
+mk; : > "$calls"
+KEEP= run_lib 'echo sab3cd9fgh2 >> "$E2E_ROOT/sids"; echo ccsbx-door-77 >> "$E2E_ROOT/extras"; printf "ccsbx-e2edoors-77\nccsbx-e2edoors-77-out\nbridge\nccsbx-e2edoors-*\n" >> "$E2E_ROOT/nets"'
+grep -qx 'rm -f ccsbx-door-77' "$calls"; chk "the egress door container of the run is removed by its exact name" $?
+grep -qx 'network rm ccsbx-e2edoors-77' "$calls" && grep -qx 'network rm ccsbx-e2edoors-77-out' "$calls"; chk "... and its scratch doors and outbound networks after it" $?
+! grep -q 'network rm bridge\|network rm ccsbx-e2edoors-\*' "$calls"; chk "... and no network that is not of that exact shape (bridge, a glob)" $?
+[ "$(grep -n 'network rm ccsbx-e2edoors-77' "$calls" | cut -d: -f1)" -gt "$(grep -n 'rm -f ccsbx-door-77' "$calls" | cut -d: -f1)" ]; chk "... the network only after its door container is gone" $?
+rm -rf "$R"
+
 rm -rf "$bin"
 [ $fail = 0 ] && echo "ok   e2e/lib.sh traps: refused cleanup keeps the realm, KEEP names what is left" || exit 1

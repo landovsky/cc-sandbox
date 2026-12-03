@@ -17,6 +17,11 @@
 //   - A tool call is emitted only if the request's own `tools` list offers a tool
 //     with the catalog's name (MCP tools arrive as mcp__<server>__<tool>); if it
 //     is missing the stub says so in text, so the e2e fails loudly.
+//   - Two rows call a BUILT-IN Claude Code tool instead of a ccf one (Builtin):
+//     "subagent" runs a subagent (the Agent tool, Task in older Claude Code)
+//     whose own prompt is "E2E:hi", so the subagent's model call is the stub's
+//     too; "msg" calls ccf_msg_send to the fixed node e2e:manager (e2e realm
+//     only; the daemon's scope rule still decides whether it is delivered).
 //   - After a tool_result comes back it ends the turn with "E2E-DONE".
 //
 // Local mode only: --listen must be a loopback address. The separate door
@@ -39,20 +44,28 @@ import (
 type Script struct {
 	// Tool is the ccf verb to call ("" = reply with Text only).
 	Tool string `json:"tool,omitempty"`
-	// Args are the fixed arguments. A key whose value is "$TEXT" is filled with
-	// Text only if the offered tool's schema has that property.
-	Args map[string]string `json:"args,omitempty"`
-	Text string            `json:"text"`
+	// Builtin names Claude Code built-in tools instead (the first one offered is called, matched
+	// exactly): a subagent is the Agent tool, called Task before Claude Code 2.1.
+	Builtin []string `json:"builtin,omitempty"`
+	// Args are the fixed arguments, each passed only if the offered tool's schema has that property.
+	Args map[string]any `json:"args,omitempty"`
+	Text string         `json:"text"`
 }
 
 // Catalog is the whole behaviour of the stub. It is data on purpose: reviewing
 // what the stub can make an agent do means reading these rows.
 var Catalog = map[string]Script{
 	"hi":         {Text: "STUB-OK"},
-	"outcome":    {Tool: "outcome", Args: map[string]string{"text": "e2e outcome"}, Text: "calling outcome"},
-	"question":   {Tool: "question", Args: map[string]string{"text": "e2e question?"}, Text: "calling question"},
-	"checkpoint": {Tool: "checkpoint", Args: map[string]string{"text": "e2e checkpoint"}, Text: "calling checkpoint"},
-	"done":       {Tool: "done", Args: map[string]string{"text": "e2e done"}, Text: "calling done"},
+	"outcome":    {Tool: "outcome", Args: map[string]any{"text": "e2e outcome"}, Text: "calling outcome"},
+	"question":   {Tool: "question", Args: map[string]any{"text": "e2e question?"}, Text: "calling question"},
+	"checkpoint": {Tool: "checkpoint", Args: map[string]any{"text": "e2e checkpoint"}, Text: "calling checkpoint"},
+	"done":       {Tool: "done", Args: map[string]any{"text": "e2e done"}, Text: "calling done"},
+	// a subagent whose own turn is the stub's "hi": the e2e sees STUB-OK in the subagent's transcript
+	"subagent": {Builtin: []string{"Agent", "Task"}, Args: map[string]any{"description": "e2e subagent",
+		"prompt": "E2E:hi", "subagent_type": "general-purpose"}, Text: "calling a subagent"},
+	// a message to the session's manager; e2e/07-workday names its manager session's node e2e:manager
+	"msg": {Tool: "msg_send", Args: map[string]any{"to": map[string]any{"node": "e2e:manager"}, "kind": "ask",
+		"text": "e2e: a question for my manager"}, Text: "calling msg_send"},
 }
 
 // DefaultAud is the stub door's audience: never the real model door's, so a stub token is useless there.
@@ -176,22 +189,31 @@ func messages(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case !ok:
 			content = append(content, textBlock("E2E: no script "+name+" in the catalog ("+strings.Join(catalogNames(), ", ")+")"))
-		case sc.Tool == "":
+		case sc.Tool == "" && len(sc.Builtin) == 0:
 			content = append(content, textBlock(sc.Text))
 		default:
 			tool, props := findTool(&req, sc.Tool)
+			want := sc.Tool
+			if len(sc.Builtin) > 0 {
+				tool, props = findBuiltin(&req, sc.Builtin)
+				want = strings.Join(sc.Builtin, "|")
+			}
 			if tool == "" {
-				content = append(content, textBlock("E2E: tool "+sc.Tool+" is not offered to this session"))
+				content = append(content, textBlock("E2E: tool "+want+" is not offered to this session"))
 				break
 			}
-			args := map[string]string{}
+			args := map[string]any{}
 			for k, v := range sc.Args {
 				if _, has := props[k]; has || len(props) == 0 {
 					args[k] = v
 				}
 			}
+			id := sc.Tool
+			if id == "" {
+				id = strings.ToLower(tool)
+			}
 			content = append(content, textBlock(sc.Text), map[string]any{
-				"type": "tool_use", "id": "toolu_stub_" + sc.Tool, "name": tool, "input": args})
+				"type": "tool_use", "id": "toolu_stub_" + id, "name": tool, "input": args})
 			stop = "tool_use"
 		}
 	}
@@ -213,6 +235,18 @@ func findTool(req *request, verb string) (string, map[string]json.RawMessage) {
 	for _, t := range req.Tools {
 		if t.Name == "mcp__ccf__ccf_"+verb || t.Name == "mcp__ccf__"+verb || t.Name == "ccf_"+verb { // exact: a same-suffix tool of another server must not match
 			return t.Name, t.InputSchema.Properties
+		}
+	}
+	return "", nil
+}
+
+// findBuiltin returns the first offered tool whose name is exactly one of names (a built-in tool, never an MCP one).
+func findBuiltin(req *request, names []string) (string, map[string]json.RawMessage) {
+	for _, n := range names {
+		for _, t := range req.Tools {
+			if t.Name == n {
+				return t.Name, t.InputSchema.Properties
+			}
 		}
 	}
 	return "", nil

@@ -9,6 +9,9 @@
 #   invariants  the doc-1 invariant numbers the rule enforces
 #   backends    docker | k8s | unit (a rule runs on every backend it lists)
 #   where       hp | mac | mac-kubeconfig | any
+#   red_in      direct | helper: the mode in which this rule is red BY DESIGN; red_twin (allow | block)
+#               is the one twin that is red, red_why says why (all three or none). Only such a rule may be named in `ccsbx pin-promote --accept-red`, and
+#               only against a selftest report of that mode.
 #   image       true when the twins run (or build, or scan) the fence image: they need docker, so in
 #               helper mode they must go through ccsbx-root or skip naming the verb they lack, and
 #               `selftest --root helper` is evidence only if every one of them ran through the helper.
@@ -234,6 +237,9 @@ block = "CCSBX_TWIN=1 tests/twin-go.sh ./internal/hostd TestOutboxHostWriteRefus
 invariants = [10, 14]
 backends = ["docker"]
 where = "hp"
+red_in = "direct"
+red_twin = "block"
+red_why = "in direct mode the host user owns the outbox and can write it; only the privilege split (gate M, helper mode: root-owned outbox paths) makes the write fail"
 
 # ---- U3a: flood bound. Direct mode: not evidence. ----
 

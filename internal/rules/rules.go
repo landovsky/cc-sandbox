@@ -43,7 +43,17 @@ type Rule struct {
 	// docker, so in helper mode they must go through ccsbx-root or say why they cannot, and
 	// `selftest --root helper` is evidence only when every one of them really did.
 	Image bool
+	// RedIn names the privilege mode (direct | helper) in which this rule is red BY DESIGN, and
+	// RedWhy says why. Only such a rule may be named in `pin-promote --accept-red`, and only for a
+	// report of that mode.
+	RedIn  string
+	RedWhy string
+	// RedTwin is the one twin (allow | block) that is red by design; the other must still pass.
+	RedTwin string
 }
+
+// RedModes are the values red_in may take.
+var RedModes = []string{"direct", "helper"}
 
 // ImageScripts are the twin scripts that run the fence image. A rule whose twin calls one must say
 // image = true, so a new image twin cannot slip past the helper-mode evidence check unmarked.
@@ -88,6 +98,12 @@ func Parse(src string) ([]Rule, error) {
 				r.Where, _ = v.(string)
 			case "backends":
 				r.Backends = strs(v)
+			case "red_in":
+				r.RedIn, _ = v.(string)
+			case "red_why":
+				r.RedWhy, _ = v.(string)
+			case "red_twin":
+				r.RedTwin, _ = v.(string)
 			case "image":
 				b, ok := v.(bool)
 				if !ok {
@@ -164,6 +180,15 @@ func Validate(rs []Rule) []string {
 		}
 		if len(r.Invariants) == 0 {
 			bad = append(bad, who+": no invariants (name the invariant the rule enforces)")
+		}
+		if r.RedIn != "" && !contains(RedModes, r.RedIn) {
+			bad = append(bad, fmt.Sprintf("%s: red_in = %q (known: %s)", who, r.RedIn, strings.Join(RedModes, ",")))
+		}
+		if (r.RedIn == "") != (strings.TrimSpace(r.RedWhy) == "") || (r.RedIn == "") != (r.RedTwin == "") {
+			bad = append(bad, who+": red_in, red_twin and red_why go together (a red-by-design rule must say which twin and why)")
+		}
+		if r.RedTwin != "" && r.RedTwin != "allow" && r.RedTwin != "block" {
+			bad = append(bad, fmt.Sprintf("%s: red_twin = %q (allow or block)", who, r.RedTwin))
 		}
 		for _, sc := range ImageScripts {
 			if !r.Image && (strings.Contains(r.Allow, sc) || strings.Contains(r.Block, sc)) {

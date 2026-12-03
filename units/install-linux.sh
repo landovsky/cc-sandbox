@@ -48,6 +48,11 @@
 #                         WITHOUT it the install does not depend on the hub: hub_url, hub_user and hub_secret stay unset, no hub secret is read or
 #                         written, the B9 gate (native hub + listener rule) is skipped with a note, and relay-mint and pod relays refuse cleanly
 #                         (the sidecar starts without a hub url; its bus answers relay_unavailable). Re-run the install with it at the hub's deploy gate
+#                         WITH it hostd joins the hub too (C25 F5): its unit gets --hub-url URL --hub-token-file /etc/ccsbx/hostd-hub.token, and
+#                         the install REFUSES until that file exists: a regular file owned by root, first line sbp1.… (hostd's OWN
+#                         spoke:<machine>/ccsbx principal, never the owner's spoke:<machine> token or the hub secret). The hub admin mints it
+#                         straight into place BEFORE the install (docs/install-sitting.md Phase 7; the mint call is in `ccsbx-hostd run --help`,
+#                         --hub-token-file); the install makes it root:ccsbx 0640 and never prints it. Without --hub-url hostd's unit has neither flag
 #   --hub-secret-from F   (needs --hub-url) the owner's file holding the hub's shared secret (the hub's SB_SECRET), (CCSBX_HUB_SECRET_FROM, default
 #                         ~owner/.config/session-bus/secret). Its FIRST LINE is copied to /etc/ccsbx/hub-admin.secret, root 0600, for
 #                         ccsbx-root's relay mint; never printed. Must be a regular file (no symlink). Verify it at Gate M (night-1-morning.md, 8c)
@@ -199,6 +204,34 @@ if st.st_size > 4096: sys.stderr.write("larger than 4 KiB\n"); sys.exit(3)
 b = os.read(fd, 4097).split(b"\n", 1)[0].rstrip(b"\r")
 if not re.fullmatch(rb"[\x21-\x7e]{1,512}", b): sys.stderr.write("the first line is empty, longer than 512 bytes, or has a space or control character\n"); sys.exit(3)
 sys.stdout.write(b.decode("ascii"))'
+# hostd's hub token (/etc/ccsbx/hostd-hub.token): read by root only, never printed. O_NOFOLLOW, a regular file owned by root,
+# at most 4 KiB, and a first line hostd's own reader accepts (sbp1., 16..4096 printable, no space). Prints nothing on success.
+hostd_token_py='import os, re, stat, sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+except FileNotFoundError:
+    sys.stderr.write("missing\n"); sys.exit(4)
+except OSError as e:
+    sys.stderr.write("cannot open it (a link is refused): %s\n" % e.strerror); sys.exit(3)
+st = os.fstat(fd)
+if not stat.S_ISREG(st.st_mode): sys.stderr.write("not a regular file\n"); sys.exit(3)
+if st.st_uid != 0 and len(sys.argv) < 3: sys.stderr.write("not owned by root (mint it with sudo install, see --help)\n"); sys.exit(3)
+if st.st_mode & 0o022: sys.stderr.write("writable by its group or others (mint it with sudo install -m 0600)\n"); sys.exit(3)
+if st.st_size > 4096: sys.stderr.write("larger than 4 KiB\n"); sys.exit(3)
+b = os.read(fd, 4097).split(b"\n", 1)[0].rstrip(b"\r")
+if not re.fullmatch(rb"sbp1\.[\x21-\x7e]{11,4091}", b): sys.stderr.write("its first line is not a hub principal token (sbp1.…)\n"); sys.exit(3)'
+check_hostd_token() {
+  local p rc err; p="$(pth "$HOSTD_HUB_TOKEN")"
+  if [ -e "$p" ] && ! [ -L "$p" ] && ! [ -r "$p" ] && [ "$(id -u)" != 0 ]; then
+    NOTES+=("$HOSTD_HUB_TOKEN exists; not readable without root: its owner and content are verified at install"); return 0
+  fi
+  err="$(python3 -I -c "$hostd_token_py" "$p" ${PREFIX:+any-owner} 2>&1)"; rc=$?
+  case "$rc" in
+    0) ;;
+    4) gate "hostd's hub token $HOSTD_HUB_TOKEN is missing: with --hub-url hostd joins the hub as spoke:$MACHINE/ccsbx. Mint it first, as the hub admin (docs/install-sitting.md Phase 7; --help)" ;;
+    *) gate "hostd's hub token $HOSTD_HUB_TOKEN: ${err:-unreadable} (re-mint it: docs/install-sitting.md Phase 7)" ;;
+  esac
+}
 HUB_SECRET=""
 load_hub_secret() {
   local out rc err
@@ -232,7 +265,7 @@ P15_FILE="${CCSBX_P15_FILE:-$OWNER_HOME/cc-tree/cc-sandbox/nodes/4vwb/p15-status
 default_p15() { as_owner env CCSBX_P15_FILE="$P15_FILE" "$UNITS_DIR/p15" check; }
 eval_gates() {
   local m f missing="" e unlisted
-  if [ "$HUB_ON" = 1 ]; then load_hub_secret; else note "no --hub-url: the install does not depend on the hub (hub_url, hub_user and hub_secret stay unset; relay-mint and pod relays refuse until it is re-run with --hub-url)"; fi
+  if [ "$HUB_ON" = 1 ]; then load_hub_secret; check_hostd_token; else note "no --hub-url: the install does not depend on the hub (hub_url, hub_user and hub_secret stay unset; relay-mint and pod relays refuse until it is re-run with --hub-url)"; fi
   local sp; while IFS= read -r sp; do [ -z "$sp" ] || gate "$sp"; done < <(svc_users_check)
   if [ -z "$PREFIX" ] && [ -n "${CCSBX_B9_CMD:-}${CCSBX_P15_CMD:-}" ]; then
     refuse "CCSBX_B9_CMD / CCSBX_P15_CMD are test overrides and are set: unset them (sudo -E would pass them to root)"

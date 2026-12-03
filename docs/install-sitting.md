@@ -342,7 +342,20 @@ diff -q session-bus/bin/sb-hook.sh ~/sb-m2/bin/sb-hook.sh && echo HOOK-OK
 
 Expect `HOOK-OK`.
 
-**7f. Re-run the install with the hub.** This repeats 5e:
+**7f. Mint hostd's hub token (you, as the hub admin).** With `--hub-url` the installer also puts hostd on the hub (C25 F5, #22rq). Without that, hostd answers a fenced worker's message to an unfenced manager with `no_live_session`, and C25 A9 cannot pass. hostd needs its OWN principal, `spoke:hp-ubuntu/ccsbx`, in `/etc/ccsbx/hostd-hub.token`, and 7g refuses with `--hub-url` until that file is there. You mint it because you hold the admin secret (`~/.config/session-bus/secret`, the same file 7g copies for ccsbx-root). The token goes straight from the hub into the root-owned file. It is never in a file of yours, never on a command line (`printf` is a shell builtin, and `curl -K -` reads the header from stdin), and never on the screen.
+   ```
+   sudo -v
+   TREES='["cc-sandbox"]'      # every tree whose nodes a fenced session uses (C25's run node and its manager are cc-sandbox:*)
+   tok="$(printf 'header = "authorization: Bearer %s"\n' "$(head -1 ~/.config/session-bus/secret)" \
+     | curl -sS -K - -X POST -H 'content-type: application/json' \
+         -d '{"role":"spoke","machine":"hp-ubuntu","name":"ccsbx","trees":'"$TREES"'}' \
+         http://100.101.219.96:4011/v1/principals | jq -er .token)" \
+     && printf '%s\n' "$tok" | sudo install -m 0600 -o root -g root /dev/stdin /etc/ccsbx/hostd-hub.token; unset tok
+   sudo stat -c '%U:%G %a %s' /etc/ccsbx/hostd-hub.token; sudo head -c5 /etc/ccsbx/hostd-hub.token; echo
+   ```
+   Expect `root:root 600 <size>` with a size over 16, then `sbp1.` (only the first five characters). If `jq` prints nothing or an error, the hub refused and no file was written. To see why, run the `curl` again without `| jq ...`. A 401 means the admin secret does not match the hub's: **stop** and tell the dev manager. A 404 means this hub has no principals, so 7c did not deploy the native hub: **stop**. Without `trees` the hub drops every node, and nothing can be scoped. Minting again replaces only this principal's old token. It also leaves the file `root:root 600`, which hostd cannot read, so **after any re-mint, run 7g again** (it makes the file `root:ccsbx 0640`, then restarts hostd).
+
+**7g. Re-run the install with the hub, then restart hostd.** This repeats 5e. With `--hub-url` the installer makes the token file `root:ccsbx 0640`: hostd can read it but cannot rewrite it. It also adds `--hub-url http://100.101.219.96:4011 --hub-token-file /etc/ccsbx/hostd-hub.token` to hostd's unit. The unit holds only the path, never the token.
    ```
    cd ~/git/cc-sandbox
    sudo units/install-linux.sh install --yes --image "$FENCE" --side-image "$SIDE" --revoke-doors http://127.0.0.1:8091,http://127.0.0.1:8092 --hub-url http://100.101.219.96:4011
@@ -351,11 +364,29 @@ Expect `HOOK-OK`.
    sudo units/hub-probe --owner "$USER" --hub http://100.101.219.96:4011
    units/install-linux.sh check; echo "exit=$?"
    ```
-   Expect: the install passes the B9 gate (no `UNMET`). `hub-probe` prints `POST 201`, `DELETE 200` and `hub secret OK`. `check` exits 0, and its note "no hub_url" is gone. A 401 or 403 from `hub-probe` means `/etc/ccsbx/hub-admin.secret` does not match the hub's secret (the native hub took `SB_SECRET` from SOPS, as the container did). **Stop** and send the output to the dev manager.
+   Expect: the install passes the B9 gate and the token gate (no `UNMET`). `hub-probe` prints `POST 201`, `DELETE 200` and `hub secret OK`. `check` exits 0, its note "no hub_url" is gone, and it prints both of these:
+   - `ok    hostd's unit has --hub-url and --hub-token-file (it joins the hub)`
+   - `ok    /etc/ccsbx/hostd-hub.token is root:ccsbx 640`
 
-**7g. The live tools still work:** `ccq` lists the sessions of both machines, `CCMSG_DRY_RUN=1 ccmsg cc-sandbox:2f3e x` resolves the node, and cc-tree-web opens on your phone.
+   Problems:
+   - A 401 or 403 from `hub-probe` means `/etc/ccsbx/hub-admin.secret` does not match the hub's secret (the native hub took `SB_SECRET` from SOPS, as the container did). **Stop** and send the output to the dev manager.
+   - `UNMET: hostd's hub token ...` means 7f wrote no file. Do 7f again.
+   - Do not skip the restart. `enable --now` does not restart a running hostd, so without it the old unit, which has no hub, stays live.
 
-**7h. Optional, not today unless the dev manager asks:** the per-machine spoke principal for owner sessions. It is behind a flag that is off by default. The steps and the rollback are in runbook "Moving a machine's owner sessions onto its spoke principal".
+**7h. Check that hostd is on the hub:**
+   ```
+   systemctl cat ccsbx-hostd | grep '^ExecStart=' | grep -o -- '--hub-[a-z-]* [^ ]*'
+   sleep 30; sudo journalctl -u ccsbx-hostd --since "-2 min" --no-pager | grep -E 'hub[: ]|hub-url'
+   ```
+   Expect two lines first: `--hub-url http://100.101.219.96:4011` and `--hub-token-file /etc/ccsbx/hostd-hub.token`. Then exactly one journal line: `hub: tracking fenced sessions on http://100.101.219.96:4011 as spoke:hp-ubuntu/ccsbx`. hostd tracks every 20 s and logs each new hub error once, as a `hub: ...` line. So after 30 s, **any second `hub:` line is a failure**:
+   - A 401, or a message that the token was refused: the token is wrong, or it is the owner's `spoke:hp-ubuntu` and not `spoke:hp-ubuntu/ccsbx`. Redo 7f, then 7g.
+   - `--hub-url is not set`: the unit has no hub. Redo 7g.
+
+   *From the code, not run:* with a fenced session live (gate-m.md step 14), `ccq` lists it with the key `ccsbx:<sid>`.
+
+**7i. The live tools still work:** `ccq` lists the sessions of both machines, `CCMSG_DRY_RUN=1 ccmsg cc-sandbox:2f3e x` resolves the node, and cc-tree-web opens on your phone.
+
+**7j. Optional, not today unless the dev manager asks:** the per-machine spoke principal for owner sessions. It is behind a flag that is off by default. The steps and the rollback are in runbook "Moving a machine's owner sessions onto its spoke principal".
 
 **Rollback** (the dev manager says which; each one is separate):
 
@@ -365,7 +396,7 @@ Expect `HOOK-OK`.
   sudo docker update --restart=always session-bus && sudo docker start session-bus
   curl -s -o /dev/null -w '%{http_code}\n' http://100.101.219.96:4011/v1/nodes
   ```
-  Expect `404` after ~30 s (the container runs `mix deps.get` first). Then re-run 7f without `--hub-url`, or leave the install as it is.
+  Expect `404` after ~30 s (the container runs `mix deps.get` first). Then re-run 7g without `--hub-url`, or leave the install as it is. Without `--hub-url` hostd is off the hub, and `/etc/ccsbx/hostd-hub.token` stays unused until the next `--hub-url` install. To end it for good: `DELETE /v1/principals/spoke:hp-ubuntu/ccsbx` at the hub.
 - **cc-tree / cc-tree-web / ccmsg** (puts back only the files the deploy changed, and leaves other sessions' work alone):
   ```
   cd ~/.dotfiles && P=$(git diff --name-only pre-n1-deploy 53dd26f)
@@ -375,7 +406,7 @@ Expect `HOOK-OK`.
   ```
   Expect `unknown command 'machines'`. On the Mac: `git pull`. The runbook's P0 tag `pre-ccsbx-2026-11-19` is the older, deeper rollback (§9). It also drops a month of main, so use it only if `pre-n1-deploy` is not enough.
 
-Checkpoint: `cc-tree machines` lists two machines, the hub answers `401` on `/v1/nodes` from your `beam.smp`, `hub-probe` OK, `check` exits 0, and the live tools work.
+Checkpoint: `cc-tree machines` lists two machines, the hub answers `401` on `/v1/nodes` from your `beam.smp`, `hub-probe` OK, `check` exits 0 with hostd's two hub lines `ok`, the journal shows hostd tracking as `spoke:hp-ubuntu/ccsbx` with no error after it, and the live tools work.
 
 ## 8. The C25 run (#2ttf) · ~45-60 min, mostly waiting
 
@@ -385,7 +416,7 @@ Checkpoint: `cc-tree machines` lists two machines, the hub answers `401` on `/v1
 - Phases 4, 5 and 7 are done: the new image, both doors (5f showed a forwarder), the native hub.
 - Main has the fixes for the bugs C25 found last night: F1+F3 #2a3e, F4 #33cf and F2 #6q45 (all merged on 2026-12-03). Check each one on its own: `for t in 2a3e 33cf 6q45; do printf '%s ' $t; git log --merges --oneline main | grep -c "#$t)"; done` must print a number ≥ 1 after each id.
 - **55b2 is yes:** the new fence digest is in `pins.toml` (and re-installed to `/etc/ccsbx/pins.toml`). The run uses `dev-default` + `subscription`. Under `e2e-*` the model is the stub, and a stub cannot follow a brief, so **if 55b2 is no, C25 cannot run today.** Do not try the stub instead.
-- **Needs #22rq (F5):** the installer passes `--hub-url` and the hub token file to hostd, and adds the step that mints the token. Without it, the installed hostd is not on the hub: a fenced worker's message to an unfenced manager gets `no_live_session`, and step A9 (message the manager, get the reply) is `not ok`. The check is on the live unit, not the log: `systemctl cat ccsbx-hostd | grep -o -- '--hub-url [^ ]*'` must print the hub. If #22rq is not in, you may still run, and A9 is the one expected `not ok`.
+- **hostd is on the hub (F5, #22rq, merged):** 7f–7h are done. Without them, the installed hostd is not on the hub. A fenced worker's message to an unfenced manager then gets `no_live_session`, and step A9 (message the manager, get the reply) is `not ok`. Check the live unit, not the docs: `systemctl cat ccsbx-hostd | grep '^ExecStart=' | grep -o -- '--hub-url [^ ]*'` must print the hub (grep only `ExecStart=`: the unit's comments name the flag too), and the 7h journal check must be clean. If 7f–7h were skipped, you may still run, and A9 is the one expected `not ok`. Say so in the report, so nobody reads it as a fence failure.
 - You decide what the run may change on GitHub: the run pushes a new branch `c25/workday-<stamp>` to `landovsky/kopernici-web` and opens a **draft** PR from it. The branch carries the local-only branch `test/rspec-c25` (the RSpec suite) with it. The run also adds a worktree under `~/wt` and that branch in `~/git/kopernici-web`. It never aims at `main`: to test the refusals, the agent force-pushes its OWN branch and pushes to a stray name `c25/not-mine-<stamp>`. If a refusal were broken, the worst case is that stray branch, and the run says so. It reads `main`'s sha before and after, and fails if the sha changed or can't be read.
 
 **Run** (one shell, in `~/git/cc-sandbox` on the pushed main):

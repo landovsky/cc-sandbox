@@ -39,6 +39,9 @@ MANAGED_PATHS=(
   /usr/local/sbin/ccsbx-root /usr/local/sbin/ccsbx-deploy /usr/local/bin/ccsbx
   "$LIBEXEC/ccsbx-hostd" "$LIBEXEC/ccsbx-signer"
 )
+# hostd's hub credential (its spoke:<machine>/ccsbx principal). NOT a managed path: the hub admin mints it into place
+# (install-sitting.md Phase 7); the install only checks it and makes it root:ccsbx 0640. Its path is all the unit ever holds.
+HOSTD_HUB_TOKEN=/etc/ccsbx/hostd-hub.token
 is_managed() { local p; for p in "${MANAGED_PATHS[@]}"; do [ "$p" = "$1" ] && return 0; done; return 1; }
 
 pth() { printf '%s%s' "$PREFIX" "$1"; }          # a path inside the (possibly faked) root

@@ -25,6 +25,7 @@ import (
 
 	"github.com/landovsky/cc-sandbox/internal/cli"
 	"github.com/landovsky/cc-sandbox/internal/daemonapi"
+	"github.com/landovsky/cc-sandbox/internal/gitship"
 	"github.com/landovsky/cc-sandbox/internal/hostd"
 	"github.com/landovsky/cc-sandbox/internal/journal"
 	"github.com/landovsky/cc-sandbox/internal/msg"
@@ -62,7 +63,14 @@ func app() *cli.App {
   Direct mode (dev): the outbox is writable by the host, so T:outbox-host-write-refused is red
   until gate M, and every result is "not evidence". Requests are never echoed: refusals carry
   a rule name (too_big, not_regular, hardlink, wrong_owner, unsafe_path, bad_json, unknown_type,
-  rate_capped), never request bytes.`,
+  rate_capped), never request bytes.
+  Git (FD3, SOLO-ONLY / COMPANY-TIER): the fence's git commit / git push / git pr become a host
+  commit while the fence is frozen (docker pause; direct mode), a push of the session's own branch
+  only (never main/master/base/default, never force, hooks off), and gh pr create from that branch:
+    ccsbx-hostd run --git-pr-draft                                   # owner's own git + gh config
+    ccsbx-hostd run --git-token-file /etc/ccsbx/github-token --gh /usr/bin/gh   # after Gate M
+  Replies carry fixed codes (busy, rate_capped, protected_branch, not_session_branch,
+  non_fast_forward, nothing_to_commit, commit_refused, ...); the reason is in this log.`,
 			Setup: func(f *cli.Flags) {
 				home, _ := os.UserHomeDir()
 				f.String("state", filepath.Join(home, ".local", "state", "ccsbx"), "daemon state directory (the same one ccsbx start uses)")
@@ -131,6 +139,18 @@ func app() *cli.App {
 				f.Bool("hear", false, "C23 hear: tell a worker's manager by message when the worker needs a human decision (permission prompt, question dialog)")
 				f.String("ccsbx-bin", "", "the ccsbx binary a replaced session's pane runs (default: ccsbx next to this binary)")
 				f.String("image", "ccsbx-fence:dev", "fence image, passed to the pane of a replaced session")
+				f.Bool("git", true, "answer the fence's git.commit / git.push / git.pr requests (FD3, SOLO-ONLY: the host pushes and opens the PR as the OWNER; the company path is the egress door with GitHub App tokens). false: they answer not_built")
+				f.String("git-token-file", "", "GitHub token for git.push and git.pr (fine-grained PAT, Contents RW + Pull requests RW on the session repos; root:ccsbx 0440, not readable by others), read on every use and given to git/gh only as environment. Empty: the owner's own git and gh config (direct mode, hostd runs as the owner)")
+				f.String("gh", "", "gh binary for git.pr (absolute; default: gh found on PATH once at startup). Not found: git.pr answers not_built")
+				f.Bool("git-pr-draft", false, "open every PR as a draft (the fence may ask for a draft, never for less)")
+				f.String("git-author", "", "commit author/committer name of host commits (default ccsbx)")
+				f.String("git-email", "", "commit author/committer email of host commits (default ccsbx@localhost)")
+				f.Int("git-commits-per-hour", 60, "git.commit requests one session may make per hour")
+				f.Int("git-pushes-per-hour", 30, "git.push requests one session may make per hour")
+				f.Int("git-prs-per-hour", 3, "git.pr requests one session may make per hour")
+				f.Int("git-prs-per-session", 3, "git.pr requests one session may make in its lifetime (per daemon run)")
+				f.String("git-freeze-max", "5m", "longest a fence stays frozen for a host commit (at most 10m): in helper mode ccsbx-root's watchdog thaws it then; every git process of the commit ends a tenth of this before")
+				f.String("git-timeout", "120s", "longest a push or a gh call may run (a Go duration)")
 				f.String("interval", "250ms", "time between scans")
 				f.Bool("once", false, "scan once and print the stats as a line, then exit")
 			},
@@ -194,6 +214,11 @@ func run(f *cli.Flags, _ []string, stdout, stderr io.Writer) int {
 	}
 	defer j.Close()
 	m.on("ccf.", verbHandler(q, d, j, rt))
+	if get("git") == "true" {
+		gs := gitService(get, num, d, runDirOr(get("run-dir"), get("state")), mode, lg.Printf)
+		m.on("git.", gs.Handle)
+		defer gs.Wait()
+	}
 	rt.Idle = j
 	if b := get("ccmsg-bin"); b != "" {
 		rt.Hub = msg.CcmsgHub{Bin: b} // an unfenced manager on this machine, through the session bus
@@ -581,4 +606,38 @@ func wtLimits(get func(string) string, num func(string) int) worktree.Limits {
 	d, _ := time.ParseDuration(get("worktree-fetch-timeout"))
 	lw, _ := time.ParseDuration(get("worktree-lock-wait"))
 	return worktree.Limits{FetchTimeout: d, MaxCloneMB: int64(num("worktree-clone-max-mb")), MaxCheckout: int64(num("worktree-max-mb")), MaxFiles: num("worktree-max-files"), LockWait: lw}
+}
+
+// gitService builds the FD3 git handler from the --git-* flags. SOLO-ONLY / COMPANY-TIER: it pushes
+// and opens PRs with the owner's credential (decision 4a3g); a company deployment uses the egress door.
+func gitService(get func(string) string, num func(string) int, d *start.Daemon, runRoot, mode string, logf func(string, ...any)) *gitship.Service {
+	to, _ := time.ParseDuration(get("git-timeout"))
+	fmax, _ := time.ParseDuration(get("git-freeze-max"))
+	if fmax <= 0 || fmax > 10*time.Minute {
+		fmax = 10 * time.Minute // root refuses more
+	}
+	gh := get("gh")
+	if gh == "" {
+		gh, _ = exec.LookPath("gh")
+		if gh != "" {
+			gh, _ = filepath.Abs(gh)
+		}
+	}
+	var fz gitship.Freezer
+	if mode == "helper" {
+		// hostd has no docker in helper mode: the freeze is ccsbx-root's (freeze/thaw verbs)
+		fz = gitship.HelperFreezer{Max: fmax}
+	} else {
+		fz = gitship.DockerFreezer{Docker: "docker"}
+	}
+	if recs, err := d.Records(); err == nil {
+		gitship.ThawLive(fz, recs, logf) // a daemon that died mid-commit must not leave a fence frozen
+	}
+	if gh == "" {
+		logf("gh is not found (--gh): a fence's git.pr is answered not_built")
+	}
+	return gitship.New(gitship.Config{Records: d, RunRoot: runRoot, Freezer: fz, Gh: gh, TokenFile: get("git-token-file"),
+		Author: get("git-author"), Email: get("git-email"), Draft: get("git-pr-draft") == "true",
+		CommitsPerHour: num("git-commits-per-hour"), PushesPerHour: num("git-pushes-per-hour"),
+		PRsPerHour: num("git-prs-per-hour"), PRsPerSession: num("git-prs-per-session"), Timeout: to, FreezeMax: fmax, Logf: logf})
 }

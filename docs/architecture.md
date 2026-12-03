@@ -140,7 +140,8 @@ flowchart LR
   delivers messages and journals events for the cockpit.
 - **Where.** `cmd/ccsbx-hostd`, `internal/{hostd,journal,verbq,start,worktree,remotestart}`.
   Unit `ccsbx-hostd.service`, socket `/run/ccsbx-api/hostd.sock`, tailnet `:7480` (M2a).
-- **State.** Built, merged. `ccf.*` and `msg.*` are handled. `git.*` and `grant.request` answer
+- **State.** Built, merged. `ccf.*` and `msg.*` are handled. `git.commit|push|pr` are handled
+  (`internal/gitship`, FD3; direct mode proven, helper mode waits on Gate M). `grant.request` answers
   `not_built`. The repo form of a worktree works only in direct mode.
 - **Contract.** Identity comes from which outbox a file landed in, never from its text (inv 1).
   Cockpit down loses visibility, never progress (inv 28).
@@ -178,10 +179,11 @@ flowchart LR
 - **Role.** Reads in the fence; writes on the host, hooks off.
 - **Where.** `image/git-shim` (fence), `internal/gitroute` (H1, host runner), `internal/worktree`
   (R-WT), `internal/side/gitops.go` (pods).
-- **State.** Built, merged. One real private fetch is Gate M step 6. Push and PR have no host path.
+- **State.** Built, merged. One real private fetch is Gate M step 6. Push and PR: hostd as owner
+  (`internal/gitship`, SOLO-ONLY), proven in direct mode against a local remote and a fake gh.
 - **Contract.** No worktree hooks on the host (inv 24). No force-push and no push to main.
   Agent-written steering files are untrusted (inv 25).
-- **Unknowns.** There is no `gh` in the image and no verb to open a PR.
+- **Unknowns.** The fence opens a PR with `git pr -t TITLE` (shim); there is no `gh` in the image.
 - **Decisions.** **4a3g** Push and PR done by the host as owner on the solo day? Rec: yes. It
   departs from inv 4 and must not ship to a company.
 

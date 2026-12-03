@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strconv"
@@ -41,6 +42,9 @@ type Backend interface {
 	Stop(s backend.Spec) error
 	// Running says whether the generation's container (exact name) is running; read-only.
 	Running(s backend.Spec) (bool, error)
+	// Freeze pauses the generation's container (verified); Thaw unpauses it, idempotent.
+	Freeze(s backend.Spec) error
+	Thaw(s backend.Spec) error
 	Orphans(runDir, sessionsDir string) ([]backend.Orphan, error)
 	Reap(runDir string, o []backend.Orphan) error
 }
@@ -106,7 +110,10 @@ type Deps struct {
 	// SelfPath is this binary's own path (re-executed as the launch user for a pod attach); AttachSession
 	// runs a pod attach: the launch user's kubectl on a pty, the owner's terminal served by a credential-
 	// less process through the terminal filter. It returns the session's exit status.
-	SelfPath      func() (string, error)
+	SelfPath func() (string, error)
+	// Spawn starts argv as the transient unit <unit> outside the caller's cgroup, replacing one of the
+	// same name: freeze's thaw watchdog.
+	Spawn         func(unit string, argv, env []string) error
 	AttachSession func(AttachSpec) (int, error)
 }
 
@@ -114,10 +121,10 @@ type Deps struct {
 func App(cfg *Config, d *Deps, getenv func(string) string) *cli.App {
 	e := &env{cfg: cfg, d: d}
 	return &cli.App{
-		Name: "ccsbx-root", Summary: "the fixed-verb root door for the fence (U0): run stop renew gc attach exec-token pod-create pod-load pod-stop pod-status relay-mint worktree-check",
+		Name: "ccsbx-root", Summary: "the fixed-verb root door for the fence (U0): run stop renew gc attach exec-token pod-create pod-load pod-stop pod-status relay-mint worktree-check freeze thaw",
 		Version: "dev", Getenv: getenv, EnvPrefix: "CCSBX_ROOT_",
 		Cmds: []*cli.Command{
-			e.runCmd(), e.stopCmd(), e.gcCmd(), e.attachCmd(), e.statusCmd(), e.relayMintCmd(), e.worktreeCheckCmd(), e.attachExecCmd(), e.podCreateCmd(), e.podLoadCmd(), e.podStopCmd(), e.podStatusCmd(),
+			e.runCmd(), e.stopCmd(), e.gcCmd(), e.attachCmd(), e.statusCmd(), e.relayMintCmd(), e.worktreeCheckCmd(), e.attachExecCmd(), e.podCreateCmd(), e.podLoadCmd(), e.podStopCmd(), e.podStatusCmd(), e.freezeCmd(), e.thawCmd(),
 			e.notWired("renew", "renew the machine's credentials (needs the signer, U0b)"),
 			e.notWired("exec-token", "mint an exec token for one session (needs the signer, U0b)"),
 		},
@@ -242,7 +249,7 @@ func Real(getenv func(string) string) *Deps {
 		Euid: os.Geteuid(), Getenv: getenv, LookupUser: lookupUser,
 		NewBackend: func(docker string, m Mounter) Backend { return &dockerBackend{docker: docker, mounter: m} },
 		DropPrivs:  dropPrivs, Exec: syscall.Exec, Stdin: os.Stdin,
-		OpenDir: OpenDir, Mounter: RealMounter(), HomeOf: homeOf, Strip: backend.StripSetid, SameMountNS: sameMountNS, LivePodUID: livePodUID, NewPod: realPod, Mint: realMint, MintFwd: realMintFwd, RevokeToken: realRevokeToken, Sleep: time.Sleep, Now: time.Now, HubListeners: procListeners, LocalAddrs: localAddrs, SelfPath: selfPath, AttachSession: realAttachSession,
+		OpenDir: OpenDir, Mounter: RealMounter(), HomeOf: homeOf, Strip: backend.StripSetid, SameMountNS: sameMountNS, LivePodUID: livePodUID, NewPod: realPod, Mint: realMint, MintFwd: realMintFwd, RevokeToken: realRevokeToken, Sleep: time.Sleep, Now: time.Now, HubListeners: procListeners, LocalAddrs: localAddrs, SelfPath: selfPath, Spawn: spawnWatchdog, AttachSession: realAttachSession,
 	}
 }
 
@@ -317,4 +324,31 @@ func upAddrs(list func() ([]net.Interface, error), addrsOf func(*net.Interface) 
 		}
 	}
 	return out, nil
+}
+
+// spawnWatchdog runs argv as the transient systemd unit <unit>.service (systemd-run): outside the
+// caller's cgroup, so stopping or restarting ccsbx-hostd.service does not kill it, and one per name, so
+// a newer freeze of the same session replaces the older watchdog instead of piling up sleeping root
+// processes. Not being able to start it is an error (freeze then does not pause).
+func spawnWatchdog(unit string, argv, env []string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	base := []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8"}
+	stop := exec.CommandContext(ctx, "/usr/bin/systemctl", "stop", unit+".service")
+	stop.Env = base
+	stop.Run() // none running is fine
+	reset := exec.CommandContext(ctx, "/usr/bin/systemctl", "reset-failed", unit+".service")
+	reset.Env = base
+	reset.Run()
+	args := []string{"--unit=" + unit, "--collect", "--quiet", "--no-block", "--property=Type=exec"}
+	for _, e := range env {
+		args = append(args, "--setenv="+e)
+	}
+	args = append(append(args, "--"), argv...)
+	c := exec.CommandContext(ctx, "/usr/bin/systemd-run", args...)
+	c.Env, c.Dir = base, "/"
+	if out, err := c.CombinedOutput(); err != nil {
+		return fmt.Errorf("systemd-run: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }

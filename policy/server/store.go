@@ -94,6 +94,9 @@ type Tally struct {
 type TOTPState struct {
 	LastStep int64       `json:"last_step"`
 	Fails    []time.Time `json:"fails,omitempty"`
+	// Locks counts lock rounds (each twice as long as the last); LockedUntil is the current one's end.
+	Locks       int       `json:"locks,omitempty"`
+	LockedUntil time.Time `json:"locked_until,omitzero"`
 }
 
 // State is everything but the tallies and the seed.

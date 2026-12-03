@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/cedar-policy/cedar-go"
 	expast "github.com/cedar-policy/cedar-go/x/exp/ast"
@@ -261,4 +263,25 @@ func toCedar(v any, depth int) (cedar.Value, error) {
 		return cedar.NewRecord(m), nil
 	}
 	return nil, ErrArgs // null
+}
+
+// Printable makes agent-written text safe to show on Tomas's terminal: every control or format character
+// (ESC, bidi overrides, zero-width) becomes a visible \u{XXXX}, and it is cut to n runes. Without it an
+// agent's `why` could redraw the screen and show a policy other than the one approved.
+func Printable(s string, n int) string {
+	var b strings.Builder
+	i := 0
+	for _, r := range s {
+		if i >= n {
+			b.WriteString("…")
+			break
+		}
+		if r == utf8.RuneError || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Co, r) {
+			fmt.Fprintf(&b, `\u{%x}`, r)
+		} else {
+			b.WriteRune(r)
+		}
+		i++
+	}
+	return b.String()
 }

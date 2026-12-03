@@ -118,8 +118,12 @@ ccsbx-policy approve p-01J… --digest 3f9a…   # then type the code from the p
 
 The CLI fetches the render from the server and sends the digest it showed. The code is read from
 the terminal with echo off; it is never on the command line or in a log. A code is single use
-(the last used step is stored), wrong codes are capped (5 per 15 minutes, then every code-gated
-verb is refused until the window passes; durable).
+(the last used step is stored). Five wrong codes lock every code-gated verb for a round that
+doubles each time (15 min, 30 min, … capped at a day; durable; forgotten after a week with no
+wrong code), so a session that keeps guessing gets about five tries a day. Everything an agent
+wrote (`why`, ids, the render) reaches the terminal only with control and format characters
+shown as `\u{..}`: an ESC sequence or a bidi override can't redraw what Tomas reads (stored
+sanitized, and escaped again by the CLI).
 
 ## 6. hostd
 
@@ -146,6 +150,15 @@ Everything else (store, factor, transport, module split) is reversible.
   echo of what was approved, the audit. Run it as `/usr/local/bin/ccsbx-policy`.
 - A `tomas` session can deny or revoke (no code needed) and can burn the wrong-code budget:
   denial of service, never a grant.
+- Direct mode (before Gate M) hostd runs as `tomas`, so `--propose-uids tomas` lets any `tomas`
+  session propose for any sid, gen and profile; a proposal that exactly matches a template with
+  no `?resource` (or one already bound) is then auto-approved for that session. Helper mode
+  (hostd as `ccsbx`) closes it.
+- With `--entities`, a call without the mapped argument has the tool as its resource; the entity
+  given as anything but a string denies.
+- Backlog (review of #2g3s): `report` does not refuse on an audit failure; a decide whose tally
+  can't be saved leaves an `allow` audit line followed by an unkeyed `rollback`; one lockout for
+  all code-gated verbs.
 - No push notice for pending proposals: Tomas sees them with `list`. (hostd's question card is
   the later path.)
 - Data flow (read under one permission, send under another) and steered plans are not solved by

@@ -405,7 +405,7 @@ func client(cmd string, args []string, in io.Reader, out, errw io.Writer) int {
 		if err == nil && code == 200 && !*asJSON {
 			var v map[string]any
 			json.Unmarshal(body, &v)
-			fmt.Fprintf(out, "APPROVED %v for %v until %v — the server stored exactly this:\n\n%v", v["id"], v["key"], v["expires"], v["render"])
+			fmt.Fprintf(out, "APPROVED %s for %s until %v — the server stored exactly this:\n\n%s", oneLine(fmt.Sprint(v["id"]), 80), oneLine(fmt.Sprint(v["key"]), 80), v["expires"], lines(fmt.Sprint(v["render"])))
 			return 0
 		}
 	case "deny", "revoke":
@@ -483,7 +483,7 @@ func client(cmd string, args []string, in io.Reader, out, errw io.Writer) int {
 	if json.Indent(&pretty, body, "", "  ") == nil {
 		body = pretty.Bytes()
 	}
-	fmt.Fprintln(out, strings.TrimSpace(string(body)))
+	fmt.Fprintln(out, lines(strings.TrimSpace(string(body))))
 	if code >= 300 {
 		return 1
 	}
@@ -543,17 +543,23 @@ func printList(out io.Writer, body []byte) int {
 	sort.SliceStable(rs, func(i, j int) bool { return rs[i].Effective == "pending" && rs[j].Effective != "pending" })
 	fmt.Fprintf(out, "%-28s %-9s %-16s %-12s %-10s %s\n", "ID", "STATE", "PRINCIPAL", "PROFILE", "TEMPLATE", "WHY")
 	for _, r := range rs {
-		fmt.Fprintf(out, "%-28s %-9s %-16s %-12s %-10s %s\n", r.ID, r.Effective, r.Key, r.Principal.Profile, r.Template, oneLine(r.Why, 60))
+		fmt.Fprintf(out, "%-28s %-9s %-16s %-12s %-10s %s\n", oneLine(r.ID, 40), oneLine(r.Effective, 12), oneLine(r.Key, 40), oneLine(r.Principal.Profile, 40), oneLine(r.Template, 40), oneLine(r.Why, 60))
 	}
 	return 0
 }
 
+// oneLine and lines are the only way agent-reachable text reaches the terminal: control and format
+// characters become visible \u{..} escapes (server.Printable), so nothing can redraw what Tomas reads.
 func oneLine(s string, n int) string {
-	s = strings.Join(strings.Fields(s), " ")
-	if len(s) > n {
-		s = s[:n] + "…"
+	return server.Printable(strings.Join(strings.Fields(s), " "), n)
+}
+
+func lines(s string) string {
+	ls := strings.Split(s, "\n")
+	for i, l := range ls {
+		ls[i] = server.Printable(l, 1<<20)
 	}
-	return s
+	return strings.Join(ls, "\n")
 }
 
 func printShow(out io.Writer, body []byte) int {
@@ -563,10 +569,10 @@ func printShow(out io.Writer, body []byte) int {
 		return 1
 	}
 	fmt.Fprintf(out, "proposal  %s   state %s %s\nprincipal %s (profile %s)\ncreated   %s\nwhy (the agent's words, untrusted): %s\n\n",
-		r.ID, r.Effective, r.DecidedBy, r.Key, r.Principal.Profile, r.Created.Format(time.RFC3339), oneLine(r.Why, 300))
-	fmt.Fprint(out, r.Render)
+		oneLine(r.ID, 80), oneLine(r.Effective, 20), oneLine(r.DecidedBy, 80), oneLine(r.Key, 80), oneLine(r.Principal.Profile, 80), r.Created.Format(time.RFC3339), oneLine(r.Why, 300))
+	fmt.Fprint(out, lines(r.Render))
 	if r.Diff != "" {
-		fmt.Fprintf(out, "\ndiff against template %s (- template, + proposal):\n%s", r.Template, r.Diff)
+		fmt.Fprintf(out, "\ndiff against template %s (- template, + proposal):\n%s", oneLine(r.Template, 80), lines(r.Diff))
 	} else if r.Template == "" {
 		fmt.Fprintln(out, "\n(no template for this profile: read every line)")
 	}

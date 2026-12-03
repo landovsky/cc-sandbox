@@ -238,9 +238,7 @@ func (s *Server) propose(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "bad_principal", err.Error())
 		return
 	}
-	if len(req.Why) > 2000 {
-		req.Why = req.Why[:2000]
-	}
+	req.Why = Printable(req.Why, 2000)
 	c, err := Check(req.Policy)
 	if err != nil {
 		var pe *ErrPolicy
@@ -356,7 +354,7 @@ func (s *Server) matchTemplate(p *Proposal, named string) (string, bool) {
 	if len(ts) == 1 {
 		return ts[0].Name, false
 	}
-	return named, false
+	return "", false // a name outside this profile's templates is never shown as the diff base
 }
 
 // ---- status (hostd, for the session that proposed) ---------------------------------------------------------
@@ -465,17 +463,14 @@ func (s *Server) show(w http.ResponseWriter, r *http.Request) {
 func (s *Server) codeOK(w http.ResponseWriter, uid int, code, what string) bool {
 	now := s.cfg.Now()
 	t := &s.st.State.TOTP
-	kept := t.Fails[:0]
-	for _, f := range t.Fails {
-		if now.Sub(f) < s.cfg.FailWindow {
-			kept = append(kept, f)
-		}
-	}
-	t.Fails = kept
-	if len(t.Fails) >= s.cfg.MaxFails {
-		s.auditLine(map[string]any{"event": "code_locked", "what": what, "uid": uid})
-		fail(w, 429, "code_locked", "too many wrong codes; wait for the window to pass")
+	if now.Before(t.LockedUntil) {
+		s.auditLine(map[string]any{"event": "code_locked", "what": what, "uid": uid, "until": t.LockedUntil})
+		fail(w, 429, "code_locked", "too many wrong codes; locked until "+t.LockedUntil.UTC().Format(time.RFC3339))
 		return false
+	}
+	// A week with no wrong code forgets earlier lock rounds; an attacker who keeps guessing never gets there.
+	if n := len(t.Fails); t.Locks > 0 && (n == 0 || now.Sub(t.Fails[n-1]) > 7*24*time.Hour) && now.Sub(t.LockedUntil) > 7*24*time.Hour {
+		t.Locks = 0
 	}
 	seed, err := LoadSeed(s.st.SeedPath())
 	if err != nil {
@@ -485,7 +480,22 @@ func (s *Server) codeOK(w http.ResponseWriter, uid int, code, what string) bool 
 	}
 	step, err := Verify(seed, code, now, t.LastStep)
 	if err != nil {
-		t.Fails = append(t.Fails, now)
+		kept := t.Fails[:0]
+		for _, f := range t.Fails {
+			if now.Sub(f) < s.cfg.FailWindow {
+				kept = append(kept, f)
+			}
+		}
+		t.Fails = append(kept, now)
+		if len(t.Fails) >= s.cfg.MaxFails {
+			// Each lock round lasts twice the last one (capped at a day): 6 digits at ±1 step would fall to a
+			// steady 5 guesses per window in about a year; escalation keeps it to ~5 a day.
+			win := s.cfg.FailWindow << min(t.Locks, 16)
+			if win > 24*time.Hour || win <= 0 {
+				win = 24 * time.Hour
+			}
+			t.LockedUntil, t.Locks, t.Fails = now.Add(win), t.Locks+1, nil
+		}
 		s.st.SaveState()
 		s.auditLine(map[string]any{"event": "code_failed", "what": what, "uid": uid})
 		fail(w, 403, "bad_code", "wrong, expired or already used code")
@@ -826,7 +836,7 @@ func (s *Server) evaluate(req *DecideReq) (Decision, *charge) {
 	deny := func(r string) (Decision, *charge) { return Decision{"deny", r, ""}, nil }
 	key, err := req.Principal.Key()
 	if err != nil || !actionRe.MatchString(req.Action) || !partRe.MatchString(req.Resource.Server) || !partRe.MatchString(req.Resource.Tool) ||
-		req.Action != "mcp__"+req.Resource.Server+"__"+req.Resource.Tool {
+		req.Action != "mcp__"+req.Resource.Server+"__"+req.Resource.Tool || strings.Contains(req.Resource.Server, "__") {
 		return deny("bad_request")
 	}
 	args, err := Args(req.Arguments)
@@ -893,10 +903,14 @@ func (s *Server) evaluate(req *DecideReq) (Decision, *charge) {
 	ents[tool] = cedar.Entity{UID: tool}
 	if em, ok := s.cfg.Entities[req.Resource.Server]; ok {
 		if v, ok := args.Get(cedar.String(em.Arg)); ok {
-			if str, ok := v.(cedar.String); ok {
-				res = cedar.NewEntityUID(cedar.EntityType(em.Type), str)
-				ents[res] = cedar.Entity{UID: res, Parents: cedar.NewEntityUIDSet(tool)}
+			str, ok := v.(cedar.String)
+			if !ok {
+				// the entity named any other way (a number, a record) would fall back to the tool and skip a
+				// forbid written against the entity
+				return deny("arguments_not_checkable")
 			}
+			res = cedar.NewEntityUID(cedar.EntityType(em.Type), str)
+			ents[res] = cedar.Entity{UID: res, Parents: cedar.NewEntityUIDSet(tool)}
 		}
 	}
 	mk := func(t *Tally) cedar.Request {

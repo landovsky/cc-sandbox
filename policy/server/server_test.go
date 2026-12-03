@@ -526,3 +526,77 @@ func TestTOTPVector(t *testing.T) {
 		t.Fatalf("got %s", got)
 	}
 }
+
+// Lock rounds double: a session that keeps guessing gets 5 tries per round, and the rounds grow, so six
+// digits can't be worn down over months (review of #2g3s: a fixed window allowed ~480 guesses a day).
+func TestWrongCodeLockRoundsDouble(t *testing.T) {
+	h := newHarness(t, nil)
+	_, p := h.propose(sess("sabcd1", 1), logsPolicy)
+	wrong := func() {
+		h.call("POST", "/v1/approve", map[string]any{"id": p["id"], "digest": p["digest"], "code": "000000"})
+	}
+	for i := 0; i < 5; i++ {
+		wrong()
+	}
+	h.now = h.now.Add(16 * time.Minute) // round 1 (15m) is over
+	for i := 0; i < 5; i++ {
+		wrong()
+	}
+	h.now = h.now.Add(16 * time.Minute) // round 2 lasts 30m
+	if c, _ := h.call("POST", "/v1/approve", map[string]any{"id": p["id"], "digest": p["digest"], "code": h.code()}); c != 429 {
+		t.Fatalf("second round shorter than 30m: %d", c)
+	}
+	h.now = h.now.Add(15 * time.Minute)
+	if c, out := h.call("POST", "/v1/approve", map[string]any{"id": p["id"], "digest": p["digest"], "code": h.code()}); c != 200 {
+		t.Fatalf("after round 2: %d %v", c, out)
+	}
+}
+
+// An agent's `why` must not carry terminal control: ESC sequences or bidi overrides could redraw `show`
+// and make Tomas approve a policy other than the one on screen (review of #2g3s).
+func TestAgentTextCannotDriveTheTerminal(t *testing.T) {
+	h := newHarness(t, nil)
+	_, p := h.call("POST", "/v1/propose", map[string]any{"v": 1, "principal": sess("sabcd1", 1), "policy": logsPolicy,
+		"why": "fine\x1b[8m hidden ‮ evil​ \x07"})
+	_, v := h.call("GET", "/v1/proposals/"+p["id"].(string), nil)
+	why := v["why"].(string)
+	for _, bad := range []string{"\x1b", "‮", "​", "\x07"} {
+		if strings.Contains(why, bad) {
+			t.Fatalf("stored why carries %q: %q", bad, why)
+		}
+	}
+	if !strings.Contains(why, `\u{1b}`) {
+		t.Fatalf("control characters are not shown visibly: %q", why)
+	}
+}
+
+// With an entity mapping, the entity named as anything but a string denies: falling back to the tool
+// would skip a forbid written against the entity.
+func TestMappedEntityMustBeAString(t *testing.T) {
+	h := newHarness(t, func(c *Config) { c.Entities = map[string]EntityArg{"db-ops": {"Pharmacy", "pharmacy"}} })
+	s1 := sess("sabcd1", 1)
+	h.approved(s1, `permit (principal, action == Action::"mcp__db-ops__update", resource);
+forbid (principal, action, resource == Pharmacy::"999");`)
+	wantDecision(t, h.decide(s1, "db-ops", "update", `{"pharmacy":"999"}`, ""), "deny", "forbidden")
+	wantDecision(t, h.decide(s1, "db-ops", "update", `{"pharmacy":999}`, ""), "deny", "arguments_not_checkable")
+	wantDecision(t, h.decide(s1, "db-ops", "update", `{"pharmacy":"1"}`, ""), "allow", "")
+}
+
+// "a__b"+"c" and "a"+"b__c" would be one action with two resources: a server name may not hold "__".
+func TestServerNameCannotHoldTheSeparator(t *testing.T) {
+	h := newHarness(t, nil)
+	h.approved(sess("sabcd1", 1), `permit (principal, action, resource);`)
+	wantDecision(t, h.decide(sess("sabcd1", 1), "a__b", "c", "", ""), "deny", "bad_request")
+}
+
+// The diff base is only ever a template of the proposal's own profile: an agent naming a trusted
+// template of another profile must not get "no diff" against it.
+func TestDiffBaseIsOwnProfileOnly(t *testing.T) {
+	h := newHarness(t, nil)
+	h.addTemplate("admin-all", "admin", `permit (principal, action, resource);`)
+	_, p := h.call("POST", "/v1/propose", map[string]any{"v": 1, "principal": sess("sabcd1", 1), "policy": `permit (principal, action, resource);`, "template": "admin-all"})
+	_, v := h.call("GET", "/v1/proposals/"+p["id"].(string), nil)
+	if p["state"] != Pending || v["template"] != nil && v["template"] != "" || v["diff"] != nil {
+		t.Fatalf("another profile's template used: %v / %v", p, v)
+	}
+}

@@ -80,8 +80,8 @@ flowchart LR
    refuses private addresses and logs session, host and bytes.
 3. Push: `git commit` and `git push` in the fence are a shim that writes an outbox request;
    hostd does the real commit and push on the host.
-4. Today steps 1 to 3 stop at a gap: no door exists, the real install gives the docker fence no
-   forwarder, and hostd answers `git.*` with `not_built`.
+4. Today steps 1 to 3 stop at a gap: no door exists and hostd answers `git.*` with `not_built`.
+   `ccsbx-root run` starts the docker fence's forwarder (FD1), tested only with a fake docker.
 
 ## 2. Components
 
@@ -91,7 +91,7 @@ flowchart LR
   settings), `internal/seccomp`. Image `ghcr.io/landovsky/ccsbx-fence@sha256:c0b52c…`.
 - **State.** Built, merged, image published. Not deployed, not proven.
 - **Contract.** No secret inside (inv 2); read-only gitdir; seccomp; no agent in the docker group (inv 14).
-- **Unknowns.** The docker backend does not create `out/requests` (XS).
+- **Unknowns.** None new. (`out/requests` is created by the backend since c2f04a1.)
 - **Decisions.** **66bv** Where does C25's fence run? Rec: docker on hp.
 
 ### 2.2 The forwarder
@@ -99,10 +99,18 @@ flowchart LR
   on every door call.
 - **Where.** `internal/fwd` (`ccsbx fwd`). On pods it lives in the sidecar (`internal/side`,
   image `ghcr.io/landovsky/ccsbx`).
-- **State.** Built, merged. **Not wired into `ccsbx-root run` for docker:** `run` mints no token
-  and starts no forwarder (`exec-token` is `notWired`). Only the pod path does. Size S.
+- **State.** Built, merged. **Docker (FD1):** `ccsbx-root run` mints the token (signer asked as
+  root, `--allow-root`) and starts `ccsbx-fwd-<sid>-g<gen>` before the fence. Tested with a fake
+  docker and in direct mode only. Not deployed, not proven.
 - **Contract.** The token never enters the fence (Q8). It never routes approval paths.
-- **Unknowns.** Its network leg from the `--internal` network to the doors is not designed.
+- **Topology (docker).** fwd sits on two networks: the fence's per-generation `--internal` net
+  (the fence finds it as `fwd` via `--add-host`) and the shared `ccsbx-doors` net, also `--internal`
+  (`172.31.250.0/24`). Only forwarders join `ccsbx-doors`. A door is a host service on its gateway
+  `.1` or a container on it. fwd listens only on its fence-net address. Routes: `http://fwd:8080/model`
+  and, with an egress door, `HTTPS_PROXY=http://fwd:8081` (CONNECT through the egress door; the
+  door contract is in `internal/fwd/connect.go`). Keys: `ccsbx-root run --help`.
+- **Unknowns.** Never run with real docker (blocked until Gate M). A host-service door needs a ufw
+  allow on the doors bridge (FD2/FD4).
 - **Decisions.** None open.
 
 ### 2.3 Token, signer and machine keys
@@ -237,7 +245,7 @@ sequenceDiagram
   CT->>HD: /v1/start (workdir.path)
   HD->>RT: sudo -n ccsbx-root run sid
   RT->>RT: checks pins, profile, seccomp
-  RT-->>W: mint token, start forwarder ✗
+  RT-->>W: mint token, start forwarder
   RT->>F: docker run (worktree, ro gitdir)
   F->>W: model call (dummy key)
   W->>D: token + proof ✗
@@ -256,7 +264,7 @@ sequenceDiagram
 ```
 
 Before it can run: P15 answers, Gate M, the dotfiles deploy (2xq4, after 2q42), R5b, the U4s
-spike, then four S-sized pieces on hp: the model door, the forwarder in `ccsbx-root run`, hostd's
+spike, then four S-sized pieces on hp: the model door, the forwarder in `ccsbx-root run` (built, FD1), hostd's
 git handler and PR verb, the egress CONNECT route. None touches k3s.
 
 ## 4. What to read next

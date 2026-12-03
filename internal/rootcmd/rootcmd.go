@@ -88,6 +88,9 @@ type Deps struct {
 	// Mint makes the sidecar's one payload: the session token and its generation key (made here), and the
 	// relay token, which register(pub) obtains from the hub for that key's public half.
 	Mint func(ctx context.Context, cfg *Config, c token.Claims, register func(pub string) (string, error)) ([]byte, error)
+	// MintFwd makes a docker session's forwarder payload {"token","key"} (FD1): the generation key is made
+	// here, in root, and the signer (asked as root, --allow-root) signs the claims with its cnf.
+	MintFwd func(ctx context.Context, cfg *Config, c token.Claims) ([]byte, error)
 	// RevokeToken has the signer sign a revoke for the doors and posts it to revoke_doors.
 	RevokeToken func(ctx context.Context, cfg *Config, b token.RevokeBody) error
 	Sleep       func(time.Duration)
@@ -239,7 +242,7 @@ func Real(getenv func(string) string) *Deps {
 		Euid: os.Geteuid(), Getenv: getenv, LookupUser: lookupUser,
 		NewBackend: func(docker string, m Mounter) Backend { return &dockerBackend{docker: docker, mounter: m} },
 		DropPrivs:  dropPrivs, Exec: syscall.Exec, Stdin: os.Stdin,
-		OpenDir: OpenDir, Mounter: RealMounter(), HomeOf: homeOf, Strip: backend.StripSetid, SameMountNS: sameMountNS, LivePodUID: livePodUID, NewPod: realPod, Mint: realMint, RevokeToken: realRevokeToken, Sleep: time.Sleep, Now: time.Now, HubListeners: procListeners, LocalAddrs: localAddrs, SelfPath: selfPath, AttachSession: realAttachSession,
+		OpenDir: OpenDir, Mounter: RealMounter(), HomeOf: homeOf, Strip: backend.StripSetid, SameMountNS: sameMountNS, LivePodUID: livePodUID, NewPod: realPod, Mint: realMint, MintFwd: realMintFwd, RevokeToken: realRevokeToken, Sleep: time.Sleep, Now: time.Now, HubListeners: procListeners, LocalAddrs: localAddrs, SelfPath: selfPath, AttachSession: realAttachSession,
 	}
 }
 

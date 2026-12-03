@@ -47,6 +47,11 @@ type Config struct {
 	// no token it could hold together with a key for a pod session.
 	KeysUID      *uint32
 	KeysMachines []string
+	// AllowRoot, when set, lets uid 0 ask on hostd's socket: ccsbx-root, which mints the token of a docker
+	// session for the forwarder it starts (FD1), so hostd never holds that token or its generation key. Root
+	// follows hostd's machine rule and must bind a generation key (cnf). It adds no authority: root can read
+	// the machine key file anyway. It is a class of its own so the log says "root", never "hostd".
+	AllowRoot bool
 	// OwnUID is the signer's own uid (the machine key's owner); nil means os.Getuid(). The keys peer
 	// must be someone else: a peer that can read the key file is not constrained by any rule here.
 	OwnUID      *uint32
@@ -102,6 +107,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.KeysUID != nil && *cfg.KeysUID == own {
 		return nil, errors.New("signer: --keys-peer-user is the signer's own uid: that user can read the machine key, so no rule here can bind it; give the pod launcher a uid of its own")
+	}
+	if cfg.AllowRoot && (cfg.AllowUID == 0 || (cfg.KeysUID != nil && *cfg.KeysUID == 0)) {
+		return nil, errors.New("signer: --allow-root with uid 0 as --allow-user or --keys-peer-user: root is its own class, name the other callers' own uids")
 	}
 	if cfg.KeysUID == nil && len(cfg.KeysMachines) > 0 {
 		return nil, errors.New("signer: --keys-peer-machines without --keys-peer-user")
@@ -200,17 +208,10 @@ func (s *Server) handle(c net.Conn, only *Peer) {
 		s.send(c, reply{Error: "refused"})
 		return
 	}
-	peer := PeerHostd
-	if s.cfg.KeysUID != nil && uid == *s.cfg.KeysUID {
-		peer = PeerKeys
-	} else if uid != s.cfg.AllowUID || (s.cfg.AllowGID != nil && gid != *s.cfg.AllowGID) {
-		s.logJSON("signer", "refused", "why", "peer is not the allowed caller", "peer_uid", uid, "peer_gid", gid)
+	peer, why := s.classOf(uid, gid, only)
+	if why != "" {
+		s.logJSON("signer", "refused", "why", why, "peer_uid", uid, "peer_gid", gid)
 		s.send(c, reply{Error: "refused"}) // no detail to a peer that shouldn't be here
-		return
-	}
-	if only != nil && peer != *only {
-		s.logJSON("signer", "refused", "why", "peer is on the other caller's socket", "peer_uid", uid)
-		s.send(c, reply{Error: "refused"})
 		return
 	}
 	// Read exactly one JSON value, at most MaxRequest bytes (one more is read to notice an excess).
@@ -245,7 +246,7 @@ func (s *Server) handle(c net.Conn, only *Peer) {
 			s.send(c, reply{Error: err.Error()})
 			return
 		}
-		s.logJSON("signer", "signed", "peer_uid", uid, "op", "revoke", "body", string(body))
+		s.logJSON("signer", "signed", "peer", peer.String(), "peer_uid", uid, "op", "revoke", "body", string(body))
 		s.send(c, reply{Revoke: hdr, Body: string(body)})
 		return
 	}
@@ -256,7 +257,7 @@ func (s *Server) handle(c net.Conn, only *Peer) {
 		return
 	}
 	// The log carries the claims and never the token or the key.
-	s.logJSON("signer", "signed", "peer_uid", uid, "sub", cl.Sub, "label", cl.Label, "profile", cl.Profile,
+	s.logJSON("signer", "signed", "peer", peer.String(), "peer_uid", uid, "sub", cl.Sub, "label", cl.Label, "profile", cl.Profile,
 		"billing", cl.Billing, "aud", strings.Join(cl.Aud, ","), "exp", cl.Exp)
 	s.send(c, reply{Token: tok})
 }
@@ -280,17 +281,42 @@ func (s *Server) send(c net.Conn, r reply) {
 	json.NewEncoder(c).Encode(r)
 }
 
+// classOf says which caller class a connecting uid/gid is, on a socket that takes only (nil: any), or why
+// it is refused. Root asks on hostd's socket (it can open any socket), so that socket takes hostd and
+// root; the keys peer's socket takes the keys peer only.
+func (s *Server) classOf(uid, gid uint32, only *Peer) (Peer, string) {
+	peer := PeerHostd
+	switch {
+	case s.cfg.AllowRoot && uid == 0:
+		peer = PeerRoot
+	case s.cfg.KeysUID != nil && uid == *s.cfg.KeysUID:
+		peer = PeerKeys
+	case uid != s.cfg.AllowUID || (s.cfg.AllowGID != nil && gid != *s.cfg.AllowGID):
+		return 0, "peer is not the allowed caller"
+	}
+	if only != nil && peer != *only && !(peer == PeerRoot && *only == PeerHostd) {
+		return 0, "peer is on the other caller's socket"
+	}
+	return peer, ""
+}
+
 // Peer is which allowed caller is asking.
 type Peer int
 
 const (
 	PeerHostd Peer = iota // AllowUID: hostd
 	PeerKeys              // KeysUID: the pod launcher (ccsbx-keys)
+	PeerRoot              // uid 0 with AllowRoot: ccsbx-root minting for a docker session's forwarder
 )
+
+func (p Peer) String() string { return [...]string{"hostd", "keys", "root"}[p] }
 
 // checkPeer applies the per-caller rule on top of the key's scope: the keys peer signs for its own
 // machines only and only with a generation key bound (cnf); hostd signs nothing for those machines.
 func (s *Server) checkPeer(p Peer, c *token.Claims) error {
+	if p == PeerRoot && c.Cnf == "" {
+		return errors.New("root signs only tokens bound to a generation key (cnf)")
+	}
 	if s.cfg.KeysUID == nil {
 		return nil
 	}
@@ -304,8 +330,8 @@ func (s *Server) checkPeer(p Peer, c *token.Claims) error {
 		return fmt.Errorf("the pod launcher may sign only for %s", strings.Join(s.cfg.KeysMachines, ","))
 	case p == PeerKeys && c.Cnf == "":
 		return errors.New("the pod launcher signs only tokens bound to a generation key (cnf)")
-	case p == PeerHostd && for_keys:
-		return fmt.Errorf("machine %s is placed through the pod launcher, not hostd", machine)
+	case p != PeerKeys && for_keys:
+		return fmt.Errorf("machine %s is placed through the pod launcher, not %s", machine, p)
 	}
 	return nil
 }
@@ -402,8 +428,8 @@ func (s *Server) SignRevokeFor(peer Peer, raw []byte) (header string, body []byt
 		switch {
 		case peer == PeerKeys && !for_keys:
 			return "", nil, fmt.Errorf("the pod launcher may revoke only for %s", strings.Join(s.cfg.KeysMachines, ","))
-		case peer == PeerHostd && for_keys:
-			return "", nil, fmt.Errorf("machine %s is placed through the pod launcher, not hostd", b.Machine)
+		case peer != PeerKeys && for_keys:
+			return "", nil, fmt.Errorf("machine %s is placed through the pod launcher, not %s", b.Machine, peer)
 		}
 	}
 	if err := s.cfg.Scope.PermitsRevoke(b.Owner, b.Machine); err != nil {

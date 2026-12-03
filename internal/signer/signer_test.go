@@ -1048,3 +1048,69 @@ func TestTheClientAsksForARevoke(t *testing.T) {
 		t.Error("a revoke outside the scope was signed")
 	}
 }
+
+// ---- ccsbx-root as a third caller (FD1) ----
+
+// context "the docker fence's forwarder needs a token that hostd never holds": ccsbx-root mints it, so
+// root is a caller class of its own, opt-in, and the log says root rather than passing as hostd.
+func TestRootIsACallerOnlyWhenAllowedAndOnlyOnHostdsSocket(t *testing.T) {
+	other := uint32(4242)
+	mk := func(allowRoot bool) *Server {
+		r := newRig(t, func(c *Config) {
+			own := uint32(os.Getuid()) + 100
+			c.OwnUID, c.AllowRoot = &own, allowRoot
+			c.Scope.Machines = append(c.Scope.Machines, "future-two")
+			c.KeysUID, c.KeysMachines = &other, []string{"future-two"}
+		})
+		return r.srv
+	}
+	hostd, keys := PeerHostd, PeerKeys
+	if p, why := mk(false).classOf(0, 0, &hostd); why == "" {
+		t.Fatalf("root was served without --allow-root (as %s)", p)
+	}
+	s := mk(true)
+	if p, why := s.classOf(0, 0, &hostd); why != "" || p != PeerRoot {
+		t.Fatalf("root on hostd's socket: %v %q", p, why)
+	}
+	if _, why := s.classOf(0, 0, &keys); why == "" {
+		t.Error("root was served on the pod launcher's socket: that socket is for one class only")
+	}
+	if p, why := s.classOf(other, 0, &keys); why != "" || p != PeerKeys {
+		t.Errorf("the keys peer lost its socket: %v %q", p, why)
+	}
+}
+
+// context "a token root mints is always bound to the forwarder's generation key, and never for a pod
+// machine": a copied token stays useless, and pods keep going through the launcher.
+func TestRootSignsOnlyKeyBoundTokensForItsOwnMachines(t *testing.T) {
+	other := uint32(4242)
+	r := newRig(t, func(c *Config) {
+		own := uint32(os.Getuid()) + 100
+		c.OwnUID, c.AllowRoot = &own, true
+		c.Scope.Machines = append(c.Scope.Machines, "future-two")
+		c.KeysUID, c.KeysMachines = &other, []string{"future-two"}
+	})
+	if tok, _, err := r.srv.SignFor(PeerRoot, r.onMachine("hp-ubuntu")); err != nil || tok == "" {
+		t.Fatalf("allow twin: root with a cnf for its own machine: %v", err)
+	}
+	if _, _, err := r.srv.SignFor(PeerRoot, r.claims(func(c *token.Claims) { c.Cnf = "" })); err == nil || !strings.Contains(err.Error(), "generation key") {
+		t.Errorf("root signed a token with no cnf: %v", err)
+	}
+	if _, _, err := r.srv.SignFor(PeerRoot, r.onMachine("future-two")); err == nil || !strings.Contains(err.Error(), "not root") {
+		t.Errorf("root signed for the pod machine: %v", err)
+	}
+	if _, _, err := r.srv.SignRevokeFor(PeerRoot, []byte(`{"revoke":{"owner":"tomas","machine":"future-two","sid":"sSIGN","gen":1}}`)); err == nil {
+		t.Error("root revoked for the pod machine")
+	}
+}
+
+func TestRootCannotAlsoBeNamedAsAnotherCaller(t *testing.T) {
+	k, _, err := Init(keyDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	own := uint32(os.Getuid()) + 100
+	if _, err := New(Config{OwnUID: &own, Key: k, Audiences: []string{"a"}, MaxTTL: time.Hour, MaxRequest: 10, ReadTimeout: time.Second, AllowUID: 0, AllowRoot: true}); err == nil {
+		t.Error("--allow-root with --allow-user root was accepted: the two classes would be one")
+	}
+}

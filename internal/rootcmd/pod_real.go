@@ -54,11 +54,20 @@ func realMint(ctx context.Context, cfg *Config, c token.Claims, register func(pu
 	return signer.MintPodSecrets(ctx, signer.Client{Socket: cfg.SignerSocket}.Sign, c, register)
 }
 
+func realMintFwd(ctx context.Context, cfg *Config, c token.Claims) ([]byte, error) {
+	return signer.MintFwdSecrets(ctx, signer.Client{Socket: cfg.DockerSignerSocket}.Sign, c)
+}
+
 func realRevokeToken(ctx context.Context, cfg *Config, b token.RevokeBody) error {
 	if len(cfg.RevokeDoors) == 0 {
 		return errors.New("no revoke_doors in the root config")
 	}
-	hdr, body, err := signer.Client{Socket: cfg.SignerSocket}.SignRevoke(ctx, b)
+	// a pod session's revoke is the launcher's to ask for (its socket); a docker session's is root's (hostd's socket)
+	sock := cfg.SignerSocket
+	if b.Machine != cfg.K8sMachine {
+		sock = cfg.DockerSignerSocket
+	}
+	hdr, body, err := signer.Client{Socket: sock}.SignRevoke(ctx, b)
 	if err != nil {
 		return err
 	}

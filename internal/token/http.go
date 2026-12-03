@@ -17,6 +17,15 @@ type ctxKey struct{}
 // ClaimsFrom returns the verified claims Middleware stored on the request.
 func ClaimsFrom(r *http.Request) *Claims { c, _ := r.Context().Value(ctxKey{}).(*Claims); return c }
 
+// ProofPath is the path a proof is bound to for a request a door received: its RequestURI, and for a
+// CONNECT (the forwarder's web route, FD1) its authority host:port, which is all a CONNECT names.
+func ProofPath(r *http.Request) string {
+	if r.Method == http.MethodConnect {
+		return r.Host
+	}
+	return r.URL.RequestURI()
+}
+
 // Middleware is the door-side gate: Authorization: Bearer <token> plus the X-Ccsbx-Proof
 // header, checked against the method, RequestURI and body the door actually received. Every
 // failure is a bare 401 (the reason goes to logf only, so a caller learns nothing about which
@@ -39,7 +48,7 @@ func (v *Verifier) Middleware(next http.Handler, logf func(format string, a ...a
 			}
 		}
 		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		c, err := v.Verify(tok, r.Header.Get(ProofHeader), r.Method, r.URL.RequestURI(), body, time.Now())
+		c, err := v.Verify(tok, r.Header.Get(ProofHeader), r.Method, ProofPath(r), body, time.Now())
 		if err != nil {
 			fail(http.StatusUnauthorized, err)
 			return

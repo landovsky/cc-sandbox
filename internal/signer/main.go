@@ -66,6 +66,9 @@ Flags: (each also CCSBX_SIGNER_<NAME>, e.g. CCSBX_SIGNER_KEYS; a value that does
                       LISTEN_FDS=2, with SocketGroup=ccsbx-launch): hostd's socket is group ccsbx and the launch
                       user is not in it, so it needs a socket it can reach; each socket takes its own class only
   --keys-peer-machines M,N   the machines only the pod launcher may sign for, e.g. future-two
+  --allow-root        also let uid 0 ask, on hostd's socket: ccsbx-root minting the token of a docker session's
+                      forwarder (FD1). Only tokens with a cnf, hostd's machine rule, logged as peer "root". No new
+                      authority: root can read the machine key anyway. Off by default.
   --max-request N     largest request in bytes                                     (default 8192)
   --timeout D         per-connection read and write deadline                       (default 5s)
 
@@ -156,6 +159,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	ksock := fs.String("keys-peer-socket", envOr("KEYS_PEER_SOCKET", ""), "")
 	kuser := fs.String("keys-peer-user", envOr("KEYS_PEER_USER", ""), "")
 	kmach := fs.String("keys-peer-machines", envOr("KEYS_PEER_MACHINES", ""), "")
+	allowRoot := fs.Bool("allow-root", ee.boolean("ALLOW_ROOT"), "")
 	maxReq := fs.Int("max-request", ee.integer("MAX_REQUEST", 8192), "")
 	timeout := fs.Duration("timeout", ee.dur("TIMEOUT", 5*time.Second), "")
 	if len(ee.errs) > 0 {
@@ -237,7 +241,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		keysUID = &u
 	}
 	logf := func(f string, a ...any) { fmt.Fprintf(stderr, f+"\n", a...) }
-	srv, err := New(Config{Key: k, Scope: sc, Audiences: splitCSV(*auds), MaxTTL: *ttl, AllowUID: uid, AllowGID: gid, KeysUID: keysUID, KeysMachines: splitCSV(*kmach),
+	srv, err := New(Config{Key: k, Scope: sc, Audiences: splitCSV(*auds), MaxTTL: *ttl, AllowUID: uid, AllowGID: gid, KeysUID: keysUID, KeysMachines: splitCSV(*kmach), AllowRoot: *allowRoot,
 		MaxRequest: *maxReq, ReadTimeout: *timeout, Logf: logf})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -271,7 +275,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "ccsbx-signer:", err)
 		return 2
 	}
-	srv.logJSON("signer", "serving", "kid", k.KID, "allow_uid", uid, "keys_peer_socket", kl != nil)
+	srv.logJSON("signer", "serving", "kid", k.KID, "allow_uid", uid, "keys_peer_socket", kl != nil, "allow_root", *allowRoot)
 	if kl == nil {
 		if err := srv.Serve(l); err != nil {
 			fmt.Fprintln(stderr, "ccsbx-signer:", err)

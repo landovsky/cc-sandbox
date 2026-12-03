@@ -6,6 +6,7 @@
 package rootcmd
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/landovsky/cc-sandbox/internal/backend"
 	"github.com/landovsky/cc-sandbox/internal/cli"
@@ -20,6 +22,7 @@ import (
 	"github.com/landovsky/cc-sandbox/internal/seccomp"
 	"github.com/landovsky/cc-sandbox/internal/settings"
 	"github.com/landovsky/cc-sandbox/internal/start"
+	"github.com/landovsky/cc-sandbox/internal/token"
 	"github.com/landovsky/cc-sandbox/profiles"
 )
 
@@ -32,7 +35,22 @@ func (e *env) runCmd() *cli.Command {
   Takes only the sid. The image, workdir, gitdir, caps and managed settings come from the
   daemon's record, re-checked here: the image must be a pinned digest (pins.toml, or a candidate
   digest for an e2e-* profile), the workdir strictly inside an allowed root with no symlink in
-  its path and owned by the session's owner. Refusals exit 2 and say why.`,
+  its path and owned by the session's owner. Refusals exit 2 and say why.
+
+  The forwarder (FD1): with docker_doors set, run mints the session token (signer, asked as root:
+  ccsbx-signer --allow-root) and starts ccsbx-fwd-<sid>-g<gen> before the fence: on the shared doors
+  network and the fence's own, token + key on its stdin only, listening only on its fence-net address.
+  The fence reaches it as http://fwd:8080/model (base_url) and, with an egress door, HTTPS_PROXY
+  http://fwd:8081. Root config keys (/etc/ccsbx/ccsbx-root.toml):
+    docker_doors = ["model=http://172.31.250.1:8443", "egress=http://172.31.250.1:8081"]
+                                 # host service on the doors gateway (.1), or a door container's name
+    docker_fwd_image = "ghcr.io/landovsky/ccsbx@sha256:<64 hex>"   # required with docker_doors
+    docker_doors_net = "ccsbx-doors"        docker_doors_subnet = "172.31.250.0/24"
+    docker_token_hours = 12 (1..12)         docker_audiences = ["ccsbx-model", "ccsbx-egress"]
+    docker_signer_socket = "/run/ccsbx-signer/sign.sock"
+    revoke_doors = [...]                    # the token is revoked there when the generation ends
+  Without docker_doors the fence runs with no forwarder and says so (no way out).
+  See the forwarder:  docker ps --filter label=ccsbx.role=fwd     its log: the run's stderr`,
 		Setup: func(f *cli.Flags) { f.Bool("tty", false, "give the container a terminal (the caller's stdin is one)") },
 		Run: func(f *cli.Flags, args []string, stdout, stderr io.Writer) int {
 			sid, ok := oneSid("run", args, stderr)
@@ -170,7 +188,7 @@ func (e *env) run(sid string, tty bool, stdout, stderr io.Writer) (int, error) {
 		e.logf("run %s: image %s carries no client layer (no %s label): no hooks, statusLine or ccf MCP server in this session", sid, image, backend.LayerLabel)
 		fmt.Fprintf(stderr, "ccsbx-root run: image %s carries no client layer: this session has no hooks, statusLine or ccf MCP server\n", image)
 	}
-	res, err := settings.Compile(p, settings.Params{BaseURL: e.cfg.BaseURL, FetchURL: e.cfg.FetchURL, NoCCF: !hasLayer})
+	res, err := settings.Compile(p, settings.Params{BaseURL: e.cfg.BaseURL, FetchURL: e.cfg.fetchURL(), NoCCF: !hasLayer})
 	if err != nil {
 		return 0, err
 	}
@@ -204,9 +222,43 @@ func (e *env) run(sid string, tty bool, stdout, stderr io.Writer) (int, error) {
 	}
 	stage := func(s backend.Spec) (func(), error) { return e.stage(s, wpin, gpin) }
 	files := rec.FenceFiles(e.cfg.Machine, res.Settings, res.MCP)
+	minted, err := e.mintFwd(rec, &spec, stderr)
+	if err != nil {
+		return 0, err
+	}
 	code, err := e.d.NewBackend(docker, e.d.Mounter).Run(spec, files, stage, e.d.Stdin, stdout, stderr)
+	if spec.Fwd != nil {
+		clear(spec.Fwd.Secrets) // fwd has them; root's copy goes
+	}
 	e.revokeRelay(rec.Sid, rec.Gen) // the generation is over: its relay credential goes with it
+	if minted && len(e.cfg.RevokeDoors) > 0 {
+		e.revokeToken(context.Background(), rec) // and so is its token (fwd, its only holder, is gone already)
+	}
 	return code, err
+}
+
+// mintFwd gives a docker generation its forwarder (FD1): the token and generation key are made here,
+// after every check of the record and before docker is asked for anything, and handed to the backend,
+// which passes them to fwd's stdin only. No docker_doors in the config: no forwarder, said out loud,
+// because such a fence has no way out (its model calls fail).
+func (e *env) mintFwd(rec *start.Record, spec *backend.Spec, stderr io.Writer) (bool, error) {
+	if len(e.cfg.DockerDoors) == 0 {
+		e.logf("run %s: no docker_doors in the root config: this fence has no forwarder and no way out", rec.Sid)
+		fmt.Fprintln(stderr, "ccsbx-root run: no docker_doors configured: this session has no forwarder (model and web calls will fail)")
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	secrets, err := e.d.MintFwd(ctx, e.cfg, token.Claims{
+		Sub:   fmt.Sprintf("%s/%s/%s/g%d", rec.Spec.Owner, rec.Spec.Machine, rec.Sid, rec.Gen),
+		Label: rec.Label, Billing: rec.Spec.Billing, Profile: rec.Spec.Profile, Aud: e.cfg.DockerAudiences,
+		Exp: e.d.Now().Add(time.Duration(e.cfg.DockerTokenHours) * time.Hour).Unix(),
+	})
+	if err != nil {
+		return false, fmt.Errorf("mint the session token: %w", err)
+	}
+	spec.Fwd = e.cfg.dockerFwd(secrets)
+	return true, nil
 }
 
 // stage makes the two mountpoints under the generation directory and binds the pinned

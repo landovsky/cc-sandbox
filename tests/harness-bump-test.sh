@@ -44,6 +44,8 @@ t "a failed candidate build exits 3 and opens no PR" bash -c '[ $1 -eq 3 ] && [ 
 t "the build failure is reported by Telegram" grep -q 'build failed' "$tmp/sent"
 reset; hbump --version 3.0.0 --gate-cmd 'echo not json' >/dev/null 2>&1; rc=$?
 t "a gate that prints no JSON is red, not green" bash -c '[ $1 -eq 1 ] && [ ! -e "$2" ]' _ $rc "$tmp/gh.log"
+reset; hbump --version 3.0.0 --gate-cmd 'echo {\"results\":[{\"id\":\"x\",\"twin\":\"allow\",\"status\":\"pass\"},{\"id\":\"x\",\"twin\":\"block\",\"status\":\"skipped\"}]}' >/dev/null 2>&1; rc=$?
+t "a skipped twin is red: it exits 0 but tested nothing, so no PR (#455y)" test $rc -eq 1
 reset; hbump --version 3.0.0 --gate-cmd 'echo {\"results\":[{\"id\":\"x\",\"twin\":\"allow\",\"status\":\"pending\"}]}' --strict >/dev/null 2>&1; rc=$?
 t "--strict makes a pending twin red" test $rc -eq 1
 reset; hbump --latest-cmd 'echo; exit 0' --gate-cmd "$green" >/dev/null 2>&1; rc=$?

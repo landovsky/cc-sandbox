@@ -9,6 +9,7 @@
 #   tests/xmachine-mac-test.sh            prints "skip" and exits 0 until CCSBX_MAC_HOST is set
 set -u
 case "${1:-}" in -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; esac
-[ -n "${CCSBX_MAC_HOST:-}" ] || { echo "skip: T:xmachine-msg needs the Mac (set CCSBX_MAC_HOST); hp-only coverage: tests/hub-spoke-test.sh"; exit 0; }
+. "$(dirname "$0")/twin-lib.sh"
+[ -n "${CCSBX_MAC_HOST:-}" ] || twin_skip "T:xmachine-msg needs the Mac (set CCSBX_MAC_HOST); hp-only coverage: tests/hub-spoke-test.sh"
 echo "FAIL: T:xmachine-msg against a real Mac is not written yet (the Mac's daemon, M2a, is not here); remove this line when it is" >&2
 exit 1

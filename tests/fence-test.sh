@@ -17,6 +17,13 @@ case "${1:-}" in -h|--help|"") sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 
 RULE=$1 TWIN=${2:-}
 IMG=${CCSBX_TEST_IMAGE:-python:3.12-slim}
 BIN=${CCSBX_BIN:-bin/ccsbx}
+. "$(dirname "$0")/twin-lib.sh"
+case "$RULE" in
+  fence-flags) twin_direct_only "a probe command run inside the fence (ccsbx-root run only starts claude) and a read-only inspect of the live container's flags (docker inspect)";;
+  no-internet|no-dns-exfil) twin_direct_only "a probe command run inside the fence (ccsbx-root run only starts claude) and a canary peer container on the fence's network";;
+  no-token-in-fence) twin_direct_only "a probe command run inside the fence (ccsbx-root run only starts claude) (docker exec into the live fence), a forwarder fed a test token, and docker inspect";;
+  *) twin_direct_only "a probe command run inside the fence (ccsbx-root run only starts claude) and a read of the host-side outbox/state of a session it started";;
+esac
 export CCSBX_ROOT=direct   # these twins are DIRECT-mode checks: never let the mode resolve to helper (auto) on a machine that has ccsbx-root
 [ -x "$BIN" ] || { echo "FAIL: $BIN missing (make build)"; exit 1; }
 docker image inspect "$IMG" >/dev/null 2>&1 || { echo "FAIL: image $IMG not present locally (not pulling)"; exit 1; }

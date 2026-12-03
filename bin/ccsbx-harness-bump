@@ -79,6 +79,8 @@ def failing(report, strict):
     for r in report.get("results", []):
         if r.get("status") == "fail" or (strict and r.get("status") == "pending"):
             bad.append(f"T:{r.get('id')} ({r.get('twin')})")
+        elif r.get("status") == "skipped":  # exits 0 but tested nothing (#455y): never green
+            bad.append(f"T:{r.get('id')} ({r.get('twin')}) skipped")
     for p in report.get("problems") or []:  # a broken table is red too
         bad.append(f"table: {p}")
     return bad

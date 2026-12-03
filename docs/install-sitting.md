@@ -14,13 +14,13 @@ What this is: the one list Tomas follows on hp in one sitting, top to bottom. Ga
 
 Phases 1–3 are `docs/gate-m.md`, which already has the exact commands, the output to expect and what to do when it differs. This list says what to run in which order and adds only what gate-m.md does not have. Phases 4–8 are written here in full.
 
-Written by cc-sandbox:#45xw on 2026-12-03 from main `a3f6961`. **Nothing here has been run as root.** Expected outputs come from the code and the scripts' own `--help`/dry runs. Where a line is a guess, it says so.
+Written by cc-sandbox:#45xw on 2026-12-03 from main `a3f6961` (9b checked at `e241b5c`). **Nothing here has been run as root.** Expected outputs come from the code and the scripts' own `--help`/dry runs. Where a line is a guess, it says so.
 
 ## Not merged when this was written (check before you start)
 
 | Piece | State on 2026-12-03 evening | What it means for you |
 |---|---|---|
-| Gate M step 9b (#2dcd, root timers) | merging into main right now (main had a merge in progress) | Phase 2 follows gate-m.md step 9b **as it is on main in the morning**. If `grep -n '^#* *9b' docs/gate-m.md` prints nothing, stop and ask the manager. |
+| Gate M step 9b (#2dcd, root timers) | **merged** (`e241b5c`), just before this list | Phase 2 follows gate-m.md step 9b as it is on main. Check: `grep -n '^#* *9b' docs/gate-m.md` prints the heading. |
 | C25 run block (#2ttf) | not written yet; the worktree has no commit | Phase 8 is a slot. The manager pastes the block, or you skip Phase 8. |
 | Dotfiles `n1-c`, `n1-f`, `n1-g-cc` (#2xq4) | pushed, not merged into dotfiles main (each is 119 commits behind it; `n1-g-cc` is already inside `n1-c`) | Phase 7: the dev manager runs the merge and deploy commands, and you watch. |
 | FD5 Ruby image (#5s5a), FD2 model door (#4fgv), FD3 | **merged** to local main | they get into the install by building from main. The new fence image exists only after you push (Phase 0). |

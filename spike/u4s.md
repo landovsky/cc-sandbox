@@ -1,62 +1,69 @@
-# U4s spike, half 1 (no token): subscription and web search through a base-URL proxy
+---
+class: immutable
+type: experiment
+title: "U4s — subscription, web search and revoke through a base-URL gateway (2026-11-21 + 2026-12-03, hp-ubuntu)"
+event_date: 2026-12-03
+genre: experiment
+description: "U4s spike: what an OAuth Claude Code sends to a base-URL gateway, whether an injected setup-token and web search work through it, and how fast a revoke bites."
+---
+# U4s spike: subscription, web search and revoke through a base-URL gateway
 
-What this is: the findings of the first half of U4s (cc-sandbox:#3y22, build plan row U4s,
-fenced-day unknown 1), plus the proxy script `spike/u4s-proxy.py` it built.
-Why it exists: the model door (U4) has to carry the subscription. Before anyone builds the door,
-we need to know what an OAuth Claude Code sends to a base-URL gateway, whether web search
-survives the gateway, and whether an injected setup-token works and can be revoked.
+What this is: the findings of U4s (cc-sandbox:#3y22, build plan row U4s, fenced-day unknown 1),
+plus the proxy script `spike/u4s-proxy.py` it built.
+Why it exists: the model door (U4 / FD2 `ccsp-model`, #4fgv) has to carry the subscription.
+Before anyone builds the door we need to know what an OAuth Claude Code sends to a base-URL
+gateway, whether web search survives the gateway, whether an injected setup-token works, and how
+fast a revoke bites.
 
-**Run on hp-ubuntu, 2026-11-21, Claude Code 2.1.330.** No installs, no root, no k3s, no docker.
+Half 1 ran 2026-11-21 (Claude Code 2.1.330, no token). Half 2 ran **2026-12-03 (Claude Code
+2.1.335)** with a `claude setup-token` (R5b) held in a 0600 file on hp, shredded at the end.
+No installs, no root, no k3s, no docker.
 
-## Result: the measurement half is BLOCKED, the tool is ready
+## Result
 
 | Question | Answer | Evidence |
 |---|---|---|
-| Does an unfenced subscription Claude Code work through a base-URL proxy? | **not measured**. hp has no live subscription login | `claude auth status` (fresh process): `loggedIn: false`, `authMethod: none`, `allowedProviders: [customEndpoint]`. `claude -p 'say hi'` via the proxy: *"Failed to authenticate: this login reached its time limit and cannot be renewed"*. It fails before any network call; the proxy saw 0 requests |
-| Which `anthropic-beta` value(s) does the OAuth path send? | **not measured** (same cause) | — |
-| Does web search work through the proxy? | **not measured** (same cause) | — |
-| Does the proxy forward, stream and keep secrets out of its log? | **yes** | self-test with random fake `Authorization`, `x-api-key` and `Cookie` values: upstream 401 passed through, a chunked request body forwarded, the request's server tool (`web_search_20250305`) and both `anthropic-beta` headers logged, **0 bytes of the fake secrets in the log** |
-| Does inject mode (dummy-token client, proxy injects the bearer) work? | **the mechanics yes, auth not proven** | client sends `Bearer dummy` + `anthropic-beta: client-beta-x`; the proxy drops it and sends `Bearer <file token>` + `client-beta-x,oauth-2025-04-20`. Upstream answers *"OAuth access token is invalid."*, so an `sk-ant-oat01-` bearer reaches Anthropic's OAuth check through a gateway |
+| What does the OAuth path send? | **`Authorization: Bearer sk-ant-…` (108 chars), no `x-api-key`**, `POST /v1/messages?beta=true`, `user-agent: claude-cli/2.1.335 (external, sdk-cli)` | strace of `claude -p 'say hi'` with `CLAUDE_CODE_OAUTH_TOKEN` (see Method) |
+| Which `anthropic-beta` values does it send? | `claude-code-20250219, oauth-2025-04-20, interleaved-thinking-2025-05-14, context-management-2025-06-27, per-turn-control-2026-07-01, mid-conversation-tool-changes-2026-07-01, thinking-token-count-2026-05-13, advanced-tool-use-2025-11-20, effort-2025-11-24, extended-cache-ttl-2025-04-11` (the web-search sub-request drops the last two) | same capture |
+| Does an injected setup-token need `oauth-2025-04-20`? | **no**. 200 with no `anthropic-beta` at all | inject mode, curl client with `Bearer dummy`, proxy injects the file token; `--add-beta ""` → 200, `--add-beta oauth-2025-04-20` → 200 |
+| What does gate it? | **the Claude Code system prompt.** Without `system: "You are Claude Code, Anthropic's official CLI for Claude."` upstream answers **429 `rate_limit_error` "Error"**, with or without `oauth-2025-04-20` / `claude-code-20250219` | inject mode, 4 plain-body runs all 429, 3 system-prompt runs all 200 |
+| Does web search work through a base-URL gateway? | **yes**, unfenced client and inject mode | client: `claude -p` WebSearch answered with a cited python.org URL, the sub-request carried `web_search_20250305`. Inject: 200, content `server_tool_use` + `web_search_tool_result`, `usage.server_tool_use.web_search_requests: 1` |
+| How fast does a revoke bite? | **at once (within about a minute of the click, probably seconds)**. The first call after the click got **401 `authentication_error` "OAuth access token has been revoked."** No grace period, no cached acceptance | Tomas clicked revoke at claude.ai → Settings → Claude Code shortly before 19:25 Prague (he reported it at 19:25). Last 200 before that: 19:02. The poll (5-token haiku call through the inject proxy, every 30 s) started 19:25:41; its **first** call, 19:25:42, was the 401. So the exact click-to-401 lag is below this test's resolution, but it is under a minute |
+| Does the proxy keep secrets out of its log? | **yes** | after all runs, a byte scan of the proxy logs, the scratch dir and the worktree for the token (whole and a 40-byte slice): 0 hits in 396 files |
 
-Two side findings for U4 (`ccsp-model`):
+Half-1 side finding, still true: with both `x-api-key` and a bearer present, upstream checks
+**`x-api-key` first**. The door must strip an inbound `x-api-key` before it injects a bearer.
 
-- With both headers present, upstream checks **`x-api-key` first** (*"invalid x-api-key"*).
-  So the door must strip an inbound `x-api-key` before it injects a bearer. U4 already says so;
-  now it's measured.
-- An oat01 bearer gets the same *"OAuth access token is invalid."* with or without
-  `oauth-2025-04-20`. So a fake token can't tell whether the beta is needed. Only a real
-  token can.
+## What FD2 (`ccsp-model`) must do
 
-Why the parent session still works (likely, not checked: the credentials file is off-limits to me): it was started earlier and holds a login in
-memory. The on-disk login a new process reads has expired. That is also a warning: on hp, any
-new unfenced session will fail the same way until someone logs in again.
+1. Strip inbound `authorization` and `x-api-key`; inject `Authorization: Bearer <setup-token>`
+   from a 0600 file (re-read per request so a swap takes effect).
+2. Pass `anthropic-beta` through unchanged. Adding `oauth-2025-04-20` is harmless but not
+   needed (as of 2026-12-03); don't depend on it either way.
+3. Pass the body through unchanged. The client is Claude Code, so its system prompt is there;
+   a non-Claude-Code caller behind the door gets 429, which is the upstream's rule, not a door bug.
+   Don't treat that 429 as a rate limit to retry.
+4. Web search needs nothing special: the server tool rides in the body.
+5. Revoke bites at once (401 `authentication_error`, message "OAuth access token has been revoked.").
+   The door should treat that 401 as fatal (stop, alert, don't retry) and pass it back to the client.
+   Revoke at claude.ai is the kill switch; nothing in the door needs to cache-bust. This token is
+   spent; the real door needs a **second** setup-token.
 
-## What unblocks it (either one; both are Tomas's)
+## Method and a hp gotcha
 
-1. **R5b**: a `claude setup-token`. This also covers half 1. Run the unfenced client with
-   `CLAUDE_CODE_OAUTH_TOKEN` in its env (observe mode) to record the beta values the real OAuth
-   path sends, then run the same token in inject mode (half 2). Do the injection on hp from a
-   0600 file, never in git (❓ B in fenced-day-unknowns).
-2. Or `claude auth login` on hp (browser). This unblocks half 1 only, and it also fixes the
-   expired login above. Half 2 still needs R5b.
+**hp's managed settings pin `ANTHROPIC_BASE_URL`** to the local secret-redaction proxy
+(127.0.0.1:47120). Managed env beats process env, so `ANTHROPIC_BASE_URL=http://127.0.0.1:47199
+claude …` is silently ignored (proven: pointing it at a dead port still answered). So the observe
+step could not use `u4s-proxy.py`. Instead: `strace -f -e trace=write,writev,sendto,sendmsg` on the
+`claude -p` child, its output piped straight into a filter that keeps only HTTP request heads,
+records header names, beta/version/user-agent values and the auth scheme + token shape, and
+asserts no `sk-ant-` token is in its output line. Nothing unfiltered touched disk. The token
+went through the redaction proxy on its way out (that proxy is Tomas's own; its log was not
+checked from here).
 
-## The second half, once R5b exists
-
-1. Observe: `U4S_LOG=… python3 -I spike/u4s-proxy.py`, then
-   `CLAUDE_CODE_OAUTH_TOKEN=$(cat ~/.u4s-token) ANTHROPIC_BASE_URL=http://127.0.0.1:47199 claude -p 'say hi'`
-   and one web-search prompt. Read `beta`, `cred.authorization.scheme`, `body.server_tools`,
-   `resp_scan`.
-2. Inject: `--inject-token-file ~/.u4s-token --add-beta <the value(s) from step 1>`. Client:
-   `ANTHROPIC_AUTH_TOKEN=dummy`, no OAuth env, a scratch `CLAUDE_CONFIG_DIR` so it can't pick up
-   a login. `say hi` + web search. Then once with `--add-beta ""` to see if the beta is needed.
-3. Revoke: claude.ai → Settings → Claude Code → revoke that token. Loop one `say hi` (haiku,
-   `max_tokens` small, via curl to the proxy) every 30 s until it returns 401, for at most 60 min.
-   Record the time from the revoke click to the first 401. A **second** token is needed for the
-   real door afterwards, because this one is spent.
-4. Fill in this doc's table and close U4s.
-
-**Time once the token exists:** about 1 h of agent time plus up to 1 h of wall-clock for the revoke
-poll. It needs one click by Tomas (the revoke) at a time we agree on. Spend: 4 to 6 short prompts.
+Inject mode ran as designed: `u4s-proxy.py --inject-token-file ~/.u4s-token --add-beta …`,
+client = curl with `Bearer dummy` (Claude Code itself can't be pointed at it on hp, same cause).
+For the fenced box that doesn't matter: it has its own settings, and the door is its base URL.
 
 ## Files
 
@@ -65,3 +72,10 @@ poll. It needs one click by Tomas (the revoke) at a time we agree on. Spend: 4 t
   Never logs a credential value. It logs the scheme word, the prefix up to the second `-` and
   the length. A guard asserts that no `sk-ant-…` token pattern is in a log line before it
   writes the line.
+
+## Token hygiene
+
+The setup-token lived only in `~/.u4s-token` (0600) on hp, read by the proxy or by `$(<file)` into
+the client's env, never on argv, in a log or in git. After the 401, a byte scan of the proxy
+logs, scratch dir, task outputs and worktree found it 0 times in 405 files; then
+`shred -u ~/.u4s-token` (2026-12-03 19:26). The token is revoked upstream as well.

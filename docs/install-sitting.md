@@ -572,3 +572,74 @@ While it runs, the agent messages its manager `cc-sandbox:2f3e` ("C25 workday <s
 - The whole install: `sudo units/install-linux.sh uninstall --yes`. It restores the first backup. The docker and lxd groups are not given back.
 - Root timers (9b): `units/hp-host/install uninstall --apply`.
 - Nightlies: `rm -r ~/.config/ccsbx-nightly ~/.config/tschedule/projects.d/ccsbx-nightly.yaml && tschedule reload`.
+
+## Appendix (optional, after the sitting): the policy server and the MCP endpoint · ~20 min
+
+Not part of steps 0–8 and not needed for C25. Do it on a later day, after C25 has passed. Written by cc-sandbox:#2g3s
+from the code and the scripts' dry runs; **none of it has been run as root** (expected output is from the code). The
+design is [policy-server.md](policy-server.md); the MCP endpoint is [mcp-endpoint.md](mcp-endpoint.md).
+
+**A1. Build and install the policy server.** In `~/git/cc-sandbox` on main:
+
+```
+make dist-policy                      # → one line: <sha256>  ccsbx-policy
+units/policy-install.sh               # dry run: read it
+sudo units/policy-install.sh --apply
+```
+
+Expect, if the MCP endpoint is not installed yet: `# note: user ccsbx-mcp does not exist yet: decide-uids none (every
+decide is refused until the endpoint is installed)`, then the two `# next` lines. Check:
+`systemctl is-active ccsbx-policy` → `active`; `ls -l /run/ccsbx-policy/policy.sock` → `srw-rw-rw- … ccsbx-policy`;
+`journalctl -u ccsbx-policy -n 3` shows `warning: no TOTP seed …` and `serving on /run/ccsbx-policy/policy.sock, store
+/var/lib/ccsbx-policy`. If it differs: `journalctl -u ccsbx-policy -n 20`; a `user "…": unknown user` line means a name in
+`/etc/ccsbx/policy.env` does not exist.
+
+**A2. Enroll the phone (Owner: tomas, once).** Needs `qrencode` (`sudo apt install qrencode`) and the authenticator app:
+
+```
+sudo -u ccsbx-policy /usr/local/bin/ccsbx-policy totp enroll --store /var/lib/ccsbx-policy | qrencode -t ansiutf8
+```
+
+Expect the line `scan this into the phone's authenticator now; it is not shown again …` and a QR code. Scan it, then
+`clear` (the QR is the seed). Running it again fails with `file exists`; `--force` makes a new seed and voids the old
+phone entry. Prove the factor end to end with a harmless host policy, then take it back:
+
+```
+printf '%s\n' 'permit (principal, action == Action::"mcp__none__noop", resource);' > /tmp/noop.cedar
+ccsbx-policy propose-host --file /tmp/noop.cedar --why "sitting check"   # → "state": "pending", an id p-…
+ccsbx-policy show p-…                                                    # render, then: digest <64 hex>
+/usr/local/bin/ccsbx-policy approve p-… --digest <digest>                # type the phone's code (hidden)
+ccsbx-policy revoke p-… --reason "sitting check"
+```
+
+Expect `APPROVED p-… for hp-host until …` with the render, then `"state": "revoked"`. A wrong code answers `bad_code`;
+five wrong codes lock code-gated verbs for 15 minutes (then 30, 60, …).
+
+**A3. hostd proposes there.** Do this only after C25 has passed: it changes C25's G2 answer from `not_built` to a
+pending proposal (`e2e/workday-installed` still expects `not_built`).
+
+```
+sudo mkdir -p /etc/systemd/system/ccsbx-hostd.service.d
+printf '[Service]\nEnvironment=CCSBX_POLICY_SOCKET=/run/ccsbx-policy/policy.sock\n' | sudo tee /etc/systemd/system/ccsbx-hostd.service.d/policy.conf
+sudo systemctl daemon-reload && sudo systemctl restart ccsbx-hostd
+```
+
+Check: a fenced session's `grant.request` with `data.policy` now gets `{"status":"ok","result":{"state":"pending",…}}`, and
+`ccsbx-policy list` shows it under `<sid>/g<n>`. hostd reaches the socket the way it reaches the signer's (a unix socket
+under `/run`, read-only for it, is still connectable); if its log says `policy_unavailable` with the server up, add
+`ReadWritePaths=/run/ccsbx-policy` to the same drop-in (a guess, not seen).
+
+**A4. The MCP endpoint, only when 45d462 (#4x62) says it is ready.**
+
+```
+units/mcp-install.sh --local-uids $(id -u tomas) --policy-socket /run/ccsbx-policy/policy.sock          # dry run
+sudo units/mcp-install.sh --apply --local-uids $(id -u tomas) --policy-socket /run/ccsbx-policy/policy.sock
+sudo units/policy-install.sh --apply      # again: the endpoint's user now exists, so it becomes the decider
+grep DECIDE /etc/ccsbx/policy.env         # → CCSBX_POLICY_DECIDE_UIDS=ccsbx-mcp
+```
+
+Every tools/call is then denied (`denied by policy: no_policy`) until a policy for `hp-host` is approved as in A2.
+
+**Undo.** `sudo systemctl disable --now ccsbx-policy`, `sudo rm /etc/systemd/system/ccsbx-hostd.service.d/policy.conf`
+and `sudo systemctl daemon-reload && sudo systemctl restart ccsbx-hostd` (grant.* goes back to `not_built`). The store
+`/var/lib/ccsbx-policy` holds the seed, the approvals and the audit: keep it, or remove it to forget all of them.

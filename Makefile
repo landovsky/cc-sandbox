@@ -27,6 +27,7 @@ test: vet
 	HOME=$$(mktemp -d) $(GO) test ./...
 	cd policy && HOME=$$(mktemp -d) $(GO) test ./...
 	tests/policy-install-test.sh  # the policy server's installer/unit vs `ccsbx-policy serve --help`
+	tests/policy-mcp-test.sh      # the real MCP endpoint asking the real policy server (two Go modules, one contract)
 	tests/fence-cleanup-test.sh
 	tests/e2e-lib-test.sh
 	tests/model-install-test.sh   # the model door installer/unit vs `ccsbx model --help` (FD2)

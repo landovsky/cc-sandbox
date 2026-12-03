@@ -109,6 +109,12 @@ and immutable records. Superseded notes and raw evidence stay in the repo but ar
 |---|---|
 | [`docs/cc-unified-model-log.md`](docs/cc-unified-model-log.md) | Working log of the unified model v2 rework: changes, conflicts, decisions and the build list. |
 
+### analysis — an area analysis or earlier model draft that fed the current design
+
+| Doc | Description |
+|---|---|
+| [`docs/company-install-gaps.md`](docs/company-install-gaps.md) | One table of every known gap, limitation and COMPANY-TIER line, by area, with size and a blocker yes/no, then the ordered top 10. |
+
 ### adr — architecture decision record, one decision, superseded and never edited
 
 | Doc | Description |

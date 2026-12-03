@@ -31,6 +31,7 @@ package msg
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -156,6 +157,33 @@ type sendBody struct {
 	Text string `json:"text"`
 }
 
+// parseSend reads a msg.* request in either shape. The fence's request writer (dotfiles
+// ccf/ccfreq.py) sends the outbox envelope {"v":1,"type":"msg.send","rid":…,"data":{"to":…,
+// "kind":…,"text":…}}, the same one the ccf.* verbs use; the flat {"type":…,"to":…,"kind":…,
+// "text":…} is still accepted. When "data" is an object it is the whole request: top-level
+// to/kind/text beside it are ignored, never merged, so one request can't name two recipients.
+func parseSend(body []byte) (sendBody, bool) {
+	var env struct {
+		Type string          `json:"type"`
+		Data json.RawMessage `json:"data"`
+	}
+	if json.Unmarshal(body, &env) != nil {
+		return sendBody{}, false
+	}
+	var b sendBody
+	if d := bytes.TrimSpace(env.Data); len(d) > 0 && d[0] == '{' {
+		if json.Unmarshal(d, &b) != nil {
+			return sendBody{}, false
+		}
+		b.Type = env.Type
+		return b, true
+	}
+	if json.Unmarshal(body, &b) != nil {
+		return sendBody{}, false
+	}
+	return b, true
+}
+
 func (r *Router) now() time.Time {
 	if r.Now != nil {
 		return r.Now()
@@ -194,8 +222,8 @@ func (r *Router) SendWith(from Session, body []byte, o Origin) Result {
 	defer r.mu.Unlock()
 	r.cfg()
 	r.load()
-	var b sendBody
-	if json.Unmarshal(body, &b) != nil || strings.TrimSpace(b.Text) == "" || (b.To.Node == "" && b.To.BusID == "") {
+	b, ok := parseSend(body)
+	if !ok || strings.TrimSpace(b.Text) == "" || (b.To.Node == "" && b.To.BusID == "") {
 		return r.receipt(from.Sid, 0, "", Result{Status: "refused", Code: "bad_request"})
 	}
 	all, err := r.Dir.Sessions()

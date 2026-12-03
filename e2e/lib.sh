@@ -45,7 +45,7 @@ e2e_init() {
   # a session's worktree must be strictly inside a worktree root: the scratch ones are /var/tmp/ccsbx-cc-XXXXXX
   export CCSBX_WORKTREE_ROOT=/var/tmp CCSBX_MACHINE="${CCSBX_MACHINE:-hp-ubuntu}"
   E2E_IMAGE="${E2E_IMAGE:-ccsbx-fence:dev}"; E2E_PIDS=(); E2E_WORK=""
-  : > "$E2E_ROOT/sids"; : > "$E2E_ROOT/trash"; : > "$E2E_ROOT/extras"
+  : > "$E2E_ROOT/sids"; : > "$E2E_ROOT/trash"; : > "$E2E_ROOT/extras"; : > "$E2E_ROOT/nets"
   [ -x "$CCSBX" ] || { echo "e2e: $CCSBX missing (make build)" >&2; exit 2; }
   if [ -z "${E2E_KEEP:-}" ]; then trap e2e_cleanup EXIT; else trap e2e_keep_note EXIT; fi
 }
@@ -61,9 +61,9 @@ e2e_keep_note() {
     [[ "$s" =~ ^s[0-9a-hjkmnp-tv-z]{10}$ ]] || continue
     for g in 1 2 3; do docker inspect "ccsbx-$s-g$g" >/dev/null 2>&1 && left="$left ccsbx-$s-g$g"; done
   done < "$E2E_ROOT/sids" 2>/dev/null
-  while IFS= read -r x; do [[ "$x" =~ ^ccsbx-(fwd|canary)-[0-9]+$ ]] && docker inspect "$x" >/dev/null 2>&1 && left="$left $x"; done < "$E2E_ROOT/extras" 2>/dev/null
+  while IFS= read -r x; do [[ "$x" =~ ^ccsbx-(fwd|canary|door)-[0-9]+$ ]] && docker inspect "$x" >/dev/null 2>&1 && left="$left $x"; done < "$E2E_ROOT/extras" 2>/dev/null
   echo "e2e: E2E_KEEP is set: the realm $E2E_ROOT was kept. Containers of this run still there:${left:- none}" >&2
-  [ -n "$left" ] && echo "e2e: remove them yourself, by name (docker rm -f NAME), when you are done; the networks are ccsbx-net-<sid>-gN" >&2
+  [ -n "$left" ] && echo "e2e: remove them yourself, by name (docker rm -f NAME), when you are done; the networks are ccsbx-net-<sid>-gN and ccsbx-e2edoors-<pid> ($E2E_ROOT/nets)" >&2
   return 0
 }
 
@@ -74,6 +74,7 @@ e2e_cleanup() {
   tmux -L "e2e-$$" kill-server 2>/dev/null
   local p; for p in "${E2E_PIDS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
   wait 2>/dev/null
+  local nets=""; nets="$(cat "$E2E_ROOT/nets" 2>/dev/null)"   # read before cleanup() removes the realm
   if [ -s "$E2E_ROOT/sids" ] || [ -s "$E2E_ROOT/trash" ]; then
     local STATE="$E2E_ROOT" IMG="$E2E_IMAGE" PIDS=()
     local CLEANUP_EXTRA; CLEANUP_EXTRA="$(tr '\n' ' ' < "$E2E_ROOT/extras" 2>/dev/null)"   # containers a step made beside the fence
@@ -86,11 +87,17 @@ e2e_cleanup() {
         for g in 2 3; do docker rm -f "ccsbx-$s-g$g" >/dev/null 2>&1; docker network rm "ccsbx-net-$s-g$g" >/dev/null 2>&1; done
       done < "$E2E_ROOT/sids"
     fi
-    cleanup || echo "e2e: the scratch realm $E2E_ROOT was left in place (cleanup refused; see above)" >&2
+    if cleanup; then
+      # the scratch doors network of e2e_fwd --egress: its peers (the door and fwd containers) are gone now; exact names only
+      local n; for n in $nets; do [[ "$n" =~ ^ccsbx-e2edoors-[0-9]+(-out)?$ ]] && docker network rm "$n" >/dev/null 2>&1; done
+    else echo "e2e: the scratch realm $E2E_ROOT was left in place (cleanup refused; see above)" >&2; fi
+  elif [ -n "$nets" ]; then   # networks but no sid or worktree (a run that stopped right after e2e_fwd made them)
+    local n; for n in $nets; do [[ "$n" =~ ^ccsbx-e2edoors-[0-9]+(-out)?$ ]] && docker network rm "$n" >/dev/null 2>&1; done
+    : > "$E2E_ROOT/nets"
   fi
   # only a realm that never held a docker object or a worktree is swept here; a refused cleanup leaves its realm (and its
   # trash list) for a human, never rm -rf over files only the fence's uid can remove
-  [ -d "$E2E_ROOT" ] && [ ! -s "$E2E_ROOT/sids" ] && [ ! -s "$E2E_ROOT/trash" ] && [ ! -s "$E2E_ROOT/extras" ] && rm -rf "$E2E_ROOT"
+  [ -d "$E2E_ROOT" ] && [ ! -s "$E2E_ROOT/sids" ] && [ ! -s "$E2E_ROOT/trash" ] && [ ! -s "$E2E_ROOT/extras" ] && [ ! -s "$E2E_ROOT/nets" ] && rm -rf "$E2E_ROOT"
   return 0
 }
 
@@ -148,20 +155,55 @@ spec() { e2e_work; sed -e 's/"realm":"production"/"realm":"e2e"/' -e 's/"dev-def
 
 have_stub() { "$CCSBX" stub --help >/dev/null 2>&1; }   # C18, stream B: not on main until merged
 
-# e2e_fwd SID: the forwarder with the scripted stub door (C18) behind it, as a peer on the session's network under the
-# alias "fwd", fed its token and generation key on STDIN: the fence holds neither, and reaches the model only here. The
-# container is named ccsbx-fwd-$$ (the shape fence-cleanup.sh accepts), recorded in $E2E_ROOT/extras for the exit trap.
-# Needs the session's container to be up (its network exists). Returns 1 with the reason on stderr.
+# e2e_fwd SID [GEN] [--egress]: the forwarder with the scripted stub door (C18) behind it, as a peer on the session's network
+# under the alias "fwd", fed its token and generation key on STDIN: the fence holds neither, and reaches the model only here.
+# The container is named ccsbx-fwd-$$ (the shape fence-cleanup.sh accepts), recorded in $E2E_ROOT/extras for the exit trap;
+# a second call (a resume: GEN 2) replaces it. Needs the session's container to be up (its network exists).
+# --egress adds the web route the way ccsbx-root run lays it out on hp (FD1 x FD4): fwd also joins a scratch --internal
+# doors network ccsbx-e2edoors-$$, serves CONNECT on fwd:8081 (the fence's HTTPS_PROXY) and tunnels it to a REAL egress
+# door (`ccsbx egress`, FD4) in the container ccsbx-door-$$, which sits on that doors network and on a plain scratch
+# network ccsbx-e2edoors-$$-out (its only way to the internet). The door logs JSON lines to $E2E_ROOT/egress/egress.log. The fence is never on
+# the doors network. Returns 1 with the reason on stderr.
 e2e_fwd() {
-  local sid="$1" net="ccsbx-net-$1-g1" bin; bin="$(readlink -f "$CCSBX")"
-  "$CCSBX" token mint --key-file "$E2E_ROOT/dev.key" --sub "tomas/hp-ubuntu/$sid/g1" --label e2e --billing stub --profile e2e-default \
-    --aud ccsbx-stub --fwd-secrets > "$E2E_ROOT/secrets.json" 2>"$E2E_ROOT/mint.err" || { cat "$E2E_ROOT/mint.err" >&2; return 1; }
+  local sid="$1" gen="${2:-1}" egress=""; [ "${3:-}" = --egress ] && egress=1
+  local net="ccsbx-net-$sid-g$gen" bin; bin="$(readlink -f "$CCSBX")"
+  local aud=(--aud ccsbx-stub); [ -n "$egress" ] && aud+=(--aud ccsbx-egress)
+  "$CCSBX" token mint --key-file "$E2E_ROOT/dev.key" --sub "tomas/hp-ubuntu/$sid/g$gen" --label e2e --billing stub --profile e2e-default \
+    "${aud[@]}" --fwd-secrets > "$E2E_ROOT/secrets.json" 2>"$E2E_ROOT/mint.err" || { cat "$E2E_ROOT/mint.err" >&2; return 1; }
   chmod 0600 "$E2E_ROOT/dev.key" "$E2E_ROOT/secrets.json"
   "$CCSBX" token pubkey --key-file "$E2E_ROOT/dev.key" --owners tomas --machines hp-ubuntu --profiles 'e2e-*' --billings stub > "$E2E_ROOT/keyring" || return 1
-  echo "ccsbx-fwd-$$" >> "$E2E_ROOT/extras"
-  docker run --rm -i --name "ccsbx-fwd-$$" --network "$net" --network-alias fwd -v "$bin:/ccsbx:ro" -v "$E2E_ROOT/keyring:/keyring:ro" "$E2E_IMAGE" sh -c \
-    '/ccsbx stub --listen 127.0.0.1:8081 --keyring /keyring --state /tmp/stub-state.json & exec /ccsbx fwd --listen :8080 --door stub=http://127.0.0.1:8081' \
-    < "$E2E_ROOT/secrets.json" > "$E2E_ROOT/fwd.log" 2>&1 &
+  local doors=() fwdargs=(--door stub=http://127.0.0.1:8090)
+  if [ -n "$egress" ]; then
+    local dn="ccsbx-e2edoors-$$" on="ccsbx-e2edoors-$$-out" dc="ccsbx-door-$$" dip
+    if ! docker network inspect "$dn" >/dev/null 2>&1; then
+      echo "$dn" >> "$E2E_ROOT/nets"
+      docker network create --internal "$dn" >/dev/null || { echo "e2e_fwd: cannot create the doors network $dn" >&2; return 1; }
+    fi
+    # the door's way out: a plain (not --internal) scratch network; docker's default bridge can't be mixed with user networks
+    if ! docker network inspect "$on" >/dev/null 2>&1; then
+      echo "$on" >> "$E2E_ROOT/nets"
+      docker network create "$on" >/dev/null || { echo "e2e_fwd: cannot create the door's outbound network $on" >&2; return 1; }
+    fi
+    dip="$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$dn" | python3 -c 'import ipaddress,sys; print(ipaddress.ip_network(sys.stdin.read().strip())[10])')" \
+      || { echo "e2e_fwd: no subnet on $dn" >&2; return 1; }
+    if ! docker inspect "$dc" >/dev/null 2>&1; then
+      mkdir -p -m 0700 "$E2E_ROOT/egress"
+      echo "$dc" >> "$E2E_ROOT/extras"
+      # --user: the door's log and state are the test user's files (the realm stays removable); its own unit runs as ccsbx-egress
+      docker run -d --rm --name "$dc" --user "$(id -u):$(id -g)" --network "name=$dn,ip=$dip" --network "$on" \
+        -v "$bin:/ccsbx:ro" -v "$E2E_ROOT/keyring:/keyring:ro" -v "$E2E_ROOT/egress:/e" "$E2E_IMAGE" \
+        /ccsbx egress --listen "$dip:8091" --keyring /keyring --state /e/state.json --log /e/egress.log >/dev/null \
+        || { echo "e2e_fwd: the egress door container did not start" >&2; return 1; }
+      e2e_wait 20 sh -c "docker logs '$dc' 2>&1 | grep -q 'egress: web route on'" || { echo "e2e_fwd: the egress door did not come up: $(docker logs "$dc" 2>&1 | tail -3)" >&2; return 1; }
+    fi
+    doors=(--network "$dn"); fwdargs+=(--connect-listen :8081 --door "egress=http://$dip:8091")
+  fi
+  grep -qx "ccsbx-fwd-$$" "$E2E_ROOT/extras" 2>/dev/null || echo "ccsbx-fwd-$$" >> "$E2E_ROOT/extras"
+  docker rm -f "ccsbx-fwd-$$" >/dev/null 2>&1   # a resume's new generation gets a new forwarder (new token, new network)
+  : > "$E2E_ROOT/fwd.log"
+  docker run --rm -i --name "ccsbx-fwd-$$" --network "name=$net,alias=fwd" "${doors[@]}" -v "$bin:/ccsbx:ro" -v "$E2E_ROOT/keyring:/keyring:ro" "$E2E_IMAGE" sh -c \
+    '/ccsbx stub --listen 127.0.0.1:8090 --keyring /keyring --state /tmp/stub-state.json & exec /ccsbx fwd --listen :8080 "$@"' fwd "${fwdargs[@]}" \
+    < "$E2E_ROOT/secrets.json" >> "$E2E_ROOT/fwd.log" 2>&1 &
   E2E_PIDS+=("$!")
-  e2e_wait 20 grep -q "serving :8080" "$E2E_ROOT/fwd.log"
+  e2e_wait 20 grep -q "serving .*:8080" "$E2E_ROOT/fwd.log"
 }

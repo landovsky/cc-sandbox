@@ -25,7 +25,7 @@ cleanup_guard() {
     [[ "$s" =~ $TRASH_RE ]] || { echo "cleanup refused: bad trash line '$s'" >&2; return 1; }
   done < <(cat "$STATE/trash" 2>/dev/null)
   for x in ${CLEANUP_EXTRA:-}; do
-    [[ "$x" =~ ^ccsbx-(fwd|canary)-[0-9]+$ ]] || { echo "cleanup refused: bad extra container '$x'" >&2; return 1; }
+    [[ "$x" =~ ^ccsbx-(fwd|canary|door)-[0-9]+$ ]] || { echo "cleanup refused: bad extra container '$x'" >&2; return 1; }
   done
   return 0
 }

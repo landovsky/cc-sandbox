@@ -32,7 +32,7 @@ if [ "$mode" != allow ]; then
   STATE=$(mktemp -d); printf 'sab3cd9fgh2\n' > "$STATE/sids"; unset CLEANUP_EXTRA
   check_calls "a test that creates no extra containers removes none" 'fwd\|canary' no
   STATE=$(mktemp -d); printf 'sab3cd9fgh2\n' > "$STATE/sids"   # the first cleanup removed its STATE
-  CLEANUP_EXTRA="ccsbx-fwd-1 ccsbx-canary-1"; check_calls "extra containers it declared are removed by exact name" 'rm -f ccsbx-fwd-1' yes
+  CLEANUP_EXTRA="ccsbx-fwd-1 ccsbx-canary-1 ccsbx-door-1"; check_calls "extra containers it declared are removed by exact name" 'rm -f ccsbx-fwd-1' yes
   for x in 'ccsbx-fwd-1 foo' '*' 'ccsbx-fwd-' 'ccsbx-fwd-1;id' 'other-1'; do
     CLEANUP_EXTRA="$x"; STATE=$(mktemp -d); printf 'sab3cd9fgh2\n' > "$STATE/sids"; check "extra container '$x'" refuse
   done

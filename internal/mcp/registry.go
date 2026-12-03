@@ -44,6 +44,9 @@ type Server struct {
 	// the endpoint's uid) on every request and sends Header: KeyPrefix+key upstream.
 	Header    string `json:"header,omitempty"`
 	KeyPrefix string `json:"key_prefix,omitempty"`
+	// OAuth (url servers, shape C, step 6): the endpoint sends the access token from its token store
+	// (oauth.go), refreshes it, and never lets the vendor's challenge reach the agent. https only.
+	OAuth bool `json:"oauth,omitempty"`
 }
 
 var headerRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,63}$`)
@@ -115,6 +118,15 @@ func (s *Server) Validate() error {
 	}
 	if s.KeyFile != "" && (!filepath.IsAbs(s.KeyFile) || filepath.Clean(s.KeyFile) != s.KeyFile) {
 		return fmt.Errorf("server %s: key_file must be a clean absolute path", s.Name)
+	}
+	if s.OAuth {
+		if len(s.Run) > 0 || s.KeyFile != "" || s.Header != "" || s.KeyPrefix != "" || s.KeyEnv != "" {
+			return fmt.Errorf("server %s: oauth is for url servers without a key (the endpoint holds the token)", s.Name)
+		}
+		// as for keys (E19): a token over plain http to loopback goes to whoever binds the port
+		if u, err := url.Parse(s.URL); err != nil || u.Scheme != "https" {
+			return fmt.Errorf("server %s: an oauth server is https only", s.Name)
+		}
 	}
 	if len(s.Run) > 0 {
 		if (s.KeyFile == "") != (s.KeyEnv == "") {
@@ -286,6 +298,9 @@ func (s *Server) Shape() string {
 	if s.Header != "" {
 		return "url+key"
 	}
+	if s.OAuth {
+		return "url+oauth"
+	}
 	return "url"
 }
 
@@ -305,6 +320,9 @@ func (s *Server) Target() string {
 	}
 	if s.Header != "" {
 		return u.Scheme + "://" + u.Host + " (key in " + http.CanonicalHeaderKey(s.Header) + ")"
+	}
+	if s.OAuth {
+		return u.Scheme + "://" + u.Host + " (oauth, token held by the endpoint)"
 	}
 	return u.Scheme + "://" + u.Host
 }

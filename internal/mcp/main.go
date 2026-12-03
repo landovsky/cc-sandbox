@@ -36,6 +36,8 @@ Usage:
   ccsbx mcp add NAME --url URL [--key-file FILE --header NAME [--key-prefix P]] [--registry DIR] [--force]
   ccsbx mcp add NAME [--key-file FILE --key-env VAR] [--registry DIR] [--force] -- /abs/cmd ARG...
   ccsbx mcp wrap NAME --allow-uid UID [flags]
+  ccsbx mcp login NAME [flags]       (as the endpoint's user: sudo -u ccsbx-mcp ccsbx mcp login NAME)
+  ccsbx mcp logout NAME [--no-revoke] [flags]
   ccsbx mcp <subcommand> --help
 
 serve: a streamable-HTTP reverse proxy at /mcp/<name> for each registered server. Browsers are refused
@@ -81,6 +83,10 @@ Flags: (serve; each also CCSBX_MCP_<NAME>, e.g. CCSBX_MCP_LISTEN_LOCAL; not --de
   --dev-allow-all         allow every tools/call without asking anyone. Development only: flag only
                           (no env var), refused with --policy-socket, logs "decider":"dev-allow-all"
   --upstream-timeout D    wait for an upstream's reply headers                           (default 5m)
+  --oauth-dir DIR         oauth servers' token stores, <DIR>/<name>.json (0600, this uid; dir 0700)
+                                                              (default /var/lib/ccsbx-mcp/oauth)
+  --oauth-refresh-before D  refresh an access token this long before it expires          (default 60s)
+  --oauth-timeout D       one token refresh (never cut by the caller leaving)            (default 15s)
   --log FILE              append the JSON lines here too (0600; group/other-readable refused); lines
                           always go to stderr                                 (default: stderr only)
 
@@ -102,7 +108,36 @@ add: write <DIR>/NAME.json (0644, atomically). Refuses to replace an existing fi
   --key-env VAR           run servers: the env var the child gets the key in (not PATH, HOME, LANG,
                           LD_*, LC_*, NODE_*, NPM_CONFIG_*, PYTHON*, PERL*, RUBY*, GIT_*, ...)
   --registry DIR          (default /etc/ccsbx/mcp, or CCSBX_MCP_REGISTRY)
+  --oauth                 url servers (shape C): the vendor uses OAuth; the endpoint sends the token
+                          from --oauth-dir (fill it with ccsbx mcp login NAME). https only, no key
   --force                 replace an existing entry
+
+login: the one-time browser login for an oauth server (MCP authorization spec: discovery from the
+server's 401, dynamic client registration or --client-id, PKCE S256, resource indicator). Prints a URL
+to open in any browser; the redirect goes to --redirect-uri, which this command also serves on
+127.0.0.1, and the redirected address can be pasted instead (the browser may be on your laptop). The
+tokens go to --oauth-dir/NAME.json (0600, owned by the running uid, which must be the endpoint's:
+run it with sudo -u ccsbx-mcp). Prints no code, secret or token. Running it again replaces the login.
+  --registry DIR          (default /etc/ccsbx/mcp)
+  --oauth-dir DIR         (default /var/lib/ccsbx-mcp/oauth; created 0700 if missing)
+  --redirect-uri URI      http loopback with a port                 (default http://localhost:8096/callback)
+  --no-listen             don't serve the redirect port; paste only
+  --client-id ID          a client registered in the vendor's console (when it has no dynamic registration)
+  --client-secret-file F  that client's secret (0600, owned by the running uid)
+  --scope S               scopes to ask for       (default: the server's challenge, else its metadata's)
+  --wait D                how long to wait for the browser                               (default 10m)
+  --timeout D             each HTTP call to the vendor                                   (default 30s)
+  (each also CCSBX_MCP_LOGIN_<NAME>, e.g. CCSBX_MCP_LOGIN_REDIRECT_URI; --oauth-dir/--registry as serve)
+
+logout: revoke the login at the vendor (RFC 7009 revocation endpoint, when it has one) and delete the
+token store; calls then answer "needs a login". The store is deleted even if the vendor can't be reached.
+  --no-revoke             only delete the store
+  --oauth-dir DIR, --registry DIR, --timeout D               (as login)
+
+An oauth server with no usable login (none, expired with no refresh token, refresh refused) never
+answers 401 or a challenge: a tools/call gets a tool error (isError) that names the fix,
+"sudo -u ccsbx-mcp ccsbx mcp login NAME", and other requests a JSON-RPC error with the same text.
+The log's done line says needs-login (a new login fixes it) or oauth-failed (transient: try again).
 
 wrap: run server NAME as a stdio child under this process's uid (on hp: ccsbx-mcp-wrap@NAME.service,
 User=ccsbx-mcp-NAME) and serve it as streamable HTTP (POST /mcp) on a unix socket that answers only
@@ -132,6 +167,10 @@ Recipes:
                     install -o ccsbx-mcp -g ccsbx-mcp -m 0600 /dev/stdin /etc/ccsbx/mcp/vend.key   (type it, ^D)
   wrap a stdio server: ccsbx mcp add k8s-ops --key-file /etc/ccsbx/mcp/k8s-ops.key --key-env KUBE_TOKEN -- /usr/local/bin/ccsbx k8s-ops serve --api-server API
                     units/mcp-install.sh --wrap k8s-ops   (user, key dir, ccsbx-mcp-wrap@k8s-ops.service)
+  an OAuth vendor:   ccsbx mcp add magnific --url https://mcp.magnific.com/mcp --oauth
+                    sudo -u ccsbx-mcp ccsbx mcp login magnific   (open the URL it prints, paste back the redirect)
+                    sudo journalctl -u ccsbx-mcp | grep 'oauth magnific'     (refreshes, needs-login)
+                    sudo -u ccsbx-mcp ccsbx mcp logout magnific
   install on hp:     units/mcp-install.sh --help (dry run by default)
 `
 
@@ -173,6 +212,10 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return add(args[1:], stdout, stderr)
 	case "wrap":
 		return wrap(args[1:], stderr)
+	case "login":
+		return login(args[1:], stdout, stderr)
+	case "logout":
+		return logout(args[1:], stdout, stderr)
 	}
 	fmt.Fprintf(stderr, "mcp: unknown subcommand %q (see ccsbx mcp --help)\n", args[0])
 	return 2
@@ -212,6 +255,10 @@ type ServeConfig struct {
 	State       string
 	OwnerListen string
 	Recheck     time.Duration
+	// OAuth custody (step 6)
+	OAuthDir     string
+	OAuthBefore  time.Duration
+	OAuthTimeout time.Duration
 }
 
 // ParseServe reads serve's flags and environment.
@@ -238,6 +285,9 @@ func ParseServe(args []string, stderr io.Writer) (*ServeConfig, error) {
 	fs.StringVar(&c.State, "state", env("STATE", ""), "")
 	fs.StringVar(&c.OwnerListen, "owner-listen", env("OWNER_LISTEN", ""), "")
 	fs.DurationVar(&c.Recheck, "recheck", envDur("RECHECK", 5*time.Second, &bad), "")
+	fs.StringVar(&c.OAuthDir, "oauth-dir", env("OAUTH_DIR", DefaultOAuthDir), "")
+	fs.DurationVar(&c.OAuthBefore, "oauth-refresh-before", envDur("OAUTH_REFRESH_BEFORE", 60*time.Second, &bad), "")
+	fs.DurationVar(&c.OAuthTimeout, "oauth-timeout", envDur("OAUTH_TIMEOUT", 15*time.Second, &bad), "")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
@@ -285,8 +335,8 @@ func ParseServe(args []string, stderr io.Writer) (*ServeConfig, error) {
 	if c.DevAllowAll && c.PolicySocket != "" {
 		return nil, errors.New("--dev-allow-all and --policy-socket exclude each other")
 	}
-	if c.PolicyTimeout <= 0 || c.UpstreamTimeout <= 0 {
-		return nil, errors.New("--policy-timeout and --upstream-timeout must be positive")
+	if c.PolicyTimeout <= 0 || c.UpstreamTimeout <= 0 || c.OAuthTimeout <= 0 || c.OAuthBefore < 0 {
+		return nil, errors.New("--policy-timeout, --upstream-timeout and --oauth-timeout must be positive (--oauth-refresh-before not negative)")
 	}
 	return c, nil
 }
@@ -380,10 +430,14 @@ func serve(args []string, stderr io.Writer) int {
 	tr := DefaultTransport()
 	tr.ResponseHeaderTimeout = c.UpstreamTimeout
 	reg := Registry{Dir: c.Registry}
+	custody := &Custody{Dir: c.OAuthDir, UID: os.Geteuid(), Before: c.OAuthBefore, Timeout: c.OAuthTimeout, Logf: logf, Client: OAuthClient(c.OAuthTimeout)}
+	if err := CheckOAuthDir(c.OAuthDir, os.Geteuid()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		logf("mcp: WARNING oauth dir: %v (oauth servers answer \"needs a login\" until it is fixed)", err)
+	}
 	var servers []*http.Server
 	var lns []net.Listener
 	if c.ListenLocal != "" {
-		ep := &Endpoint{Reg: reg, Decider: dec, Log: lg, Auth: LocalAuth(c.LocalUIDs), Transport: tr, Logf: logf, CheckHost: LoopbackHost, WrapRunDir: c.WrapRunDir}
+		ep := &Endpoint{Reg: reg, Decider: dec, Log: lg, Auth: LocalAuth(c.LocalUIDs), Transport: tr, Logf: logf, CheckHost: LoopbackHost, WrapRunDir: c.WrapRunDir, OAuth: custody}
 		ln, err := net.Listen("tcp", c.ListenLocal)
 		if err != nil {
 			fmt.Fprintln(stderr, "mcp:", err)
@@ -409,7 +463,7 @@ func serve(args []string, stderr io.Writer) int {
 			return 2
 		}
 		ep := &Endpoint{Reg: reg, Decider: dec, Log: lg, Auth: SessionAuth(v, nil), Transport: tr, Logf: logf, WrapRunDir: c.WrapRunDir,
-			Prefix: "/", Grants: ProfileGrants(profiles.Load), Recheck: c.Recheck}
+			Prefix: "/", Grants: ProfileGrants(profiles.Load), Recheck: c.Recheck, OAuth: custody}
 		ln, err := net.Listen("tcp", c.Listen)
 		if err != nil {
 			fmt.Fprintln(stderr, "mcp:", err)
@@ -480,6 +534,7 @@ func add(args []string, stdout, stderr io.Writer) int {
 	header := fs.String("header", "", "")
 	keyPrefix := fs.String("key-prefix", "", "")
 	force := fs.Bool("force", false, "")
+	oauth := fs.Bool("oauth", false, "")
 	rest := args[1:]
 	var run []string
 	for i, a := range rest {
@@ -495,7 +550,7 @@ func add(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "mcp add: unexpected arguments:", strings.Join(fs.Args(), " "), "(a command goes after --)")
 		return 2
 	}
-	s := &Server{Name: name, URL: *u, Run: run, KeyFile: *keyFile, KeyEnv: *keyEnv, Header: *header, KeyPrefix: *keyPrefix}
+	s := &Server{Name: name, URL: *u, Run: run, KeyFile: *keyFile, KeyEnv: *keyEnv, Header: *header, KeyPrefix: *keyPrefix, OAuth: *oauth}
 	if err := s.Validate(); err != nil {
 		fmt.Fprintln(stderr, "mcp add:", err)
 		return 2
@@ -535,4 +590,76 @@ func WriteServer(dir string, s *Server, force bool) error {
 		return err
 	}
 	return os.Rename(tmp.Name(), p)
+}
+
+func loginEnv(name, def string) string {
+	if v := os.Getenv("CCSBX_MCP_LOGIN_" + name); v != "" {
+		return v
+	}
+	return def
+}
+
+func login(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		fmt.Fprintln(stderr, "mcp login: NAME first (see ccsbx mcp --help)")
+		return 2
+	}
+	var bad []string
+	c := LoginConfig{Name: args[0], UID: os.Geteuid(), In: os.Stdin, Out: stdout}
+	fs := flag.NewFlagSet("mcp login", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&c.Registry, "registry", env("REGISTRY", DefaultDir), "")
+	fs.StringVar(&c.Dir, "oauth-dir", env("OAUTH_DIR", DefaultOAuthDir), "")
+	fs.StringVar(&c.Redirect, "redirect-uri", loginEnv("REDIRECT_URI", DefaultRedirect), "")
+	noListen := fs.Bool("no-listen", loginEnv("NO_LISTEN", "") != "", "")
+	fs.StringVar(&c.ClientID, "client-id", loginEnv("CLIENT_ID", ""), "")
+	fs.StringVar(&c.ClientSecretFile, "client-secret-file", loginEnv("CLIENT_SECRET_FILE", ""), "")
+	fs.StringVar(&c.Scope, "scope", loginEnv("SCOPE", ""), "")
+	fs.DurationVar(&c.Wait, "wait", envDur("LOGIN_WAIT", 10*time.Minute, &bad), "")
+	timeout := fs.Duration("timeout", envDur("LOGIN_TIMEOUT", 30*time.Second, &bad), "")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	if len(bad) > 0 || fs.NArg() > 0 || *timeout <= 0 {
+		fmt.Fprintln(stderr, "mcp login: bad arguments or environment:", strings.Join(append(bad, fs.Args()...), " "))
+		return 2
+	}
+	if c.ClientSecretFile != "" && c.ClientID == "" {
+		fmt.Fprintln(stderr, "mcp login: --client-secret-file needs --client-id")
+		return 2
+	}
+	c.Listen, c.HTTP = !*noListen, OAuthClient(*timeout)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	if err := Login(ctx, c); err != nil {
+		fmt.Fprintln(stderr, "mcp login:", err)
+		return 1
+	}
+	return 0
+}
+
+func logout(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		fmt.Fprintln(stderr, "mcp logout: NAME first (see ccsbx mcp --help)")
+		return 2
+	}
+	var bad []string
+	fs := flag.NewFlagSet("mcp logout", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.String("registry", env("REGISTRY", DefaultDir), "")
+	dir := fs.String("oauth-dir", env("OAUTH_DIR", DefaultOAuthDir), "")
+	noRevoke := fs.Bool("no-revoke", false, "")
+	timeout := fs.Duration("timeout", envDur("LOGIN_TIMEOUT", 30*time.Second, &bad), "")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	if len(bad) > 0 || fs.NArg() > 0 || *timeout <= 0 {
+		fmt.Fprintln(stderr, "mcp logout: bad arguments or environment:", strings.Join(append(bad, fs.Args()...), " "))
+		return 2
+	}
+	if err := Logout(context.Background(), *dir, args[0], os.Geteuid(), !*noRevoke, OAuthClient(*timeout), stdout); err != nil {
+		fmt.Fprintln(stderr, "mcp logout:", err)
+		return 1
+	}
+	return 0
 }

@@ -72,6 +72,8 @@ type Endpoint struct {
 	Prefix string
 	// Grants, when set, must allow this principal to reach this server (the profile check, step 7).
 	Grants func(p Principal, server string) error
+	// OAuth holds shape C servers' tokens (step 6); nil = every oauth server answers "needs a login".
+	OAuth *Custody
 	// Recheck is how often an open request of a session re-checks that its generation is live; a
 	// revoked one is cut (default 5s).
 	Recheck time.Duration
@@ -372,8 +374,11 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// A generation revoked while the decision was pending gets nothing: check once more right before
-	// anything leaves (the watcher only ticks every Recheck).
-	if p.live != nil && !p.live() {
+	// anything leaves (the watcher only ticks every Recheck). Checked again before an OAuth retry.
+	revokedNow := func() bool {
+		if p.live == nil || p.live() {
+			return false
+		}
 		var id json.RawMessage
 		if msg != nil {
 			id = msg.ID
@@ -381,10 +386,25 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rec.Why = "generation revoked or superseded"
 		write("refused", "refused-revoked")
 		writeRPC(w, http.StatusUnauthorized, id, -32600, "session pass refused")
+		return true
+	}
+	if revokedNow() {
 		return
 	}
 
-	// 5. Forward.
+	// 5. Forward. An OAuth server's token comes from the store now (after the decision, so a denied call
+	// never makes the endpoint refresh); without one the agent gets a tool error naming the human fix.
+	bearer := ""
+	if srv.OAuth {
+		if bearer, err = e.oauthToken(srv, ""); err != nil {
+			e.oauthFail(w, msg, &rec, write, name, err)
+			return
+		}
+		// a refresh can take seconds (--oauth-timeout): a generation revoked meanwhile gets nothing
+		if revokedNow() {
+			return
+		}
+	}
 	target, tr := srv.URL, e.Transport
 	if tr == nil {
 		tr = DefaultTransport()
@@ -392,23 +412,45 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(srv.Run) > 0 {
 		target, tr = "http://wrap/mcp", e.wrapTransport(name)
 	}
-	up, err := http.NewRequestWithContext(r.Context(), r.Method, target, bytes.NewReader(body))
-	if err != nil {
-		e.fail(w, msg, &rec, write, "refused-upstream", err.Error())
-		return
+	send := func() (*http.Response, error) {
+		up, err := http.NewRequestWithContext(r.Context(), r.Method, target, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		for _, h := range inHeaders {
+			if v := r.Header.Values(h); len(v) > 0 {
+				up.Header[h] = append([]string(nil), v...)
+			}
+		}
+		if r.Method == http.MethodPost {
+			up.Header.Set("Content-Type", "application/json") // the bytes we read are the bytes it reads
+		}
+		if srv.Header != "" {
+			up.Header.Set(srv.Header, srv.KeyPrefix+key) // the only place the key goes; never logged, never back
+		}
+		if bearer != "" {
+			up.Header.Set("Authorization", "Bearer "+bearer) // the same for an OAuth token
+		}
+		return tr.RoundTrip(up)
 	}
-	for _, h := range inHeaders {
-		if v := r.Header.Values(h); len(v) > 0 {
-			up.Header[h] = append([]string(nil), v...)
+	resp, err := send()
+	if err == nil && srv.OAuth && resp.StatusCode == http.StatusUnauthorized {
+		// The vendor refused the token (revoked, or expired early). It never ran the call, so one refresh
+		// and one retry are safe; a second 401 means the login itself is gone. The challenge never passes.
+		resp.Body.Close()
+		if bearer, err = e.oauthToken(srv, bearer); err != nil {
+			e.oauthFail(w, msg, &rec, write, name, err)
+			return
+		}
+		if revokedNow() {
+			return
+		}
+		if resp, err = send(); err == nil && resp.StatusCode == http.StatusUnauthorized {
+			resp.Body.Close()
+			e.oauthFail(w, msg, &rec, write, name, &OAuthError{Code: "token_refused", Login: true, Detail: "the vendor refused a freshly refreshed token"})
+			return
 		}
 	}
-	if r.Method == http.MethodPost {
-		up.Header.Set("Content-Type", "application/json") // the bytes we read are the bytes it reads
-	}
-	if srv.Header != "" {
-		up.Header.Set(srv.Header, srv.KeyPrefix+key) // the only place the key goes; never logged, never back
-	}
-	resp, err := tr.RoundTrip(up)
 	if err != nil {
 		if revoked.Load() {
 			e.fail(w, msg, &rec, write, "cut-revoked", "generation revoked or superseded")
@@ -421,7 +463,7 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rec.Status = resp.StatusCode
 	switch resp.StatusCode {
 	case http.StatusUnauthorized, http.StatusForbidden, http.StatusProxyAuthRequired:
-		// never pass an auth challenge to the agent (step 6 holds OAuth tokens, not the agent)
+		// never pass an auth challenge to the agent (OAuth servers were refreshed and retried above)
 		e.fail(w, msg, &rec, write, "upstream-auth", "upstream answered "+resp.Status)
 		return
 	}
@@ -503,6 +545,50 @@ func (e *Endpoint) wrapTransport(name string) *http.Transport {
 	}
 	e.wrapTr[name] = t
 	return t
+}
+
+func (e *Endpoint) oauthToken(srv *Server, rejected string) (string, error) {
+	if e.OAuth == nil {
+		return "", &OAuthError{Code: "no_token_store", Login: false, Detail: "this endpoint was started without a token store"}
+	}
+	return e.OAuth.Token(srv, rejected)
+}
+
+// oauthFail answers an OAuth server's request that has no usable token. Never a 401 and never a
+// challenge: a tools/call gets a tool error (isError) whose text names the human fix, another request
+// a JSON-RPC error with the same text, so the agent tells the user instead of starting a login.
+func (e *Endpoint) oauthFail(w http.ResponseWriter, msg *Msg, rec *Record, write func(string, string) error, name string, err error) {
+	var oe *OAuthError
+	if !errors.As(err, &oe) {
+		oe = &OAuthError{Code: "oauth_failed", Detail: err.Error()}
+	}
+	rec.Why = oe.Code + ": " + trunc(oe.Detail, 200)
+	result := "needs-login"
+	if !oe.Login {
+		result = "oauth-failed"
+	}
+	if werr := write("done", result); werr != nil && e.Logf != nil {
+		e.Logf("mcp: cannot write done line for %s: %v", rec.ID, werr)
+	}
+	if e.Logf != nil {
+		e.Logf("mcp: oauth %s: %s (%s); the fix: sudo -u ccsbx-mcp ccsbx mcp login %s", name, result, rec.Why, name)
+	}
+	hint := LoginHint(name, oe)
+	switch {
+	case msg != nil && msg.IsCall():
+		b, _ := json.Marshal(struct {
+			JSONRPC string          `json:"jsonrpc"`
+			ID      json.RawMessage `json:"id"`
+			Result  any             `json:"result"`
+		}{"2.0", msg.ID, map[string]any{"content": []map[string]string{{"type": "text", "text": hint}}, "isError": true}})
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write(b)
+	case msg != nil && len(msg.ID) > 0:
+		writeRPC(w, http.StatusOK, msg.ID, -32002, hint)
+	default:
+		writeRPC(w, http.StatusServiceUnavailable, nil, -32002, hint)
+	}
 }
 
 // fail answers a request that was allowed (or needed no decision) but could not be served.

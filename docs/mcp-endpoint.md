@@ -21,6 +21,8 @@ covers:
   - units/systemd/ccsbx-mcp-wrap@.service
   - units/mcp-install.sh
   - units/systemd/ccsbx-mcp.service
+  - internal/mcp/oauth.go
+  - internal/mcp/oauthlogin.go
 last_verified: 2026-12-03
 description: "What `ccsbx mcp` does today (built, not installed): the /mcp/<name> proxy, the policy check on every tools/call, the log, the decide API agreed with the policy server, and the build decisions with their reasons."
 ---
@@ -40,6 +42,7 @@ was built, the decisions made while building it, and why.
 | 1. Endpoint core, checker, `ls`/`add`, unit + installer | **built, not installed** (installer is a dry run by default; nothing on hp changed) |
 | 2. Wrapped stdio servers (`ccsbx mcp wrap`, `ccsbx-mcp-wrap@.service`, `mcp-install.sh --wrap`) | **built, not installed** |
 | 5. Key injection, shape A (`--key-file --header --key-prefix`) | **built, not installed** |
+| 6. OAuth custody, shape C (`add --oauth`, `login`, `logout`, the token store, refresh) | **built, not installed**; the real logins are Tomas's steps (below) |
 | 7. Fenced path: profile `mcp`, settings compile, fwd rule `mcp`, `ccsbx-root` checks, `--listen` with the session pass, `mcp-install.sh --fenced` | **built, not installed** |
 | 8. Rule twins `mcp-*` in `tests/rules.toml` (unit backend) | **built**; a live fence run needs the install |
 
@@ -65,7 +68,8 @@ The full order is in the header of `internal/mcp/endpoint.go`. In short:
    log line must be written first, or the call is refused with 503 (inv 17).
 6. **Forward.** The body goes upstream byte for byte. Only `Content-Type`, `Accept`,
    `Mcp-Session-Id`, `Mcp-Protocol-Version` and `Last-Event-ID` go with it. An upstream
-   401/403/407 becomes 502, with no `WWW-Authenticate` header (E4).
+   401/403/407 becomes 502, with no `WWW-Authenticate` header (E4). An OAuth server gets its
+   token here, after the decision. A 401 from it is refreshed and retried once (step 6).
 7. **Reply and log.** The reply streams back (JSON or SSE, flushed per read). The endpoint reads
    the matching response's outcome as it passes, then writes the `done` line and sends the
    policy server a `report` with the reply size.
@@ -161,6 +165,111 @@ upstream echoing it in a header doesn't reach the agent. `header` can't be `Host
 `Content-*`, `Mcp-*`, `Proxy-*`, `X-Ccsbx-*`, `Sec-*`, `If-*`, `Cookie`, `Origin`, `Range`,
 `Expect` or a hop-by-hop header. **A keyed server is `https` only** (E19).
 
+## OAuth custody, shape C (step 6)
+
+This is for vendor-hosted MCP servers that use OAuth (Magnific, gtm, whimsical). A human logs in
+once with `ccsbx mcp login NAME`. From then on the endpoint holds the tokens, sends the access
+token upstream and refreshes it. The agent never takes part: it never holds a token and never sees
+a 401 or a `WWW-Authenticate` challenge, which would start an OAuth flow inside the fence. Code:
+`internal/mcp/oauth.go` (store, refresh) and `internal/mcp/oauthlogin.go` (login, logout).
+
+- **Registry.** `ccsbx mcp add NAME --url https://… --oauth` writes `"oauth": true`. The URL
+  must be https, and the entry holds no key: `key_file`, `header` and `run` are refused with it.
+- **Login** (`sudo -u ccsbx-mcp ccsbx mcp login NAME`) follows the MCP authorization spec:
+  1. Discovery. An unauthenticated `initialize` gets a 401 that names the protected resource
+     metadata (RFC 9728). If it doesn't, the command tries the well-known URL, and then the
+     server's origin as its own authorization server (MCP 2025-03-26). Next comes the
+     authorization server's metadata (RFC 8414, then OpenID).
+  2. The client: dynamic client registration (RFC 7591) as a public client (`none`), or
+     `--client-id` and `--client-secret-file` from the vendor's console.
+  3. An authorization code with PKCE S256, a random state, `resource` (RFC 8707) and the scope
+     from the challenge or the metadata.
+  4. The command prints the URL. It takes the redirect from its own listener or from a pasted
+     address, whichever comes first (O1). Then it exchanges the code and writes the store.
+- **Endpoint.** For an oauth server, the endpoint takes the access token from the store after
+  the decision, and sends `Authorization: Bearer …`. The generation is checked again after the
+  token is fetched (a refresh can take seconds) and before a retry, so a revoke during a refresh
+  still stops the call. The agent's own
+  `Authorization` header is dropped by the header allowlist, as before. Refresh rules are in O3.
+- **When there is no usable login**, the agent never gets a 401. This covers no login, an
+  unreadable store, an expired token with no refresh token, a refused refresh, a fresh token the
+  vendor still refuses, and a login made for another URL. A `tools/call` gets a tool result with
+  `isError: true`. Any other request with an id gets the JSON-RPC error `-32002`. A GET or a
+  notification gets 503. The text is the same each time: *"MCP server NAME needs a login (CODE).
+  The fix is a human step: run `sudo -u ccsbx-mcp ccsbx mcp login NAME` on hp (Owner: tomas).
+  Tell the user; do not try to log in yourself."* The `done` line says `needs-login` when a new
+  login fixes it, or `oauth-failed` for a transient failure (such as an unreachable token
+  endpoint), where trying again is the fix.
+- **Logout** (`sudo -u ccsbx-mcp ccsbx mcp logout NAME [--no-revoke]`) revokes the refresh and
+  access tokens at the vendor's revocation endpoint (RFC 7009), if it has one, and then deletes
+  the store. The store is deleted even if the vendor can't be reached. The command prints each
+  revocation's outcome.
+
+**Tomas's steps** (Owner: tomas). These come after the install sitting has put
+`ccsbx-mcp.service` on hp, not before. None of them has been run on hp.
+
+```
+# 1. the three OAuth servers' URLs as Claude Code has them today (names and URLs only)
+jq -r '.projects[] | .mcpServers // {} | to_entries[] | select(.key=="magnific" or .key=="gtm" or .key=="whimsical") | "\(.key) \(.value.url)"' ~/.claude.json | sort -u
+# 2. register each one (the registry belongs to root)
+sudo ccsbx mcp add magnific --url <URL from 1> --oauth
+sudo ccsbx mcp add gtm --url <URL from 1> --oauth
+sudo ccsbx mcp add whimsical --url <URL from 1> --oauth
+# 3. log in to each, one at a time: open the printed URL on the laptop and log in. The browser
+#    lands on http://localhost:8096/callback?code=…, a page that won't load. Copy that address
+#    and paste it into the terminal.
+sudo -u ccsbx-mcp ccsbx mcp login magnific
+sudo -u ccsbx-mcp ccsbx mcp login gtm
+sudo -u ccsbx-mcp ccsbx mcp login whimsical
+# 4. check: a tools/list through the endpoint, then the log
+curl -s -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' http://127.0.0.1:8094/mcp/magnific | head -c 300; echo
+sudo journalctl -u ccsbx-mcp --since -10min | grep -E 'oauth|needs-login'
+```
+
+If a vendor has no dynamic registration, `login` says so. In that case, register a client in the
+vendor's console with the redirect URI `http://localhost:8096/callback`, then add `--client-id ID`
+to the login. If the client has a secret, also add `--client-secret-file F`, a 0600 file owned by
+`ccsbx-mcp`. Step 9 of the plan comes after this: it moves the unfenced agents onto the endpoint
+and deletes Claude Code's own OAuth tokens.
+
+### Decisions (O = OAuth)
+
+| # | Decision | Why |
+|---|---|---|
+| O1 | **The redirect target is loopback (`http://localhost:8096/callback`) plus a pasted address**, not a tailnet https URL through `tailscale serve`. The command also listens on 127.0.0.1:8096, so with `ssh -L 8096:127.0.0.1:8096` the login completes without a paste | There is no inbound route and no change to hp. `tailscale serve` is a host-wide change, and it would open an https callback to every tailnet peer. The vendor never learns hp's tailnet name. Vendors accept RFC 8252 loopback redirects from native clients (Claude Code registers `localhost` itself), so the redirect is unlikely to be refused. PKCE makes the code useless to anyone but this command, so whoever else binds 8096 or sees the pasted address gains nothing. The cost is one copy and paste per login |
+| O2 | **One JSON file per server**: `/var/lib/ccsbx-mcp/oauth/NAME.json` in the unit's `StateDirectory` (0700). The file is 0600 and owned by `ccsbx-mcp`. It holds `v`, the registry URL the login was made for, the audience, the issuer, the endpoints, the client id, secret and auth method, the tokens, `expires_at` and timestamps. Writes are atomic (temp file, fsync, rename, fsync of the directory). A file with unknown fields, the wrong owner or mode, a symlink or a non-https URL is refused | It has the same shape and checks as the registry and key files. A crash can't leave half a file, which matters because losing a rotated refresh token means a new login. **The login is bound to the registry URL**: if the entry is pointed elsewhere, the token is not sent there (`login_for_other_url`) |
+| O3 | **Refresh on demand.** The endpoint refreshes when a request arrives and the access token has under 60 s left (`--oauth-refresh-before`), or once when the vendor answers 401, followed by one retry. There is no background timer. A per-server mutex, an flock on `NAME.lock` and a re-read under the lock make each refresh single-flight across requests and across processes (login, logout). A refresh runs on its own context (`--oauth-timeout`, 15 s), so a caller that leaves doesn't drop the vendor's answer | With rotating refresh tokens, a second concurrent refresh presents a used token. Vendors treat that as theft and revoke the whole login, and the fake vendor in the tests does the same. A 401 means the vendor didn't run the call, so one retry is safe. A timer would refresh tokens nobody uses and add a goroutine per server for no gain |
+| O4 | **Revocation is `ccsbx mcp logout NAME`.** It revokes the refresh token and then the access token (RFC 7009), then deletes the store, even if the vendor is unreachable. `--no-revoke` only deletes the store. Removing or repointing the registry entry also stops the token's use at once | Deleting the store is what stops the endpoint, so it must always work. The vendor-side revocation is best effort and reported, because not every vendor has a revocation endpoint |
+| O5 | **What is logged**: the `done` line's result (`needs-login` or `oauth-failed`) with a fixed reason code, plus stderr lines for each refresh ("token refreshed (expires_in N, refresh token rotated: true/false)") and each refresh failure. **Never logged**: a token, a code, the verifier, a client secret, or the vendor's `error_description`. Only the vendor's `error` word is kept, and only if it matches `[a-z_]` | The tests give the vendor a token marked `SECRET` and an error description marked `LEAK`. They fail if either reaches the reply, its headers, the log or stderr. Login prints the authorization URL (the state and challenge, which are not secrets) and the outcome |
+| O6 | **The agent's answer is a tool error that names the human fix**, never a 401 or a challenge. The decision still comes first: a denied call neither refreshes nor reaches the vendor | The agent can tell the user about a tool error. A 401 makes Claude Code start OAuth itself, inside the fence. The policy path is unchanged (docs/policy-server.md): OAuth only authenticates the forwarded call |
+| O7 | **`login` runs as the endpoint's user** (`sudo -u ccsbx-mcp`) and writes the store itself. There is no IPC to the running endpoint, which reads the store on the next request | The store lives in `ccsbx-mcp`'s 0700 directory, and the endpoint has no way to accept files from another uid. The store is re-read per request (as keys are, E17), so a new login works with no restart |
+| O8 | **Strict discovery.** Every URL must be https. The resource metadata's `resource` must be on the server's origin. The issuer must equal the URL it was found under (RFC 8414 §3.3). The redirect's `iss` is checked (RFC 9207), and is required if the server advertises it. Login is refused if the server lists PKCE methods without S256. Redirects are followed only for GET to https; a POST (registration, token, revoke) never follows one | A redirect on a POST would send the code, secret or refresh token wherever the vendor points. The checks stop a malicious resource from naming another resource's authorization server, and stop a mixed-up redirect |
+| O9 | Port 8096 for the login callback (flag `--redirect-uri`) | It sits next to the endpoint's 8094 and is free on hp |
+
+### Known limitations (step 6)
+
+- **One vendor identity for every caller.** All principals (`hp-host` and every fenced session
+  granted the server) act as Tomas's single vendor login. The policy server's decision is the
+  only per-session control.
+- A vendor whose refresh tokens expire when idle, or after a fixed lifetime, needs a new login
+  at that point. There is no proactive refresh.
+- If a refresh succeeds but the store can't be written (disk full), the endpoint keeps the
+  refreshed login in memory, uses it, and retries the write on every request (review of step 6).
+  This is logged loudly ("REFRESHED BUT NOT SAVED"). A restart before the write succeeds loses
+  the rotated refresh token, and then a new login is needed.
+- A refresh answer that is malformed (for example, no `token_type`) is discarded whole, even if
+  it carried a rotated refresh token.
+- A 401 in the middle of an open SSE stream is not retried. Step-up auth (a 403
+  `insufficient_scope`) is not supported: it becomes a 502 `upstream-auth`.
+- Each login registers a new client at the vendor (dynamic registration). Old clients are not
+  deleted, because RFC 7592 isn't implemented. Revoke them in the vendor's console if that
+  matters.
+- There is no `ls` view of login state. The log is the view (`grep oauth`).
+- The real vendors are untested: Magnific's, gtm's and whimsical's discovery, registration and
+  redirect acceptance are tested only against the fake vendor. Tomas's first login is the test.
+- Root on hp can read the tokens, as with every key file.
+
 ## The decide API (agreed with the policy server, #2g3s, 2026-12-03)
 
 These are JSON calls over the policy server's unix socket (`--policy-socket`, on hp
@@ -203,7 +312,7 @@ POST /v1/report   (after the reply, fire and forget, 1 s)
 | E1 | The checker sits in the endpoint from step 1, with deny-all as the default | The brief: no tools/call is forwarded without an explicit allow, even before the policy server exists. Unfenced use before then needs `--dev-allow-all`, chosen on purpose |
 | E2 | **Strict body parsing.** No batches. Duplicate keys are refused at any depth. Keys are compared by Unicode case-fold, and at the levels the checker reads, a key that folds to a known field must be spelled exactly like it | The check is only as good as the agreement between the checker's parser and the server's. Go's `encoding/json` matches fields case-insensitively, with Unicode folding (`ſ`→`s`, Kelvin sign→`k`), and keeps the last duplicate. So `{"Method":"tools/call"}` would be "no method" to an exact-key checker but a call to a Go server. Each case is a test |
 | E3 | Method allowlist: non-tool methods that can act are refused, not passed | Fail closed. The policy contract covers tools only, and `resources/read` could read anything the server can |
-| E4 | An upstream 401/403/407 becomes 502, with no challenge header | A `WWW-Authenticate` reaching Claude Code starts an OAuth flow inside the fence. OAuth custody is step 6's job |
+| E4 | An upstream 401/403/407 becomes 502, with no challenge header | A `WWW-Authenticate` reaching Claude Code starts an OAuth flow inside the fence. OAuth custody is step 6's job (O3, O6: an oauth server's 401 is refreshed and retried once, then it becomes a tool error) |
 | E5 | Two log lines per call (`decision` before, `done` after), not one | Inv 17: no action without a trace. The `decision` line is written before anything goes upstream, and the `done` line carries the result and bytes |
 | E6 | The unfenced caller's uid is read from `/proc/net/tcp`, not trusted from a header | It is the only source of identity on loopback that the caller does not write. If it can't be read, the uid is `-1`. With `--local-uids` set, an unknown uid is refused |
 | E7 | The registry is one file per server, re-read per request, and refuses unknown fields | `add` works at once with no reload. A file that uses a later step's field (a key, `--run`) fails closed on a build that lacks it, instead of being served without it |
@@ -255,6 +364,10 @@ None of the step 1 choices is irreversible. The registry format, log fields and 
 change with a rebuild. The decide API is shared with the policy server, so changing it means a
 `v:2` that both sides accept. That is a coordination cost, not a one-way door. Irreversibles
 (a)–(d) in the plan still hold, and step 1 builds on (a) and (d).
+
+Step 6 has one small one-way effect: every `ccsbx mcp login` with dynamic registration creates
+a client at the vendor that this code can't delete. It can only be revoked in the vendor's
+console. The token store format is local and can change with a rebuild, followed by a new login.
 
 ## Our own servers: action + entity, and `can`
 

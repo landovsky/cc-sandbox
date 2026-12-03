@@ -354,7 +354,7 @@ func TestRegistryFilesFailClosed(t *testing.T) {
 		os.Chmod(p, mode)
 	}
 	write("gw", `{"name":"gw","url":"https://x.example/mcp"}`, 0o666)
-	write("future", `{"name":"future","url":"https://x.example/mcp","oauth":true}`, 0o644)
+	write("future", `{"name":"future","url":"https://x.example/mcp","mtls_cert":"/x"}`, 0o644)
 	write("plain", `{"name":"plain","url":"http://10.0.0.5/mcp"}`, 0o644)
 	write("liar", `{"name":"other","url":"https://x.example/mcp"}`, 0o644)
 	write("good", `{"name":"good","url":"https://x.example/mcp"}`, 0o644)

@@ -2159,6 +2159,29 @@ invariants = [9]
 backends = ["unit"]
 where = "any"
 
+# ---- k8s-ops MCP server (docs/k8s-ops.md, cc-sandbox:#6f3x): unit level, the real stdio server against a fake
+# Kubernetes API over TLS that records every request.
+
+[[rule]]
+id = "k8s-ops-acts-only-on-configured-apps"
+title = "k8s-ops acts only on an app named exactly as configured, on exactly its namespace and deployments; a case variant, a duplicate or extra key, a non-string or a loosely spelled envelope reaches no API"
+suite = "doors"
+allow = "tests/twin-go.sh ./internal/k8sops TestOnlyConfiguredAppsAreTouchedAllow"
+block = "tests/twin-go.sh ./internal/k8sops TestOnlyConfiguredAppsAreTouchedBlock"
+invariants = [9, 14]
+backends = ["unit"]
+where = "any"
+
+[[rule]]
+id = "k8s-ops-token-only-to-the-api-server"
+title = "the k8s-ops service-account token goes only to the API server its CA file verifies: never to an impostor, a redirect target or an environment proxy, never into a tool result or the log, never from a file others can read"
+suite = "keys"
+allow = "tests/twin-go.sh ./internal/k8sops TestTokenGoesOnlyToTheAPIServerAllow"
+block = "tests/twin-go.sh ./internal/k8sops TestTokenGoesOnlyToTheAPIServerBlock"
+invariants = [9]
+backends = ["unit"]
+where = "any"
+
 [[rule]]
 id = "dbops-readonly-at-db"
 title = "db-ops query_readonly changes nothing: writes, COMMIT/ROLLBACK escapes, a second statement, SET TRANSACTION READ WRITE, DO blocks, temp tables, sequences and server files are refused by postgres itself; a role that may write is refused before any statement; rows, bytes and time are capped"

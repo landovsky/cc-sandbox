@@ -28,7 +28,7 @@ FROM ${RUBY_IMAGE} AS ruby
 # them installs them into GEM_HOME. They are dropped here, in the throwaway stage, before the copy.
 RUN set -eu; cd /usr/local/lib/ruby/gems/3.4.0; \
     for g in rbs typeprof repl_type_completor; do \
-      rm -r gems/$g-* specifications/$g-*.gemspec; rm -f /usr/local/bin/$g; \
+      rm -r gems/$g-* specifications/$g-*.gemspec cache/$g-*.gem; rm -f /usr/local/bin/$g; \
     done; \
     rm -r extensions/*/3.4.0/rbs-*; \
     ! grep -rlE -- '-----BEGIN [A-Z ]*PRIVATE KEY-----' /usr/local

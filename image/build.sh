@@ -23,7 +23,7 @@ platform=""
 check=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     --tag) tag=$2; shift 2;;
     --platform) platform=$2; shift 2;;
     --check-pins) check=1; shift;;

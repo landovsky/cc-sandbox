@@ -14,7 +14,7 @@
 #                   none, so nothing can be decided = everything is denied until the endpoint is installed)
 #   --escalate LIST PROFILE=human|reject,... for proposals that match no template (default *=human)
 #   --entities LIST SERVER=Type:arg,... the argument a server's tools act on, as the Cedar resource, so a policy can
-#                   name it (App::"pharmacy")                        (default k8s-ops=App:app, docs/k8s-ops.md; "" for none)
+#                   name it (App::"pharmacy", Db::"pharmacy") (default k8s-ops=App:app,db-ops=Db:name, docs/k8s-ops.md, docs/db-ops.md; "" for none)
 #   --help          this text (runs nothing)
 # Steps: the ccsbx-policy system user (no shell, no home) · /usr/local/bin/ccsbx-policy (0755 root) · /etc/ccsbx/policy.env
 # (0640 root:ccsbx-policy) · the unit units/systemd/ccsbx-policy.service (store /var/lib/ccsbx-policy 0700, socket
@@ -25,7 +25,7 @@
 set -eu
 case "${1:-}" in -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; esac
 HERE=$(cd "$(dirname "$0")" && pwd)
-APPLY=0 BIN="$HERE/../dist/ccsbx-policy" ADMIN=tomas PROPOSE=ccsbx DECIDE=ccsbx-mcp ESC='*=human' ENTS='k8s-ops=App:app'
+APPLY=0 BIN="$HERE/../dist/ccsbx-policy" ADMIN=tomas PROPOSE=ccsbx DECIDE=ccsbx-mcp ESC='*=human' ENTS='k8s-ops=App:app,db-ops=Db:name'
 while [ $# -gt 0 ]; do
   case "$1" in
     --apply) APPLY=1;;

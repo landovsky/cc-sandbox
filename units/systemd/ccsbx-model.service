@@ -1,0 +1,55 @@
+# ccsbx-model.service (FD2). The model door: fwd's /model/... calls in, Anthropic out with the door's
+# own credential (subscription setup-token or API key), outbound secrets redacted, every call logged.
+# Why: a host service on hp under its own uid (decision 2bv6), so the only process that can read the
+# credential is one no session runs as, and it checks the session token + proof on every call (inv 18).
+# Installed by units/model-install.sh (dry run by default); tunables live in /etc/ccsbx/model.env as
+# CCSBX_MODEL_* (see `ccsbx model --help`), so changing one never means editing this file.
+# The credential: /etc/ccsbx/model/setup-token, 0600 ccsbx-model, put there by
+# `units/model-install.sh --credential subscription --apply` (reads it with echo off).
+[Unit]
+Description=ccsbx model door (session token in, subscription/API credential out, redacted, logged)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ccsbx-model
+Group=ccsbx-model
+EnvironmentFile=/etc/ccsbx/model.env
+ExecStart=/usr/local/bin/ccsbx model
+Restart=on-failure
+RestartSec=2
+StateDirectory=ccsbx-model
+StateDirectoryMode=0700
+LogsDirectory=ccsbx-model
+LogsDirectoryMode=0700
+# hardening: it needs the network (fwd in, Anthropic out), its state and log directories, and read
+# access to its credential under /etc/ccsbx/model; nothing else
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+LimitCORE=0
+LimitNOFILE=4096
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

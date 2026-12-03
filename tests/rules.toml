@@ -581,30 +581,34 @@ where = "hp"
 id = "model-door-allow"
 title = "the model door passes an API and a subscription request"
 suite = "doors"
-allow = "pending"
-block = "pending"
+# FD2 (#4fgv): real token checks, redaction and proxying, fake Anthropic. The same call from a fence
+# (fwd -> door on hp, a real setup-token) is C25's e2e/07-workday, after gate M.
+allow = "tests/go-test.sh ./internal/model 'TestSubscriptionSessionReachesAnthropicWithTheDoorsSetupTokenAndNothingOfTheFences$|TestAPIBillingSendsTheAPIKeyAsXAPIKeyAndNoBearer$'"
+block = "tests/twin-go.sh ./internal/model TestBillingTheDoorHasNoCredentialForIsRefusedBeforeAnythingGoesUpstream"
 invariants = [9]
-backends = ["docker", "k8s"]
+backends = ["unit"]
 where = "hp"
 
 [[rule]]
 id = "model-door-no-token"
 title = "the model door refuses a request without a token"
 suite = "doors"
-allow = "pending"
-block = "pending"
+# FD2 (#4fgv): token + proof (aud ccsbx-model) on every call; superseded and revoked generations refused.
+allow = "tests/twin-go.sh ./internal/model TestFenceModelCallThroughTheRealForwarder"
+block = "tests/go-test.sh ./internal/model 'TestEveryCallNeedsALiveTokenAndProofForTheModelAudience$|TestAStreamIsCutWhenItsGenerationIsRevoked$'"
 invariants = [9]
-backends = ["docker", "k8s"]
+backends = ["unit"]
 where = "hp"
 
 [[rule]]
 id = "model-door-subscription-headers"
 title = "subscription headers are set by the door, not by the fence"
 suite = "doors"
-allow = "pending"
-block = "pending"
+# FD2 (#4fgv): the fence's bearer/x-api-key are dropped, the door's setup-token is the only credential upstream.
+allow = "tests/twin-go.sh ./internal/model TestSubscriptionSessionReachesAnthropicWithTheDoorsSetupTokenAndNothingOfTheFences"
+block = "tests/go-test.sh ./internal/model 'TestFenceModelCallThroughTheRealForwarder$|TestAResponseHeaderThatEchoesTheCredentialIsDropped$|TestTheCredentialFileFailsClosed$'"
 invariants = [9]
-backends = ["docker", "k8s"]
+backends = ["unit"]
 where = "hp"
 
 [[rule]]
@@ -631,20 +635,22 @@ where = "hp"
 id = "upstream-limit-passthrough"
 title = "an upstream rate-limit reply reaches the agent unchanged"
 suite = "doors"
-allow = "pending"
-block = "pending"
+# FD2 (#4fgv): a 429 goes back once, never retried; a 401 goes back as is and kills that credential.
+allow = "tests/twin-go.sh ./internal/model TestA429IsPassedBackOnceAndNeverRetried"
+block = "tests/twin-go.sh ./internal/model TestARevokedSetupTokenStopsTheDoorFromCallingUpstreamUntilANewOneIsInstalled"
 invariants = [9]
-backends = ["docker", "k8s"]
+backends = ["unit"]
 where = "hp"
 
 [[rule]]
 id = "model-door-redaction"
 title = "secrets in a model request are redacted at the door"
 suite = "doors"
-allow = "pending"
-block = "pending"
+# FD2 (#4fgv): cc-secret-proxy's rules (vendored, internal/redact), rules only: no known-values index at the door.
+allow = "tests/twin-go.sh ./internal/model TestSubscriptionSessionReachesAnthropicWithTheDoorsSetupTokenAndNothingOfTheFences"
+block = "tests/go-test.sh ./internal/model 'TestSecretsInTheConversationAreRedactedBeforeTheyLeave$|TestWhatTheScannerCantReadDoesNotLeave$'"
 invariants = [26]
-backends = ["docker", "k8s"]
+backends = ["unit"]
 where = "hp"
 
 [[rule]]

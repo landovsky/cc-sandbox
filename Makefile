@@ -23,6 +23,7 @@ test: vet
 	HOME=$$(mktemp -d) $(GO) test ./...
 	tests/fence-cleanup-test.sh
 	tests/e2e-lib-test.sh
+	tests/model-install-test.sh   # the model door installer/unit vs `ccsbx model --help` (FD2)
 	tests/install-linux-test.sh   # ~40 s, no root: catches unit/installer flags drifting from the binaries' --help
 
 build:

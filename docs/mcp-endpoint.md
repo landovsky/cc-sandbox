@@ -118,7 +118,8 @@ Claude Code (fence) ── managed mcpServers.<name> = http://fwd:8080/mcp/<name
 ```
 
 - **Profile.** `"mcp": ["ccf", "k8s-ops"]` holds server names (`ccf` is allowed and means the
-  in-image server, which is always there). No profile grants anything yet: Tomas decides grants.
+  in-image server, which is always there). Grants are Tomas's decision. Built in: `dev-mcp`
+  (k8s-ops) and `dev-mcp-db` (k8s-ops, db-ops); `dev-default` grants nothing (#566a).
 - **Settings compile.** Each granted server becomes `{"type":"http","url":"<mcp route>/<name>"}`
   in managed-mcp.json, with no header and no credential, and is added to `allowedMcpServers`.
   A grant with no mcp route is a compile error.

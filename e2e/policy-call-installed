@@ -16,8 +16,8 @@
 #   Cutting an open stream on a revoke is proven in direct mode only (a real tool has no endless stream to hold open).
 #
 # Tunables (env; --help prints this and runs nothing):
-#   E2E_POLICY_PROFILE  (required) a built-in profile whose "mcp" lists E2E_POLICY_SERVER (Tomas's call: no profile on main
-#                       grants a real server; add it, rebuild, re-install, mcp-layer-path.md step 7 / install-sitting.md A4b)
+#   E2E_POLICY_PROFILE (dev-mcp: dev-default + k8s-ops; a built-in profile whose "mcp" lists E2E_POLICY_SERVER. A start is
+#                       refused while any server it grants is unregistered, so dev-mcp-db needs db-ops registered too)
 #   E2E_POLICY_SERVER (k8s-ops)  E2E_POLICY_TOOL (logs)  E2E_POLICY_APP (pharmacy)  E2E_POLICY_OTHER_APP (hriste-prod)
 #   E2E_POLICY_SINCE (41m: the argument value the journals must never show)  E2E_POLICY_NODE (required: the session's tree node)
 #   E2E_POLICY_MANAGER (cc-sandbox:2f3e)  E2E_POLICY_BILLING (subscription)  E2E_POLICY_MODEL (sonnet)
@@ -25,13 +25,13 @@
 #   E2E_POLICY_TIMEOUT (seconds per agent step, 600)  E2E_POLICY_BIN (/usr/local/bin/ccsbx-policy, root-owned)
 #   E2E_POLICY_SOCKET (/run/ccsbx-policy/policy.sock)  E2E_MCP_LOG_CMD (journalctl -u ccsbx-mcp -o cat --since -2h)
 #   E2E_POLICY_LOG_CMD (journalctl -u ccsbx-policy -o cat --since -2h)  E2E_HOSTD_LOG_CMD (journalctl -u ccsbx-hostd -o cat --since -2h)
-#   CCSBX_BIN (ccsbx on PATH)
+#   CCSBX_BIN (ccsbx on PATH)  E2E_ALLOW_STALE=1 (run although the binaries are not HEAD's: e2e/version-check.sh)
 case "${1:-}" in -h|--help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; esac
 set -u
 ok()   { echo "ok - $1"; }
 bad()  { echo "not ok - $1"; [ -n "${2:-}" ] && echo "# ${2//$'\n'/$'\n'# }"; return 0; }
 CCSBX="${CCSBX_BIN:-$(command -v ccsbx)}"
-PROFILE="${E2E_POLICY_PROFILE:-}" SERVER="${E2E_POLICY_SERVER:-k8s-ops}" TOOL="${E2E_POLICY_TOOL:-logs}"
+PROFILE="${E2E_POLICY_PROFILE:-dev-mcp}" SERVER="${E2E_POLICY_SERVER:-k8s-ops}" TOOL="${E2E_POLICY_TOOL:-logs}"
 APP="${E2E_POLICY_APP:-pharmacy}" OTHER="${E2E_POLICY_OTHER_APP:-hriste-prod}" SINCE="${E2E_POLICY_SINCE:-41m}"
 NODE="${E2E_POLICY_NODE:-}" MANAGER="${E2E_POLICY_MANAGER:-cc-sandbox:2f3e}" BILLING="${E2E_POLICY_BILLING:-subscription}"
 MODEL="${E2E_POLICY_MODEL:-sonnet}" WD="${E2E_POLICY_WORKDIR:-}" TO="${E2E_POLICY_TIMEOUT:-600}"
@@ -48,7 +48,6 @@ pf=""
 [ -x "$CCSBX" ] || pf="$pf; ccsbx (CCSBX_BIN)"
 [ "$(stat -c %u /usr/local/sbin/ccsbx-root 2>/dev/null)" = 0 ] || pf="$pf; ccsbx-root installed root-owned (Gate M)"
 [ "$(stat -c %u "$PBIN" 2>/dev/null)" = 0 ] || pf="$pf; $PBIN root-owned (policy-install.sh, appendix A1)"
-[ -n "$PROFILE" ] || pf="$pf; E2E_POLICY_PROFILE (a profile that grants $SERVER)"
 [ -n "$NODE" ] || pf="$pf; E2E_POLICY_NODE (a tree node for the run)"
 [ -n "$WD" ] && [ -d "$WD" ] || pf="$pf; E2E_POLICY_WORKDIR (an existing scratch directory)"
 "$CCSBX" ls >/dev/null 2>&1 || pf="$pf; hostd answering 'ccsbx ls' (helper mode)"
@@ -59,6 +58,12 @@ $POLICY_LOG_CMD -n 1 >/dev/null 2>&1 || pf="$pf; the policy server's journal rea
 $HOSTD_LOG_CMD -n 1 >/dev/null 2>&1 || pf="$pf; hostd's journal readable ($HOSTD_LOG_CMD)"
 systemctl is-active --quiet ccsbx-mcp && journalctl -u ccsbx-mcp -o cat -b 2>/dev/null | grep -q 'fenced endpoint on' \
   || pf="$pf; the endpoint's fenced listener (appendix A4b step 2: ccsbx-mcp active, 'fenced endpoint on' in its journal since boot)"
+# the installed binaries are this checkout's HEAD (e2e/version-check.sh; E2E_ALLOW_STALE=1 to run anyway, and say so)
+here="$(cd "$(dirname "$0")" && pwd)"; . "$here/version-check.sh"
+if [ -x "$CCSBX" ]; then
+  vb=("$CCSBX"); for b in /usr/local/bin/ccsbx /usr/local/sbin/ccsbx-root /usr/local/libexec/ccsbx/ccsbx-hostd "$PBIN"; do [ -x "$b" ] && vb+=("$b"); done
+  v="$(e2e_require_head "$here/.." "${vb[@]}")" || pf="$pf; $v"
+fi
 if [ -n "$pf" ]; then bad "preflight: the installed policy call can run" "missing:${pf#;}"; exit 0; fi
 ok "preflight: helper-mode hostd, root-owned ccsbx-root and ccsbx-policy, $SERVER registered, the endpoint's fenced listener up, journals readable"
 

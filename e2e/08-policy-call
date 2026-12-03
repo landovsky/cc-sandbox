@@ -21,7 +21,7 @@
 #
 # Tunables (env; --help prints this and runs nothing): E2E_IMAGE (the fence image; it runs the fence, the endpoint's container
 #   and fwd; default ccsbx-fence:dev, never pulled), CCSBX_BIN, GO (builds e2e/revokesign; default ~/.local/go/bin/go),
-#   E2E_KEEP / E2E_ROOT (keep the realm: e2e/lib.sh). Logs in $E2E_ROOT: hostd.log, policy.log, policy/audit.jsonl,
+#   E2E_KEEP / E2E_ROOT (keep the realm: e2e/lib.sh), E2E_ALLOW_STALE=1 (binaries not built from HEAD: e2e/version-check.sh). Logs in $E2E_ROOT: hostd.log, policy.log, policy/audit.jsonl,
 #   mcpd/mcp.log (the endpoint's JSON lines), mcpd/door.log, mcpd/upstream.calls, fwd.log.
 # Docker objects: the fence ccsbx-<sid>-g1 and its network, ccsbx-fwd-<pid>, ccsbx-door-<pid> (endpoint + fake tool),
 #   the --internal network ccsbx-e2edoors-<pid>; all removed by exact name at exit (e2e/lib.sh, tests/fence-cleanup.sh).
@@ -40,6 +40,8 @@ have_image || why="the fence image $E2E_IMAGE (image/build.sh)"
 [ -z "$why" ] && [ ! -x "$GO" ] && why="the go toolchain at $GO (builds e2e/revokesign; set GO)"
 [ -z "$why" ] && ! "$CCSBX" mcp serve --help >/dev/null 2>&1 && why="ccsbx mcp serve in $CCSBX"
 if [ -n "$why" ]; then bad "the policy call can run in direct mode" "needs $why"; exit 0; fi
+. "$E2E_DIR/version-check.sh"
+if ! v="$(e2e_require_head "$REPO" "$CCSBX" "$HOSTD" "$POLICY")"; then bad "the binaries under test are built from HEAD" "$v"; exit 0; fi
 mkdir -p "$E2E_ROOT/bin"
 "$GO" build -o "$E2E_ROOT/bin/revokesign" "$REPO/e2e/revokesign" 2>"$E2E_ROOT/revokesign.err" \
   || { bad "build e2e/revokesign" "$(cat "$E2E_ROOT/revokesign.err")"; exit 0; }

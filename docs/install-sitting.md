@@ -568,9 +568,12 @@ Direct mode (`e2e/08-policy-call`: stub agent, fake tool, test seed) was green o
 This is the installed twin, `e2e/policy-call-installed`. It has **never run**.
 
 **Before you start, all of these must be true** (the script's preflight names what is missing):
-- ❓ **A profile that grants k8s-ops.** No profile on main does: that is your call (A4b, "The first real grant"). For
-  example, a new `profiles/dev-k8s.json` = `dev-default` plus `"mcp": ["ccf", "k8s-ops"]`. Then rebuild and
-  re-install (Phase 4b, then 5e/A4b-4). Without it, skip 8b.
+- **The profile is `dev-mcp`** (built in since #566a: no extra rebuild, as long as Phase 4 installed from a main that
+  has it; else a start says `profile "dev-mcp" is not approved in this build`): `dev-default`'s caps and mode, hp only, billing
+  api or subscription, and `"mcp": ["ccf", "k8s-ops"]`. `dev-default` grants nothing. Every call still goes through
+  the policy server. Phase 4's install put `dev-mcp:api|subscription` in the signer scope (the installer builds the pairs from
+  `profiles/*.json`): its output line `signer scope:` lists it. `dev-mcp-db` adds db-ops, and a start of it is refused until
+  db-ops is registered ([db-ops.md §7](db-ops.md#7-owner-tomas-steps-prod-data-none-done)).
 - A4b done: the fenced listener is up, the signer signs `ccsbx-mcp`, `docker_doors` has `mcp=`, and `--revoke-doors`
   includes `http://127.0.0.1:8093`.
 - A5 done: `ccsbx mcp ls` lists `k8s-ops`, and the policy server runs with `--entities k8s-ops=App:app`.
@@ -580,13 +583,15 @@ This is the installed twin, `e2e/policy-call-installed`. It has **never run**.
 ```
 NODE=$(cc-tree add cc-sandbox:566a --no-derive --title "policy call $(date +%F)" "policy call e2e" | awk '/^cc-sandbox:/{print $1;exit}')
 mkdir -p ~/wt/policy-call
-E2E_POLICY_PROFILE=dev-k8s E2E_POLICY_NODE="$NODE" E2E_POLICY_WORKDIR=~/wt/policy-call \
+E2E_POLICY_NODE="$NODE" E2E_POLICY_WORKDIR=~/wt/policy-call \
   e2e/policy-call-installed | tee ~/policy-call-$(date +%F).tap
 ```
 
 The agent calls `mcp__k8s-ops__logs` on `pharmacy` (since `41m`). Without a policy, the call is denied. The agent then
 proposes `permit … logs … resource == App::"pharmacy"` through its outbox. The script prints the proposal, and
-`/usr/local/bin/ccsbx-policy approve` waits for **your phone code**. Read the policy before you type the code. After the
+`/usr/local/bin/ccsbx-policy approve` waits for **your phone code**.
+The preflight also refuses binaries that were not built from this checkout's HEAD (`e2e/version-check.sh`). If main
+moved after the install by docs only, `E2E_ALLOW_STALE=1` runs anyway. Say so in the report. Read the policy before you type the code. After the
 approval, one call is allowed and a call for `hriste-prod` is denied. The script then revokes the policy (no code
 needed), and the call is denied again. `ccsbx stop` must log hostd revoking the generation at the doors. Last, the
 journals must carry the ids and never the argument value `"41m"`. `E2E_POLICY_APP` / `E2E_POLICY_OTHER_APP` change the
@@ -724,11 +729,12 @@ Authorization --key-prefix "Bearer "]` (the key file: `sudo install -o ccsbx-mcp
    Check `units/install-linux.sh check; echo "exit=$?"` → `exit=0`. Without the `docker_audiences` line, ccsbx-root
    refuses the file: `docker_doors has an mcp door but docker_audiences lacks ccsbx-mcp …`. That is the guard, not a bug.
    A later `install` drops these lines again (see the note under 5e).
-5. **A start still works.** 5f once more: a start shows a forwarder, and nothing in the pane mentions MCP. No profile
-   grants a server yet, so the fence's managed MCP is still `ccf` only.
+5. **A start still works.** 5f once more: a start shows a forwarder, and nothing in the pane mentions MCP. `dev-default`
+   grants no server, so its fence's managed MCP is still `ccf` only (`dev-mcp` / `dev-mcp-db` grant k8s-ops / db-ops).
 
-The first real grant is Tomas's call: add `"mcp": ["ccf", "<name>"]` to a profile, register `<name>` (A4a), rebuild and
-re-install (Phase 4b, then 5e/A4b-4). A start of that profile is refused while `<name>` is not registered
+The first real grants are built in: `dev-mcp` (k8s-ops) and `dev-mcp-db` (k8s-ops, db-ops), #566a. Another grant
+means adding `"mcp": ["ccf", "<name>"]` to a profile, registering `<name>` (A4a), then a rebuild and a re-install
+(Phase 4b, then 5e/A4b-4). A start of that profile is refused while `<name>` is not registered
 (`profile … grants MCP server <name>, which the endpoint can't serve: not registered`). A fenced call then shows up as
 `journalctl -u ccsbx-mcp | grep '"event":"done"'` with the session's `sid`, `gen` and `profile`.
 

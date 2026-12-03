@@ -847,3 +847,68 @@ func TestRemoteMessageToABusyPaneWaitsForThePrompt(t *testing.T) {
 		t.Fatalf("%v", w.out.lines)
 	}
 }
+
+// ---- the request shape the fence actually writes (C25 F4, cc-sandbox:#33cf) ------------------
+
+// ccfreqEnvelope is byte-for-byte what dotfiles ccf/ccfreq.py writes for ccf_msg_send:
+// json.dump({"v":1,"type":rtype,"rid":rid,"data":args}, separators=(",",":")).
+const ccfreqEnvelope = `{"v":1,"type":"%s","rid":"19a8b2c3d4e5f6a1b2c3","data":{"to":{"node":"cc-sandbox:mgr"},"kind":"tell","text":"%s"}}`
+
+// context: a real fenced agent's ccf_msg_send was refused bad_request in e2e/07-workday, because
+// the fence wraps the request in the outbox envelope like every ccf.* verb and the router read
+// to/kind/text at the top level only. A worker could not report to its manager at all.
+func TestTheFencesOutboxEnvelopeReachesTheManager(t *testing.T) {
+	for _, typ := range []string{"msg.send", "msg.reply"} {
+		t.Run(typ, func(t *testing.T) {
+			w := newWorld(t, sess("sW", "cc-sandbox:w1", true, "cc-sandbox:mgr"), sess("sM", "cc-sandbox:mgr", true, ""))
+			res := w.r.Send(w.dir.s[0], []byte(fmt.Sprintf(ccfreqEnvelope, typ, "step 1 done")))
+			if res.Status != "ok" || res.To != "sM" {
+				t.Fatalf("%+v", res)
+			}
+			if got := w.out.lines["sM"]; len(got) != 1 || !stampOK(got[0], "ccsbx:sW", "cc-sandbox:w1", "step 1 done") {
+				t.Fatalf("delivered %q", got)
+			}
+		})
+	}
+}
+
+// context: the envelope must not become a way around the scope rule or a way to name two
+// recipients — "data" is the whole request, a flat "to" beside it is ignored, not merged.
+func TestEnvelopeDataIsTheWholeRequestNeverMergedWithFlatFields(t *testing.T) {
+	w := newWorld(t, sess("sW", "cc-sandbox:w1", true, "cc-sandbox:mgr"), sess("sX", "other:x", true, ""), sess("sM", "cc-sandbox:mgr", true, ""))
+	// data names a stranger, the flat field names the manager: the stranger (out of scope) wins, so refused.
+	b := `{"v":1,"type":"msg.send","rid":"r1","to":{"node":"cc-sandbox:mgr"},"text":"flat","data":{"to":{"node":"other:x"},"kind":"tell","text":"enveloped"}}`
+	if res := w.r.Send(w.dir.s[0], []byte(b)); res.Code != "scope" || len(w.out.lines["sM"]) != 0 || len(w.out.lines["sX"]) != 0 {
+		t.Fatalf("%+v %v", res, w.out.lines)
+	}
+	// data without text: not filled from the flat text.
+	b = `{"v":1,"type":"msg.send","rid":"r2","text":"flat","data":{"to":{"node":"cc-sandbox:mgr"},"kind":"tell"}}`
+	if res := w.r.Send(w.dir.s[0], []byte(b)); res.Code != "bad_request" {
+		t.Fatalf("%+v", res)
+	}
+}
+
+// context: a malformed envelope is refused like a malformed flat request, and unknown fields
+// (in either shape) are ignored as before — the fence may grow fields the daemon doesn't read.
+func TestMalformedEnvelopeRefusedUnknownFieldsIgnored(t *testing.T) {
+	w := newWorld(t, sess("sW", "cc-sandbox:w1", true, "cc-sandbox:mgr"), sess("sM", "cc-sandbox:mgr", true, ""))
+	for _, b := range []string{
+		`{"v":1,"type":"msg.send","rid":"r","data":{"to":"cc-sandbox:mgr","text":"x"}}`,
+		`{"v":1,"type":"msg.send","rid":"r","data":{}}`,
+		`{"v":1,"type":"msg.send","rid":"r","data":{"to":{"node":"cc-sandbox:mgr"},"text":"  "}}`,
+	} {
+		if res := w.r.Send(w.dir.s[0], []byte(b)); res.Code != "bad_request" {
+			t.Fatalf("%s: %+v", b, res)
+		}
+	}
+	for i, b := range []string{
+		`{"v":1,"type":"msg.send","rid":"r","later":true,"data":{"to":{"node":"cc-sandbox:mgr"},"kind":"tell","text":"a","prio":9}}`,
+		`{"type":"msg.send","to":{"node":"cc-sandbox:mgr"},"kind":"tell","text":"b","prio":9}`,
+	} {
+		w.now = w.now.Add(time.Second)
+		w.stop("sM")
+		if res := w.r.Send(w.dir.s[0], []byte(b)); res.Status != "ok" {
+			t.Fatalf("%d %s: %+v", i, b, res)
+		}
+	}
+}

@@ -330,11 +330,20 @@ shelp="$here/tests/fixtures/ccsbx-signer-help.txt"; ssrc="fixture tests/fixtures
 if [ -x "$here/dist/ccsbx-signer" ] && timeout 5 "$here/dist/ccsbx-signer" --help >"$tmp/signer-real-help.txt" 2>&1 && [ -s "$tmp/signer-real-help.txt" ]; then shelp="$tmp/signer-real-help.txt"; ssrc="dist/ccsbx-signer --help"; fi
 badf="$(grep '^ExecStart=' "$sig" | grep -o ' --[a-z-]*' | tr -d ' ' | sed 's/^--//' | while read -r f; do grep -qE "(^|[[:space:]])-{1,2}$f([[:space:]]|\$)" "$shelp" || echo "$f"; done)"
 t "signer: every flag in the unit's ExecStart is a flag ccsbx-signer has ($ssrc)${badf:+: unknown: $badf}" test -z "$badf"
+# PAIRS_WANT: the signer scope the repo's profiles give hp-ubuntu, as a set (pairs_from's order follows the glob and the locale).
+# A new profile that lists hp-ubuntu changes what the machine key may sign: it must show up here, on purpose.
+PAIRS_WANT="dev-default:api|subscription|stub dev-mcp-db:api|subscription dev-mcp:api|subscription e2e-default:stub e2e-mcp:stub"
+# pairs_are WANT TEXT: the --pairs value (or "pairs=" value) in TEXT, compared as a set; any order; the recorded argv is
+# %q-escaped, so backslashes are dropped first
+pairs_are() { python3 -I -c 'import re,sys
+m=re.search(r"(?:--pairs |pairs=)(\S+)", sys.argv[2])
+got=set(m.group(1).replace(chr(92),"").split(",")) if m else set(); want=set(sys.argv[1].split())
+sys.exit(0 if got==want else print("got", sorted(got), "want", sorted(want)) or 1)' "$1" "$2"; }
 d="$(fx sg)"; ins "$d" install --yes --machine hp-ubuntu >/dev/null 2>&1; sc="$d/rec/cmds"
 t "signer: the scope is written BY THE SIGNER (--write-scope, as ccsbx-keys); the CLI never reads machine.key" bash -c 'l="$(grep -- "--write-scope" "$1")"; grep -q "runuser -u ccsbx-keys" <<<"$l" && grep -q -- "--owners tomas" <<<"$l" && grep -q -- "--machines hp-ubuntu" <<<"$l" && ! grep -q "token pubkey\|--key-file" "$1"' _ "$sc"
 t "signer: --write-scope's flags are flags ccsbx-signer has ($ssrc)" bash -c 'for f in keys write-scope owners machines pairs init; do grep -qE "(^|[[:space:]])-{1,2}$f([[:space:]]|\$)" "$1" || { echo "no --$f"; exit 1; }; done' _ "$shelp"
-t "signer: the pairs come from each profile's OWN billings (dev-default api|subscription|stub, e2e-default stub), not a product" bash -c 'grep -- "--write-scope" "$1" | grep -qF -- "--pairs dev-default:api\|subscription\|stub\,e2e-default:stub"' _ "$sc"
-t "signer: subscription is in the scope only for dev-default (FD2), never for an e2e profile" bash -c 'l="$(grep -- "--write-scope" "$1")"; [ "$(grep -o subscription <<<"$l" | wc -l)" -eq 1 ] && grep -qF "dev-default:api\|subscription\|stub" <<<"$l" && ! grep -q "e2e-default:[^ ,]*subscription" <<<"$l"' _ "$sc"
+t "signer: the pairs come from each profile's OWN billings (dev-default api|subscription|stub, the e2e-* stub only, dev-mcp* api|subscription), not a product" pairs_are "$PAIRS_WANT" "$(grep -- "--write-scope" "$sc")"
+t "signer: subscription is in the scope only for dev-* profiles (FD2), never for an e2e profile" bash -c 'l="$(grep -- "--write-scope" "$1")"; grep -q subscription <<<"$l" && ! grep -Eq "e2e-[a-z0-9-]*:[^ ,]*subscription" <<<"$l"' _ "$sc"
 t "signer: the scope exists BEFORE the signer socket is enabled (else the service exits 2)" bash -c 'a="$(grep -n -- "--write-scope" "$1" | head -1 | cut -d: -f1)"; b="$(grep -n "enable --now ccsbx-signer.socket" "$1" | cut -d: -f1)"; [ -n "$a" ] && [ "$a" -lt "$b" ]' _ "$sc"
 t "signer: the machine key is made (--init) before the scope is written" bash -c 'a="$(grep -n -- "ccsbx-signer --keys /var/lib/ccsbx-keys --init" "$1" | head -1 | cut -d: -f1)"; b="$(grep -n -- "--write-scope" "$1" | head -1 | cut -d: -f1)"; [ -n "$a" ] && [ "$a" -lt "$b" ]' _ "$sc"
 t "signer: the unit has the reviewer's hardening (LimitCORE, ProtectProc, RestrictSUIDSGID, PrivateNetwork)" bash -c 'for k in LimitCORE=0 ProtectProc=invisible RestrictSUIDSGID=yes PrivateNetwork=yes; do grep -q "^$k" "$1" || exit 1; done' _ "$sig"
@@ -345,7 +354,9 @@ for bad_arg in "--pairs|bad prof" "--pairs|dev:subscription,x" "--machine|Bad_Ho
   d="$(fx sgbad)"; ins "$d" install --yes "${bad_arg%%|*}" "${bad_arg#*|}" >/dev/null 2>"$d/err"; rc=$?
   t "signer: ${bad_arg%%|*} '${bad_arg#*|}' is refused (exit 3), nothing changed" bash -c '[ '"$rc"' -eq 3 ] && [ ! -s "$1" ]' _ "$d/rec/cmds"
 done
-t "signer: plan prints the scope it will write" bash -c 'grep -q "signer scope:    owners=tomas machines=hp-ubuntu,future-two pairs=dev-default:api|subscription|stub,e2e-default:stub" <<<"$1"' _ "$(CCSBX_OWNER=tomas CCSBX_HUB_SECRET_FROM=/etc/hostname "$inst" plan --machine hp-ubuntu 2>&1)"
+pl="$(CCSBX_OWNER=tomas CCSBX_HUB_SECRET_FROM=/etc/hostname "$inst" plan --machine hp-ubuntu 2>&1 | grep "signer scope:")"
+t "signer: plan prints the scope it will write" bash -c 'grep -q "signer scope:    owners=tomas machines=hp-ubuntu,future-two pairs=" <<<"$1"' _ "$pl"
+t "signer: …and the pairs it prints are the profiles' (as a set)" pairs_are "$PAIRS_WANT" "$pl"
 # check asks the signer to sign one in-scope claim (a stub signer on a unix socket in the fake root)
 d="$(fx sgchk)"; mkdir -p "$d/root/run/ccsbx-signer"
 cat > "$tmp/fake-signer.py" <<'PY'
@@ -420,7 +431,7 @@ d="$(fx helper)"; IMG="$DIG" ins "$d" install --yes --allowed-roots /srv/a,/srv/
 t "helper: the installed unit has the SAME list as --worktree-root, the digest image and the machine, no placeholder left" bash -c 'grep -q -- "--worktree-root /srv/a,/srv/b --image $2 --machine hp-ubuntu" "$1" && ! grep -q "@[A-Z_]*@" "$1"' _ "$u" "$DIG"
 t "helper: …and ccsbx-root.toml lists the same roots and the same machine (one source, written to both)" bash -c 'grep -q "allowed_roots = \\[\"/srv/a\", \"/srv/b\"\\]" "$1" && grep -q "^machine = \"hp-ubuntu\"" "$1"' _ "$d/root/etc/ccsbx/ccsbx-root.toml"
 t "helper: pins.toml is copied to /etc/ccsbx/pins.toml unchanged; no profiles directory is made" bash -c 'cmp -s "$2/pins.toml" "$1/root/etc/ccsbx/pins.toml" && [ ! -e "$1/root/etc/ccsbx/profiles" ]' _ "$d" "$here"
-t "helper: the signer pairs still come from the repo's profiles" bash -c 'grep -- "--write-scope" "$1" | grep -q -- "--pairs dev-default:api\\|stub,e2e-default:stub"' _ "$d/rec/cmds"
+t "helper: the signer pairs still come from the repo's profiles" pairs_are "$PAIRS_WANT" "$(grep -- "--write-scope" "$d/rec/cmds")"
 t "helper: the run dir exists (root 0755, as ccsbx-root makes it) before hostd starts" bash -c 'a="$(grep -n "install -d -o root -g root -m 0755 /var/lib/ccsbx-run" "$1" | cut -d: -f1)"; b="$(grep -n "enable --now ccsbx-hostd" "$1" | cut -d: -f1)"; [ -n "$a" ] && [ "$a" -lt "$b" ]' _ "$d/rec/cmds"
 t "helper: pins.toml is in the backup's ABSENT list, so uninstall removes it" grep -qx /etc/ccsbx/pins.toml "$d/root/var/backups/ccsbx-install/original/ABSENT"
 ins "$d" uninstall --yes >/dev/null 2>&1

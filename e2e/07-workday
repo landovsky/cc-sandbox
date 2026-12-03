@@ -96,6 +96,8 @@ if [ -n "$why" ]; then
   bad "the workday can run in direct mode" "needs $why"
   gate_m_lines; exit 0
 fi
+. "$E2E_DIR/version-check.sh"
+if ! v="$(e2e_require_head "$REPO" "$CCSBX" "$HOSTD" "$POLICY")"; then bad "the binaries under test are built from HEAD" "$v"; gate_m_lines; exit 0; fi
 IMG="$E2E_CAND"
 
 # ---- the repo: a clone of the branch (never the source), a worktree on the session branch, origin = the real GitHub URL

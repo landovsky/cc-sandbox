@@ -48,6 +48,9 @@ git -C "$SRC" rev-parse -q --verify "$BRANCH^{commit}" >/dev/null 2>&1 || pf="$p
 gh auth status >/dev/null 2>&1 || pf="$pf; gh logged in as the owner (to read the branch and the PR)"
 $EGRESS_LOG_CMD -n 1 >/dev/null 2>&1 || pf="$pf; the egress door's journal readable ($EGRESS_LOG_CMD)"
 $MODEL_LOG_CMD -n 1 >/dev/null 2>&1 || pf="$pf; the model door's journal readable ($MODEL_LOG_CMD)"
+# the installed binaries are this checkout's HEAD (e2e/version-check.sh; E2E_ALLOW_STALE=1 to run anyway, and say so)
+. "$here/version-check.sh"
+[ -x "$CCSBX" ] && { vb=("$CCSBX"); [ -x /usr/local/libexec/ccsbx/ccsbx-hostd ] && vb+=(/usr/local/libexec/ccsbx/ccsbx-hostd); v="$(e2e_require_head "$here/.." "${vb[@]}")" || pf="$pf; $v"; }
 if [ -n "$pf" ]; then bad "preflight: the installed workday can run" "missing:${pf#;}"; exit 0; fi
 mkdir -p "$LOGD"
 ok "preflight: helper-mode hostd answers, ccsbx-root is root-owned, gh and both door journals are readable"

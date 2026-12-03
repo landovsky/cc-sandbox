@@ -34,3 +34,44 @@ func TestE2EMCPGrantsOnlyTheFakeServer(t *testing.T) {
 		t.Fatalf("e2e-mcp billing %v, want stub only (no real model)", p.Billing)
 	}
 }
+
+// dev-mcp / dev-mcp-db are the first real MCP grants (#566a, the manager's call): dev-default's caps with k8s-ops (and db-ops),
+// on hp only (the endpoint is on hp) and with a real model's billings only. Widening dev-default instead would hand every
+// existing session the servers; a grant to an unregistered server makes ccsbx-root refuse the start, which is why db-ops
+// is in its own profile until db-ops is registered (docs/db-ops.md §7).
+func TestDevMCPProfilesGrantExactlyTheirServers(t *testing.T) {
+	want := map[string][]string{"dev-mcp": {"k8s-ops"}, "dev-mcp-db": {"k8s-ops", "db-ops"}}
+	base, err := Load("dev-default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(base.MCPServers()) != 0 {
+		t.Fatalf("dev-default grants MCP servers %v: the grant belongs in dev-mcp", base.MCPServers())
+	}
+	for name, servers := range want {
+		p, err := Load(name)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		got := p.MCPServers()
+		if len(got) != len(servers) {
+			t.Fatalf("%s grants %v, want %v", name, got, servers)
+		}
+		for i := range servers {
+			if got[i] != servers[i] {
+				t.Fatalf("%s grants %v, want %v", name, got, servers)
+			}
+		}
+		if p.E2E || len(p.Machines) != 1 || p.Machines[0] != "hp-ubuntu" {
+			t.Errorf("%s: e2e=%v machines=%v, want a non-e2e profile for hp-ubuntu only", name, p.E2E, p.Machines)
+		}
+		for _, b := range p.Billing {
+			if b == "stub" {
+				t.Errorf("%s allows stub billing: a stub cannot follow a brief, the profile is for a real agent", name)
+			}
+		}
+		if p.MemoryMB != base.MemoryMB || p.Pids != base.Pids || p.Mode != base.Mode || len(p.Deny) != len(base.Deny) {
+			t.Errorf("%s caps/mode/deny drifted from dev-default", name)
+		}
+	}
+}

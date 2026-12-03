@@ -1,0 +1,22 @@
+{
+  "name": "dev-mcp",
+  "machines": [
+    "hp-ubuntu"
+  ],
+  "billing": [
+    "api",
+    "subscription"
+  ],
+  "memory_mb": 4096,
+  "pids": 512,
+  "deny": [],
+  "mode": "bypassPermissions",
+  "e2e": false,
+  "harness_args": [
+    "--model"
+  ],
+  "mcp": [
+    "ccf",
+    "k8s-ops"
+  ]
+}

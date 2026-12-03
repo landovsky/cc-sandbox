@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# memstore — root side of the claude-memory-store jobs that need docker (nightly-backup, daily-report,
+# and the healthcheck's cleanup sweep), so they keep running after Gate M takes tomas out of the docker group.
+# Why this shape: root must never run code tomas can edit (that would hand any agent running as tomas a
+# root path). So this file is root-owned (installed to /usr/local/libexec/ccsbx-hp-host/memstore) and does
+# ONLY fixed docker commands on a fixed container name — no `docker compose -f <tomas's file>`, no script
+# from the repo. Everything else (age encryption, the S3 push with the creds from .env.enc, writing into
+# the repo, Telegram) runs as tomas via setpriv, exactly as the tschedule job did.
+#
+# Usage: memstore SUBCOMMAND [--help]
+#   backup         = tschedule claude-memory-store/nightly-backup (scripts/backup-memory-store.sh, BACKUP_OFFBOX=1):
+#                    stop neo4j; `docker run neo4j-admin database dump --to-stdout` piped straight into
+#                    `age` running as tomas (the plaintext dump never touches disk); start neo4j, wait healthy;
+#                    then as tomas: memstore-offbox-push (S3 push + list/size verify + keep 3 local) under
+#                    `direnv exec <repo>`. One retry after 60 s (the job had retries: 1). Non-zero on any failure.
+#   daily-report   = tschedule claude-memory-store/daily-report (scripts/daily-report.sh, notify: always):
+#                    same queries via `docker exec cypher-shell`, sent as tomas with notify-tomas-telegram devops.
+#   hc-sweep       the cleanup half of scripts/healthcheck-probe.py: DETACH DELETE the `healthcheck` group.
+#                  The probe itself stays a tschedule job as tomas (its own docker call is best-effort).
+#   --help         this text (runs nothing)
+# The neo4j password never leaves the container: cypher-shell gets it from the container's own NEO4J_AUTH.
+# Env (set only in the root unit; defaults are hp's):
+#   MEMSTORE_OWNER=tomas  MEMSTORE_REPO=/home/tomas/git/claude-memory-store
+#   MEMSTORE_CONTAINER=claude-memory-store-neo4j-1  MEMSTORE_IMAGE=neo4j:5-community
+#   MEMSTORE_DUMP_UID=7474:7474 (the dump container's user: never root, so the bind mount can't be abused)
+#   MEMSTORE_OWNER_PATH  PATH for the tomas side (default = tschedule's job PATH)
+#   MEMSTORE_PUSH=/usr/local/libexec/ccsbx-hp-host/memstore-offbox-push   MEMSTORE_RETRY_DELAY=60
+#   MEMSTORE_HEALTH_WAIT=60 (neo4j not healthy after the dump = the job fails, even if the push succeeded)
+# Recipes:
+#   sudo systemctl start ccsbx-memstore-backup.service; journalctl -u ccsbx-memstore-backup -n 30
+#   sudo systemctl start ccsbx-memstore-daily-report.service     # sends the report to Telegram now
+# Exit: 0 ok, 1 failure, 2 usage.
+set -euo pipefail
+usage() { sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; }
+sub="${1:-}"; [ $# -gt 0 ] && shift
+for a in "$@"; do case "$a" in -h|--help) usage; exit 0;; esac; done
+case "$sub" in -h|--help|help) usage; exit 0;; backup|daily-report|hc-sweep|_backup-once) ;;
+  *) echo "memstore: unknown subcommand '${sub}' (see --help)" >&2; exit 2;; esac
+
+OWNER="${MEMSTORE_OWNER:-tomas}"
+OWNER_HOME="$(getent passwd "$OWNER" | cut -d: -f6)"
+REPO="${MEMSTORE_REPO:-$OWNER_HOME/git/claude-memory-store}"
+CONTAINER="${MEMSTORE_CONTAINER:-claude-memory-store-neo4j-1}"
+IMAGE="${MEMSTORE_IMAGE:-neo4j:5-community}"
+DUMP_UID="${MEMSTORE_DUMP_UID:-7474:7474}"
+OWNER_PATH="${MEMSTORE_OWNER_PATH:-$OWNER_HOME/.local/bin:$OWNER_HOME/.dotfiles/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+PUSH="${MEMSTORE_PUSH:-/usr/local/libexec/ccsbx-hp-host/memstore-offbox-push}"
+RETRY_DELAY="${MEMSTORE_RETRY_DELAY:-60}"
+HEALTH_WAIT="${MEMSTORE_HEALTH_WAIT:-60}"   # s to wait for neo4j healthy after the dump; not healthy = job fails
+# Same recipients as scripts/backup-memory-store.sh (Tomas's box key + SOPS master key). Public keys.
+AGE_RECIPIENTS=(
+  -r age1wacvjyph0lrmmug3arnfyex4myg9h6wa9aj2lcv5v06zrxs6h9cq3nmy98
+  -r age1f73xvjkvf5fr68v2yhx52pcfx8d8nu26fe20nw8wt2xwcp7rv4ts8xfcma
+)
+
+log() { printf '%s  %s\n' "$(date -Is)" "$*" >&2; }
+die() { log "FATAL: $*"; exit 1; }
+
+# Run a command as the owner with a clean, tschedule-like environment. Never root. The owner's
+# ~/.config/environment.d/tschedule.conf (KEY=VALUE; the notify token lives there) is read AS the owner.
+as_owner() {
+  setpriv --reuid="$OWNER" --regid="$OWNER" --init-groups --inh-caps=-all -- \
+    env -i HOME="$OWNER_HOME" USER="$OWNER" LOGNAME="$OWNER" PATH="$OWNER_PATH" LANG=C.UTF-8 \
+    bash -c 'f="$HOME/.config/environment.d/tschedule.conf"
+      if [ -r "$f" ]; then while IFS= read -r l || [ -n "$l" ]; do
+        case "$l" in ""|"#"*) ;; [A-Za-z_]*=*) export "${l%%=*}=${l#*=}" ;; esac; done <"$f"; fi
+      exec "$@"' _ "$@"
+}
+
+# cypher-shell inside the container; the password comes from the container's NEO4J_AUTH (user/pass).
+cy() {
+  docker exec -u neo4j "$CONTAINER" sh -c \
+    'NEO4J_PASSWORD="${NEO4J_AUTH#*/}" exec cypher-shell -u "${NEO4J_AUTH%%/*}" --format plain "$1"' _ "$1"
+}
+
+# The container's bind sources live in tomas's repo and docker re-resolves them as root on every start:
+# refuse to start/dump when one is a symlink. This narrows, but cannot close, the race (tomas owns the
+# parents); the fix is moving them to a root-owned /srv path (docs/gate-m.md 9b, known exposure).
+mounts_ok() {
+  local d
+  for d in "$REPO/data" "$REPO/data/neo4j" "$REPO/data/neo4j-logs"; do
+    as_owner test -d "$d" -a ! -L "$d" || { log "bind source $d is missing or a symlink"; return 1; }
+  done
+}
+neo4j_started=1 neo4j_down=0
+start_neo4j() {
+  [ "$neo4j_started" = 1 ] && return 0
+  neo4j_started=1
+  if ! mounts_ok; then neo4j_down=1; log "ERROR: NOT starting neo4j: a bind source changed while it was stopped"; return 0; fi
+  log "starting neo4j back up…"
+  docker start "$CONTAINER" >/dev/null 2>&1 || log "ERROR: docker start $CONTAINER returned nonzero"
+  for _ in $(seq 1 $((HEALTH_WAIT / 2))); do
+    [ "$(docker inspect -f '{{.State.Health.Status}}' "$CONTAINER" 2>/dev/null)" = healthy ] && return 0
+    sleep 2
+  done
+  [ "$(docker inspect -f '{{.State.Health.Status}}' "$CONTAINER" 2>/dev/null)" = healthy ] && return 0
+  neo4j_down=1
+  log "ERROR: neo4j did not report healthy within ${HEALTH_WAIT}s"
+}
+
+backup_once() {
+  local stamp enc err rc bytes
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  enc="$REPO/backups/neo4j-${stamp}.dump.age"
+  as_owner mkdir -p "$REPO/backups"
+  mounts_ok || die "refusing to stop neo4j: a bind source is missing or a symlink"
+  docker image inspect "$IMAGE" >/dev/null 2>&1 || die "image $IMAGE not present (no pull from a root job)"
+
+  trap start_neo4j EXIT
+  log "stopping neo4j container for a consistent dump…"
+  neo4j_started=0
+  docker stop "$CONTAINER" >/dev/null || die "could not stop $CONTAINER"
+
+  mounts_ok || die "a bind source changed while neo4j was stopped; not dumping, neo4j NOT restarted"
+  log "dumping database via ephemeral $IMAGE (user $DUMP_UID) into age as $OWNER …"
+  err="$(mktemp)"
+  set +e
+  docker run --rm -i --user "$DUMP_UID" --network none --cap-drop ALL --security-opt no-new-privileges \
+      -v "$REPO/data/neo4j:/data" "$IMAGE" neo4j-admin database dump neo4j --to-stdout 2>"$err" \
+    | as_owner /usr/bin/age "${AGE_RECIPIENTS[@]}" -o "$enc"
+  rc=("${PIPESTATUS[@]}")
+  set -e
+  start_neo4j
+  trap - EXIT
+  if [ "${rc[0]}" != 0 ] || [ "${rc[1]}" != 0 ]; then
+    log "dump rc=${rc[0]} age rc=${rc[1]}; neo4j-admin stderr follows:"; cat "$err" >&2; rm -f "$err"
+    as_owner rm -f "$enc"
+    die "neo4j-admin dump | age failed"
+  fi
+  rm -f "$err"
+  bytes="$(as_owner stat -c%s "$enc")"
+  [ "$bytes" -gt 100000 ] || { as_owner rm -f "$enc"; die "encrypted dump suspiciously small ($bytes bytes)"; }
+  log "encrypted: $(basename "$enc") ($((bytes / 1024)) KiB)"
+
+  as_owner sh -c 'cd "$1" && shift && exec /usr/bin/direnv exec . env BACKUP_OFFBOX=1 "$@"' _ "$REPO" "$PUSH" "$enc" \
+    || die "off-box push failed — local encrypted dump kept at $enc"
+  [ "$neo4j_down" = 0 ] || die "backup pushed, but neo4j is NOT healthy after the dump: sudo docker start $CONTAINER"
+  log "backup complete: $(basename "$enc")"
+}
+
+case "$sub" in
+  _backup-once) backup_once ;;
+  backup)
+    # retries: 1, like the tschedule job: a second full attempt in a fresh process (fresh traps/state).
+    if "${BASH_SOURCE[0]}" _backup-once; then exit 0; fi
+    log "attempt 1 failed; retrying in ${RETRY_DELAY}s"
+    sleep "$RETRY_DELAY"
+    exec "${BASH_SOURCE[0]}" _backup-once ;;
+  hc-sweep)
+    cy "MATCH (n {group_id:'healthcheck'}) DETACH DELETE n;" >/dev/null
+    log "healthcheck namespace swept" ;;
+  daily-report)
+    # Same queries and table as scripts/daily-report.sh (claude-memory-store 5f20ab9).
+    tzlabel="$(date +%Z)"
+    cut="$(date -u -d 'today 00:00:00' +%Y-%m-%dT%H:%M:%SZ)"
+    today="$(date +%Y-%m-%d)"
+    scopes="$(cy "MATCH (n) WHERE n.group_id IS NOT NULL RETURN DISTINCT n.group_id ORDER BY n.group_id;")"
+    rows="$(cy "CALL () {
+   MATCH (n:Entity)   WHERE n.created_at >= datetime('$cut') RETURN n.group_id AS ns, 'entities' AS kind, count(*) AS c
+   UNION ALL
+   MATCH (n:Episodic) WHERE n.created_at >= datetime('$cut') RETURN n.group_id AS ns, 'episodes' AS kind, count(*) AS c
+   UNION ALL
+   MATCH ()-[r:RELATES_TO]->() WHERE r.created_at >= datetime('$cut') RETURN r.group_id AS ns, 'facts' AS kind, count(*) AS c
+ }
+ RETURN ns, kind, c ORDER BY ns, kind;")"
+    total="$(cy "MATCH (n) RETURN count(n);" | tail -1 | tr -dc '0-9')"
+    table="$(printf 'SCOPES\n%s\nROWS\n%s\n' "$scopes" "$rows" | awk '
+  /^SCOPES$/ { sect="s"; next }
+  /^ROWS$/   { sect="r"; next }
+  sect=="s" { gsub(/"/,""); ns=$1; if (ns!="" && ns!="n.group_id") seen[ns]=1; next }
+  sect=="r" {
+    if ($0 ~ /^ns, kind, c/) next
+    gsub(/"/,""); gsub(/,/," ")
+    ns=$1; kind=$2; c=$3+0; if (ns=="") next
+    seen[ns]=1; val[ns","kind]=c; tot[kind]+=c; grand+=c
+  }
+  END {
+    printf "%-12s %8s %8s %6s\n","scope","entities","episodes","facts"
+    n=asorti(seen, order)
+    for (i=1;i<=n;i++){ s=order[i]
+      printf "%-12s %8d %8d %6d\n", s, val[s",entities"]+0, val[s",episodes"]+0, val[s",facts"]+0 }
+    printf "%-12s %8d %8d %6d\n","TOTAL", tot["entities"]+0, tot["episodes"]+0, tot["facts"]+0
+    if (grand==0) print "(quiet day — no new records)"
+  }')"
+    msg="$(printf '📊 claude-memory-store — daily report %s\nNew records since 00:00 %s:\n\n%s\n\nGraph total: %s nodes.' \
+      "$today" "$tzlabel" "$table" "$total")"
+    printf '%s\n' "$msg"
+    as_owner notify-tomas-telegram devops --pre "$msg" >/dev/null || die "notify-tomas-telegram failed" ;;
+esac

@@ -1,0 +1,23 @@
+#!/bin/sh
+# docker-ps-dump — write `docker ps -a --format '{{json .}}'` to a world-readable file, atomically.
+# Why: Gate M takes tomas out of the docker group; the HP guardian (k3s lib/guardian/collect.py) still
+# needs the container list, and reads this file instead when it is <= 300 s old. Run as root by
+# ccsbx-docker-ps-dump.timer every 60 s (installed by units/hp-host/install).
+#
+# Usage: docker-ps-dump [--help]
+#   Output is byte-identical to the docker command (one JSON object per line). The file appears only
+#   through rename(2) of a finished temp file in the same directory, so a reader never sees half a file.
+#   If docker fails, the old file stays untouched (it goes stale; the guardian notices) and we exit non-zero.
+# Env (tests/overrides):
+#   CCSBX_DOCKER_PS_OUT   output file           (default /run/ccsbx-docker-ps.json)
+#   CCSBX_DOCKER_BIN      docker client to run  (default docker)
+set -eu
+case "${1:-}" in -h|--help) sed -n '2,/^set -eu/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0;; esac
+OUT="${CCSBX_DOCKER_PS_OUT:-/run/ccsbx-docker-ps.json}"
+DOCKER="${CCSBX_DOCKER_BIN:-docker}"
+tmp="$(mktemp "$(dirname "$OUT")/.ccsbx-docker-ps.XXXXXX")"
+trap 'rm -f "$tmp"' EXIT
+"$DOCKER" ps -a --format '{{json .}}' >"$tmp"
+chmod 0644 "$tmp"
+mv -f "$tmp" "$OUT"
+trap - EXIT

@@ -1,0 +1,14 @@
+# ccsbx-hp-notify@.service — page devops on Telegram when a ccsbx hp-host root job fails (OnFailure=).
+# Why: these jobs left tschedule, whose notify: on_error used to page; runs AS TOMAS (tomas's notifier, token
+# from tomas's tschedule env file read by the process itself — an EnvironmentFile= would be read by PID 1 as
+# root, following any symlink tomas puts there), never root.
+[Unit]
+Description=ccsbx: notify devops that %i failed
+
+[Service]
+Type=oneshot
+User=tomas
+Group=tomas
+ExecStart=/usr/local/libexec/ccsbx-hp-host/hp-notify %i
+NoNewPrivileges=yes
+TimeoutStartSec=30

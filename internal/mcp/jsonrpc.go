@@ -77,14 +77,14 @@ func objectKeys(b []byte, known ...string) (map[string]json.RawMessage, error) {
 		}
 		k := t.(string) // object keys are always strings
 		if want, ok := kf[foldKey(k)]; ok && want != k {
-			return nil, fmt.Errorf("key %q is not spelled %q", k, want)
+			return nil, fmt.Errorf("a key is not spelled %q", want) // never the key itself: it may be data
 		}
 		var v json.RawMessage
 		if err := dec.Decode(&v); err != nil {
 			return nil, err
 		}
 		if _, dup := out[k]; dup {
-			return nil, fmt.Errorf("duplicate key %q", k)
+			return nil, errors.New("duplicate key")
 		}
 		out[k] = v
 	}
@@ -128,7 +128,7 @@ func noDupKeys(b []byte) error {
 			}
 			k := foldKey(t.(string))
 			if top.keys[k] {
-				return fmt.Errorf("duplicate key %q", k)
+				return errors.New("duplicate key (Unicode case-folded)")
 			}
 			top.keys[k] = true
 			top.expKey = false

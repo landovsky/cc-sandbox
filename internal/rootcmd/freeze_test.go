@@ -147,3 +147,103 @@ func TestFreezeIsRefusedLikeTheOtherVerbs(t *testing.T) {
 		}
 	}
 }
+
+// context: the watchdog checks its nonce, then unpauses. Without one lock around both, hostd's next
+// freeze can land in between: its pause is undone by the old watchdog while hostd believes the fence is
+// frozen, and the next commit races a live fence (the lstat/open swap the freeze exists to stop).
+func TestANewFreezeCannotLandBetweenTheWatchdogsCheckAndItsUnpause(t *testing.T) {
+	f := newFx(t)
+	f.fb.running = map[int]bool{2: true}
+	f.call("freeze", "--", sid)
+	old := f.spawned[0][3]
+	var code int
+	var out string
+	f.fb.beforeThaw = func() { code, out = f.call("freeze", "--", sid) }
+	if c, o := f.call("thaw", "--if-nonce", old, "--after", "2m", "--", sid); c != 0 {
+		t.Fatalf("watchdog thaw: %d %q", c, o)
+	}
+	if code == 0 && strings.Contains(out, "frozen") && !f.fb.paused[2] {
+		t.Fatalf("a freeze reported %q but the old watchdog unpaused it: the next commit runs against a live fence", out)
+	}
+	if code == 0 {
+		t.Fatalf("a freeze that overlaps the watchdog's thaw must be refused as busy, got %q", out)
+	}
+	// and once the watchdog is done, the retry freezes for real
+	if c, o := f.call("freeze", "--", sid); c != 0 || !f.fb.paused[2] {
+		t.Fatalf("retry after the watchdog: %d %q", c, o)
+	}
+}
+
+// context: the watchdog fires while a plain thaw (or a freeze) holds the marker lock for longer than a
+// normal caller would wait. Its deadline has passed and nothing else thaws the fence, so it must keep
+// waiting rather than give up and leave the fence paused.
+func TestTheWatchdogOutwaitsABusyLock(t *testing.T) {
+	f := newFx(t)
+	f.fb.running = map[int]bool{2: true}
+	f.call("freeze", "--", sid)
+	nonce := f.spawned[0][3]
+	e := &env{cfg: f.cfg, d: f.d}
+	held, busy, err := e.flockIn(sid + ".marker.lock")
+	if err != nil || busy {
+		t.Fatalf("take the lock: %v %v", err, busy)
+	}
+	waits := 0
+	f.d.Sleep = func(d time.Duration) {
+		if d == markerLockWait {
+			if waits++; waits == 3*markerLockTries {
+				held.Close() // the other holder finishes, well after a plain caller's budget
+			}
+		}
+	}
+	if c, out := f.call("thaw", "--if-nonce", nonce, "--after", "1s", "--", sid); c != 0 || f.fb.paused[2] {
+		t.Fatalf("the watchdog gave up on a busy lock and left the fence paused: %d %q", c, out)
+	}
+	if waits < 3*markerLockTries {
+		t.Fatalf("waited %d times", waits)
+	}
+}
+
+// context: hostd freezes twice without a thaw in between, and the second watchdog fails to start. The
+// spawn already stopped the first freeze's watchdog, so the first pause has nothing left to thaw it.
+// No commit holds the commit lock, so unpausing is safe: the fence is thawed, never left frozen for good.
+func TestAFailedRearmThawsAnOrphanedPauseWhenNoCommitRuns(t *testing.T) {
+	f := newFx(t)
+	f.fb.running = map[int]bool{2: true}
+	f.call("freeze", "--", sid)
+	f.spawnErr = fmt.Errorf("systemd-run failed")
+	if c, _ := f.call("freeze", "--", sid); c == 0 {
+		t.Fatal("a freeze without a watchdog reported success")
+	}
+	if f.fb.paused[2] {
+		t.Fatal("the first freeze's pause was left with no watchdog: the fence stays frozen for good")
+	}
+	if n, _, _ := (&env{cfg: f.cfg, d: f.d}).readMarker(sid); n != "" {
+		t.Fatalf("a marker outlived the thaw: %q", n)
+	}
+}
+
+// context: the same, but a commit is running under the first freeze (it holds the commit lock). Thawing
+// would unpause the fence under that commit, so the pause stays and the first freeze's marker is put back:
+// the commit's own thaw, when it ends, finds and clears it.
+func TestAFailedRearmLeavesARunningCommitFrozen(t *testing.T) {
+	f := newFx(t)
+	f.fb.running = map[int]bool{2: true}
+	f.call("freeze", "--", sid)
+	e := &env{cfg: f.cfg, d: f.d}
+	first, _, _ := e.readMarker(sid)
+	lf, err := e.commitLock(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lf.Close()
+	f.spawnErr = fmt.Errorf("systemd-run failed")
+	if c, _ := f.call("freeze", "--", sid); c == 0 {
+		t.Fatal("a freeze without a watchdog reported success")
+	}
+	if !f.fb.paused[2] {
+		t.Fatal("the fence was unpaused under a running commit")
+	}
+	if n, _, _ := e.readMarker(sid); n != first {
+		t.Fatalf("the first freeze's marker was not restored: %q, want %q", n, first)
+	}
+}

@@ -37,7 +37,10 @@ was built, the decisions made while building it, and why.
 
 The full order is in the header of `internal/mcp/endpoint.go`. In short:
 
-1. Only `/mcp/<name>` with POST, GET or DELETE, and no query. `GET /health` answers `ok`.
+1. Only `/mcp/<name>` with POST, GET or DELETE, and no query. `GET /health` answers `ok`. A request
+   that carries an `Origin` header, or whose `Host` isn't loopback, is refused (E11). A POST must say
+   `Content-Type: application/json`, with no parameter other than `charset=utf-8`. Anything else
+   gets 415 (E10).
 2. **Who.** On the local listener (`--listen-local`, a loopback IP literal), every caller is the
    principal `hp-host` (D4). Its uid is read from `/proc/net/tcp` and logged; `--local-uids`
    narrows who may call.
@@ -110,12 +113,17 @@ POST /v1/report   (after the reply, fire and forget, 1 s)
 | E6 | The unfenced caller's uid is read from `/proc/net/tcp`, not trusted from a header | It is the only source of identity on loopback that the caller does not write. If it can't be read, the uid is `-1`. With `--local-uids` set, an unknown uid is refused |
 | E7 | The registry is one file per server, re-read per request, and refuses unknown fields | `add` works at once with no reload. A file that uses a later step's field (a key, `--run`) fails closed on a build that lacks it, instead of being served without it |
 | E8 | Reserved server names: `ccf` and the forwarder's deny segments (`admin`, `decide`, `keys`, …). No `_` | `ccf` is the in-image server. The forwarder never routes the deny segments. Claude Code names tools `mcp__<name>__<tool>` |
+| E10 | **Only UTF-8 JSON.** A POST's `Content-Type` must be `application/json`, optionally with `charset=utf-8`, and upstream always gets a fixed `application/json` | Review of ae3748d, MUST. body-parser (Express, the MCP SDK's own example setup) decodes `charset=utf-7`. In UTF-7, `+ACI-` is a `"`, so bytes the checker reads as `tools/list` an Express server reads as `tools/call`, with no decision and no log line |
+| E11 | Requests with an `Origin` header, or with a `Host` that isn't a loopback IP or `localhost`, are refused | Review, SHOULD. A browser page on hp (cross-site POST, DNS rebinding) would otherwise be a loopback caller with Tomas's uid. MCP clients that aren't browsers send no `Origin` |
+| E12 | Parse refusals log a fixed reason, never the parser's message | Parser errors can quote a key from `arguments`, and a key can be data, such as an email address used as a map key |
 | E9 | Ports: local 127.0.0.1:8094; fenced listener 8083 and owner (revoke) 127.0.0.1:8093 are reserved for step 7 | The doors use 8081/8091 (egress) and 8082/8092 (model) |
 
 ## Known limitations
 
 - `hp-host` is one principal (D4). Until Gate M, `tomas` can read any key file anyway.
 - Tool results are not scanned or redacted. They go to the agent as the server sent them.
+- Arguments that really do hold two keys differing only in case (`{"a":1,"A":2}`) are refused
+  (400). This fails closed, but it may break a tool that needs such keys.
 - `unknown` result: a JSON reply over 4 MiB, or an SSE stream that ends before the matching
   response.
 - No per-session cut of open SSE streams yet. That comes with the session pass in step 7.

@@ -173,9 +173,18 @@ func (h *HTTPDecider) Decide(ctx context.Context, r *DecideRequest) (Decision, e
 	if len(b) > maxAnswer {
 		return Decision{}, errors.New("policy server answer too large")
 	}
-	var d Decision
-	if err := json.Unmarshal(b, &d); err != nil {
+	// exact keys, as everywhere else: {"Decision":"allow"} is not an answer
+	top, err := objectKeys(b, "decision", "reason", "policy_id")
+	if err != nil {
 		return Decision{}, fmt.Errorf("policy server answer: %w", err)
+	}
+	var d Decision
+	for k, dst := range map[string]*string{"decision": &d.Decision, "reason": &d.Reason, "policy_id": &d.PolicyID} {
+		if raw, ok := top[k]; ok {
+			if err := json.Unmarshal(raw, dst); err != nil {
+				return Decision{}, fmt.Errorf("policy server answer: %s is not a string", k)
+			}
+		}
 	}
 	if d.Decision != "allow" && d.Decision != "deny" {
 		return Decision{}, fmt.Errorf("policy server answered decision %q", d.Decision)

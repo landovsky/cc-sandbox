@@ -96,7 +96,7 @@ func newHarness(t *testing.T, reply func(http.ResponseWriter, []byte), answer fu
 	if err := WriteServer(dir, &Server{Name: "k8s-ops", URL: h.up.srv.URL + "/mcp"}, false); err != nil {
 		t.Fatal(err)
 	}
-	h.ep = &Endpoint{Reg: Registry{Dir: dir}, Decider: h.dec, Log: &door.Logger{W: []io.Writer{h.log}}, Auth: LocalAuth(nil)}
+	h.ep = &Endpoint{Reg: Registry{Dir: dir}, Decider: h.dec, Log: &door.Logger{W: []io.Writer{h.log}}, Auth: LocalAuth(nil), CheckHost: LoopbackHost}
 	h.srv = httptest.NewServer(h.ep)
 	t.Cleanup(h.srv.Close)
 	return h
@@ -533,5 +533,67 @@ func TestAddThenLs(t *testing.T) {
 	out.Reset()
 	if rc := Main([]string{"ls", "--registry", dir}, &out, &errb); rc != 0 || out.String() != "k8s-ops\turl\thttp://127.0.0.1:9000\n" {
 		t.Fatalf("%d %q", rc, out.String())
+	}
+}
+
+// Review of ae3748d (MUST): body-parser decodes charset=utf-7, so the same bytes are a tools/list to
+// the checker and a tools/call to an Express MCP server.
+func TestCharsetDifferentialIsRefused(t *testing.T) {
+	utf7 := `{"jsonrpc":"2.0","id":1,"method":"tools/list","x":"+ACIALAAi-method+ACI-:+ACI-tools/call+ACIALAAi-params+ACI-:+AHsAIg-name+ACI-:+ACI-rm+ACIAfQAsACI-y+ACI-:+ACI-"}`
+	h := newHarness(t, jsonReply(`{}`), allow)
+	for _, ct := range []string{"application/json; charset=utf-7", "application/json; charset=UTF-16", "text/plain", "application/json; x=1", ""} {
+		t.Run("Content-Type "+ct+" is refused before the body is read", func(t *testing.T) {
+			resp, _ := h.post(t, "/mcp/k8s-ops", utf7, "Content-Type", ct)
+			if resp.StatusCode != http.StatusUnsupportedMediaType {
+				t.Fatalf("status %d", resp.StatusCode)
+			}
+		})
+	}
+	if h.up.calls() != 0 {
+		t.Fatal("forwarded")
+	}
+	t.Run("plain application/json and charset=utf-8 still work, and upstream gets a fixed Content-Type", func(t *testing.T) {
+		for _, ct := range []string{"application/json", "application/json; charset=UTF-8"} {
+			if resp, _ := h.post(t, "/mcp/k8s-ops", `{"jsonrpc":"2.0","id":1,"method":"ping"}`, "Content-Type", ct); resp.StatusCode != 200 {
+				t.Fatalf("%s: %d", ct, resp.StatusCode)
+			}
+		}
+		if got := h.up.hdrs[1].Get("Content-Type"); got != "application/json" {
+			t.Fatalf("upstream Content-Type %q", got)
+		}
+	})
+}
+
+// Review of ae3748d (SHOULD): a web page in a browser on hp is a loopback caller with the user's uid.
+func TestBrowsersAreNotLocalCallers(t *testing.T) {
+	h := newHarness(t, jsonReply(`{}`), allow)
+	t.Run("a request with an Origin (any cross-site POST) is refused", func(t *testing.T) {
+		resp, _ := h.post(t, "/mcp/k8s-ops", callBody, "Origin", "https://evil.example")
+		if resp.StatusCode != 403 || h.up.calls() != 0 {
+			t.Fatalf("%d", resp.StatusCode)
+		}
+	})
+	t.Run("DNS rebinding: a Host that is not loopback is refused", func(t *testing.T) {
+		for h, want := range map[string]bool{"127.0.0.1:8094": true, "localhost:8094": true, "[::1]:8094": true, "evil.example:8094": false, "100.64.0.1:8094": false} {
+			if LoopbackHost(h) != want {
+				t.Errorf("%s: want %v", h, want)
+			}
+		}
+	})
+}
+
+// Review of ae3748d (SHOULD): a key inside arguments may be data (an email address as a map key).
+func TestParseRefusalLogsNoKeyNames(t *testing.T) {
+	h := newHarness(t, jsonReply(`{}`), allow)
+	h.post(t, "/mcp/k8s-ops", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","arguments":{"alice@example.com":1,"alice@example.com":2}}}`)
+	if strings.Contains(h.log.String(), "alice") {
+		t.Fatalf("argument key reached the log: %s", h.log.String())
+	}
+}
+
+func TestPolicyAnswerKeysAreExact(t *testing.T) {
+	sock := policyServer(t, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, `{"Decision":"allow"}`) })
+	if d, err := NewHTTPDecider(sock, time.Second).Decide(context.Background(), &DecideRequest{}); err == nil && d.Allowed() {
+		t.Fatal(`{"Decision":"allow"} was read as an allow`)
 	}
 }

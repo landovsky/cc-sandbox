@@ -29,6 +29,7 @@ import (
 
 	"github.com/landovsky/cc-sandbox/internal/backend"
 	"github.com/landovsky/cc-sandbox/internal/cli"
+	"github.com/landovsky/cc-sandbox/internal/start"
 )
 
 // MaxFreeze is the longest a fence may stay frozen; --max may only lower it.
@@ -221,6 +222,7 @@ func (e *env) freezeCmd() *cli.Command {
 				return fail(stderr, "freeze", err)
 			}
 			nonce := hex.EncodeToString(nb)
+			oldNonce, oldGen, oldUntil := e.readMarker(sid) // an earlier freeze not thawed yet (see below)
 			// marker, then watchdog, then pause: a pause only ever happens with a watchdog already armed
 			// that will recognise it (if this process dies right after the pause, the fence still thaws)
 			if err := e.writeMarker(sid, nonce, rec.Gen, e.now().Add(max)); err != nil {
@@ -229,8 +231,7 @@ func (e *env) freezeCmd() *cli.Command {
 			argv := []string{self, "thaw", "--if-nonce", nonce, "--after", max.String(), "--", sid}
 			env := []string{"SUDO_UID=" + strconv.Itoa(w.uid)}
 			if err := e.d.Spawn("ccsbx-thaw-"+sid, argv, env); err != nil {
-				os.Remove(filepath.Join(e.freezeDir(), sid))
-				return fail(stderr, "freeze", fmt.Errorf("the thaw watchdog did not start (%v); nothing was frozen", err))
+				return fail(stderr, "freeze", e.unarmed(b, rec, sid, err, oldNonce, oldGen, oldUntil))
 			}
 			if err := b.Freeze(spec); err != nil {
 				b.Thaw(spec) // a half-done pause must not stick (the watchdog would undo it later anyway)
@@ -240,6 +241,44 @@ func (e *env) freezeCmd() *cli.Command {
 			return cli.ExitOK
 		},
 	}
+}
+
+// unarmed cleans up after a watchdog that did not start. The spawn has already stopped an earlier
+// freeze's watchdog, so a pause of that freeze has nothing left to thaw it. Re-arming would use the
+// same systemd-run that just failed, so instead: with no commit running (the commit lock is free),
+// unpausing is safe, and the fence is thawed and the marker cleared; with a commit running, unpausing
+// would race it, so the pause stays and the earlier marker is put back for the commit's own thaw.
+// Known limit of that branch: the earlier freeze has lost its watchdog, so --max no longer bounds it; if
+// the committer dies without thawing, the fence stays paused until a plain thaw (hostd's ThawLive at its
+// next start does one). Called with the marker lock held.
+func (e *env) unarmed(b Backend, rec *start.Record, sid string, spawnErr error, oldNonce string, oldGen int, oldUntil time.Time) error {
+	// the new nonce was never armed: put the earlier freeze's marker back (a plain thaw then also thaws
+	// its generation), or none
+	restore := func() {
+		if oldNonce == "" {
+			os.Remove(filepath.Join(e.freezeDir(), sid))
+		} else if werr := e.writeMarker(sid, oldNonce, oldGen, oldUntil); werr != nil {
+			e.logf("freeze %s: restoring the earlier marker: %v", sid, werr)
+		}
+	}
+	lf, err := e.commitLock(sid)
+	if err != nil {
+		restore()
+		return fmt.Errorf("the thaw watchdog did not start (%v); nothing new was frozen, and a commit in progress keeps its freeze until its own thaw", spawnErr)
+	}
+	defer lf.Close()
+	gens := []int{rec.Gen}
+	if oldGen != 0 && oldGen != rec.Gen {
+		gens = append(gens, oldGen)
+	}
+	for _, g := range gens {
+		if err := b.Thaw(backend.Spec{Sid: rec.Sid, Gen: g}); err != nil {
+			restore()
+			return fmt.Errorf("the thaw watchdog did not start (%v), and thawing an earlier freeze failed (run a plain thaw): %v", spawnErr, err)
+		}
+	}
+	os.Remove(filepath.Join(e.freezeDir(), sid))
+	return fmt.Errorf("the thaw watchdog did not start (%v); nothing was frozen", spawnErr)
 }
 
 func (e *env) thawCmd() *cli.Command {

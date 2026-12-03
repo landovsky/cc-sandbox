@@ -29,6 +29,7 @@ vet:
 
 test: vet
 	tests/no-conflict-markers-test.sh  # a committed merge marker fails the build
+	tests/no-tracked-binaries-test.sh  # a committed ELF/Mach-O binary fails the build
 	HOME=$$(mktemp -d) $(GO) test ./...
 	cd policy && HOME=$$(mktemp -d) $(GO) test ./...
 	cd dbops && GOMODCACHE=$$($(GO) env GOMODCACHE) HOME=$$(mktemp -d) $(GO) test ./...  # a pure-Go fake DB; postgres: make test-dbops-pg

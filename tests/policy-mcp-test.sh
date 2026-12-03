@@ -109,7 +109,7 @@ done
 nd="$(grep -c '"event":"decide"' "$aud")"
 na="$(grep '"event":"decide"' "$aud" | grep -c '"decision":"allow"')"
 [ "$nd" = 5 ] && [ "$na" = 1 ] && ok "audit has one decide line per call that reached it: 5 (1 allow, 4 deny)" || bad "decide lines in the audit" "decide=$nd allow=$na"
-grep -q '"key":"hp-host"' "$aud" && ! grep -q pharmacy "$aud" && ok "decide lines name the principal hp-host and no argument value" || bad "audit principal / no argument values" "$(grep decide "$aud" | head -2)"
+grep '"event":"decide"' "$aud" | grep -q '"key":"hp-host"' && ! grep -q pharmacy "$aud" && ok "decide lines name the principal hp-host and no argument value" || bad "audit principal / no argument values" "$(grep decide "$aud" | head -2)"
 grep -q '"event":"decision"' "$tmp/mcp.log" && ! grep -q pharmacy "$tmp/mcp.log" && ok "the endpoint logged its decision lines without argument values" || bad "endpoint log" "$(tail -3 "$tmp/mcp.log")"
 echo "1..$n"
 exit $fail

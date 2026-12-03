@@ -21,7 +21,7 @@ Written by cc-sandbox:#45xw on 2026-12-03 from main `a3f6961` (9b checked at `e2
 | Piece | State on 2026-12-03 evening | What it means for you |
 |---|---|---|
 | Gate M step 9b (#2dcd, root timers) | **merged** (`e241b5c`), just before this list | Phase 2 follows gate-m.md step 9b as it is on main. Check: `grep -n '^#* *9b' docs/gate-m.md` prints the heading. |
-| C25 run block (#2ttf) | **written** (Phase 8): installed mode, a real agent, no docker for you; never run yet | Phase 8 runs only if 55b2 is yes (F2 #6q45 is merged). A9 (manager reply) needs #22rq (F5: hostd on the hub). |
+| C25 run block (#2ttf) | **written** (Phase 8): installed mode, a real agent, no docker for you; never run yet | Phase 8 runs only if 55b2 is yes (F2 #6q45 is merged). A9 (manager reply) needs Phase 7f–7h (F5 #22rq, merged: hostd on the hub). |
 | Dotfiles `n1-c`, `n1-f`, `n1-g-cc` (#2xq4) | merged onto dotfiles main in branch `n1-deploy-5xs3` (`53dd26f`, pushed), **not** in dotfiles main | Phase 7: you fast-forward main to it and deploy, with the dev manager reading along. |
 | FD5 Ruby image (#5s5a), FD2 model door (#4fgv), FD3 | **merged** to local main | they get into the install by building from main. The new fence image exists only after you push (Phase 0). |
 | New image digests | **not built**: local main is 12 commits ahead of `origin/main` | They are the FILL-AFTER-PUSH slot in Phase 4. |

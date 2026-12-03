@@ -237,7 +237,7 @@ If your answer to ❓ cc-sandbox:55b2 is no, skip this step. Then a fenced sessi
 What this does: it promotes the new fence digest from *candidate* (which runs only under `e2e-*` profiles) to *production* (which also runs under `dev-default`). This takes the image gate H2 (invariant 26) one step: H2 asks for a green full suite on hp **and** future-two. future-two has no fence leg yet, so this pin uses `--hosts hp-ubuntu`, and `pins.toml` records that (`promoted = "hp-ubuntu"`).
 
 **Read this first: what the evidence is and what it is not.** There is no root-path run of the rule table yet. `ccsbx selftest --root` only sets a label (`evidence` is true only when you write `helper`). Every docker twin also forces `CCSBX_ROOT=direct` and runs `docker` itself (`tests/fence-test.sh:20`). So the evidence for this pin is two things together, and neither proves enough on its own:
-1. **The full rule table on the new digest, in direct mode** (`evidence=false`, written as `root=direct`; this run never claims `helper`). It shows that each rule's allow and block twin passes against this image.
+1. **The full rule table, with the image twins on the new digest, in direct mode** (`evidence=false`, written as `root=direct`; this run never claims `helper`). Only the twins in `tests/fence-test.sh`, `image-test.sh`, `build-ccf-test.sh`, `gc-test.sh` and `resume-test.sh` (28 lines of `tests/rules.toml`) run the image. The rest are Go tests of the code and never see it, and the `unit` run never touches it. One twin, the `image-claude-pin` block, builds its own image from `image/build.sh` with the network. Also: a twin that **skips** exits 0 and counts as a pass, and its skip text is not in the JSON. `build-ccf-test.sh` skips when the image is missing or has no python3, which is why 5g-1 checks both first. `hub-spoke-test.sh` and `xmachine-mac-test.sh` skip on hp by design.
 2. **The real root path on the same digest:** Gate M steps 12–14 re-run in 4d, plus 5f. They show that hostd → `ccsbx-root run` → fence + forwarder starts this image with the root checks on.
 
 `result.json` says `green` for hp only when (1) has `fail=0`, and (2) passed. **You** are the one who attests to that, not a tool. Its `pending` count goes into the commit message: pending twins are rules with no twin yet. The docker `doors` and `approvals` suites are all pending today.
@@ -248,17 +248,19 @@ What this does: it promotes the new fence digest from *candidate* (which runs on
   ```
   FENCE=<the new fence digest, 4a>
   docker pull "$FENCE"
-  CCSBX_TEST_IMAGE="$FENCE" dist/ccsbx selftest --backend docker --root direct --json > /tmp/st-docker.json; echo "exit=$?"
+  docker run --rm "$FENCE" python3 -c 'import json' && echo "image has python3"
+  CCSBX_BIN=$PWD/dist/ccsbx CCSBX_TEST_IMAGE="$FENCE" dist/ccsbx selftest --backend docker --root direct --json > /tmp/st-docker.json; echo "exit=$?"
   dist/ccsbx selftest --backend unit --root direct --json > /tmp/st-unit.json; echo "exit=$?"
   ```
 - **Otherwise (after Gate M): through `sudo`.** This runs the repo's test scripts as root, the same kind of risk as Gate M step 7. Run it only on the tree you reviewed in step 1, with no agents running:
   ```
-  sudo env PATH="$HOME/.local/go/bin:$PATH" GOTOOLCHAIN=local CCSBX_TEST_IMAGE="$FENCE" dist/ccsbx selftest --backend docker --root direct --json > /tmp/st-docker.json; echo "exit=$?"
+  sudo docker run --rm "$FENCE" python3 -c 'import json' && echo "image has python3"
+  sudo env PATH="$HOME/.local/go/bin:$PATH" GOTOOLCHAIN=local CCSBX_BIN=$PWD/dist/ccsbx CCSBX_TEST_IMAGE="$FENCE" dist/ccsbx selftest --backend docker --root direct --json > /tmp/st-docker.json; echo "exit=$?"
   dist/ccsbx selftest --backend unit --root direct --json > /tmp/st-unit.json; echo "exit=$?"
   ```
   (The unit backend needs no docker and runs as you.) Some twins check which uid did what. As root, such a twin can fail where it would pass as you. If a twin fails only in this mode, write it down and do not pin. Send its name to the manager.
 
-Expect both to end with `exit=0`. Then look at the counts:
+`CCSBX_BIN` is needed because the twins default to `bin/ccsbx`, which `make dist-linux` does not build. Without it they fail with `bin/ccsbx missing`, which says nothing about the image. Expect `image has python3`, then both runs end with `exit=0`. Then look at the counts:
 ```
 python3 -c 'import json,sys; [print(f, json.load(open(f))["counts"]) for f in sys.argv[1:]]' /tmp/st-docker.json /tmp/st-unit.json
 ```
@@ -272,13 +274,14 @@ Expect a version like `2.1.329`. If the output is something else, stop and send 
 
 **5g-3. Build `result.json` and promote:**
 ```
+dist/ccsbx pin-check --image "$FENCE" --profile e2e-default --root helper   # must print candidate: the ref is one of OUR repos (promote does not check that)
 printf '{"suite":"full","ref":"%s","hosts":{"hp-ubuntu":"green"}}\n' "$FENCE" > /tmp/pin-result.json
 dist/ccsbx pin-check --image "$FENCE" --profile dev-default --root helper; echo "exit=$?"
 dist/ccsbx pin-promote --ref "$FENCE" --cc "$CC" --result /tmp/pin-result.json --hosts hp-ubuntu
 dist/ccsbx pin-check --image "$FENCE" --profile dev-default --root helper; echo "exit=$?"
 git diff pins.toml
 ```
-Expect: the first `pin-check` prints `ccsbx pin-check: refused: ... a candidate digest (not in pins.toml): only e2e-* profiles may run it` and `exit=2`. `pin-promote` prints `pinned <ref> in pins.toml`. The second `pin-check` prints `production` and `exit=0`. The diff is one new block `[[pin]] ref = ... cc = ... promoted = "hp-ubuntu"`. If `pin-promote` says `already pinned` or `not green on`, read the message and stop.
+Expect: the e2e `pin-check` prints `candidate` (anything else: wrong ref, stop). The first dev-default `pin-check` prints `ccsbx pin-check: refused: ... a candidate digest (not in pins.toml): only e2e-* profiles may run it` and `exit=2`. `pin-promote` prints `pinned <ref> in pins.toml`. The second `pin-check` prints `production` and `exit=0`. The diff is a blank line and one new block `[[pin]] ref = ... cc = ... promoted = "hp-ubuntu"`. If `pin-promote` says `already pinned` or `not green on`, read the message and stop.
 
 **5g-4. Commit `pins.toml`.** It is a reviewed file. You are the reviewer here, and the counts go in the message:
 ```
@@ -286,7 +289,7 @@ git add pins.toml
 git commit -m "pins: promote $FENCE on hp-ubuntu only (❓ 55b2): rule table direct-mode docker+unit fail=0 (pending: <N docker>, <N unit>), root path 4d+5f passed; future-two not yet (H2 full gate open)"
 ```
 
-**5g-5. Re-install, so that root reads the new pins** (`/etc/ccsbx/pins.toml` is root's copy and is never read from the repo). This is the same command as in 5e, so the 5e rules apply: hostd restart, and the two door lines again:
+**5g-5. Re-install, so that root reads the new pins.** `/etc/ccsbx/pins.toml` is root's copy, and it is never read from the repo. `ccsbx-root` and hostd re-read it on every start. The command is the same as in 5e, so you add the two door lines again. The hostd restart isn't needed for the pin, but it does no harm.
 ```
 sudo units/install-linux.sh install --yes --image "$FENCE" --side-image "$SIDE" --revoke-doors http://127.0.0.1:8091,http://127.0.0.1:8092
 sudo systemctl restart ccsbx-hostd.service
@@ -306,9 +309,9 @@ ccsbx start --spec /tmp/real-hi.json --json; echo "exit=$?"
 SID=<the sid from the reply>
 sudo ccsbx-root attach "$SID"
 ```
-Expect: `1`, then a StartReply and `exit=0`. In the pane, Claude Code answers the brief "say hi" with a real reply, not `STUB-OK` and not an auth error. Then, from another window: `sudo tail -n 3 /var/log/ccsbx-model/model.log` shows a `done` line with this `sid`, a model, and token counts, and no text. Leave the pane (outer tmux prefix and `d`), then `ccsbx stop "$SID"`.
+Expect: `1`, then a StartReply and `exit=0`. In the pane, Claude Code answers the brief "say hi" with a real reply, not `STUB-OK` and not an auth error. Then, from another window: `sudo grep '"event":"done"' /var/log/ccsbx-model/model.log | tail -n 3` shows a line with this `sid`, a model, and token counts, and no text. Leave the pane (outer tmux prefix and `d`), then `ccsbx stop "$SID"`.
 
-If the start is refused: `image_not_pinned` or `pins:` means root does not have the pin (5g-5). `profile_not_approved` means the signer scope has no `dev-default:subscription` (5b). If the pane shows a model error: `sudo journalctl -u ccsbx-model -n 30 --no-pager`. A 403 means the billing claim is not `subscription`. A 503 means the credential is missing or dead (5d).
+If the start is refused: `image_not_pinned` or `pins:` means root does not have the pin (5g-5). Any other refusal: send it to the manager with `sudo journalctl -u ccsbx-hostd -n 50 --no-pager`. (If the signer scope lacked `dev-default:subscription` (5b), where that surfaces has not been traced. Check 5b's `pairs=` first.) If the pane shows a model error: `sudo journalctl -u ccsbx-model -n 30 --no-pager`. A 403 means the billing claim is not `subscription`. A 503 means the credential is missing or dead (5d).
 
 **Undo:** `git revert` the pins commit, then repeat 5g-5 (re-install, restart hostd, add the door lines again). The digest is then a candidate again, and `dev-default` starts are refused.
 

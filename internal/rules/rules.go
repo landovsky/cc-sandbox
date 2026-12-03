@@ -39,7 +39,15 @@ type Rule struct {
 	Invariants []int
 	Backends   []string
 	Where      string
+	// Image: the twins start the fence image (or build/scan it). These are the twins that need
+	// docker, so in helper mode they must go through ccsbx-root or say why they cannot, and
+	// `selftest --root helper` is evidence only when every one of them really did.
+	Image bool
 }
+
+// ImageScripts are the twin scripts that run the fence image. A rule whose twin calls one must say
+// image = true, so a new image twin cannot slip past the helper-mode evidence check unmarked.
+var ImageScripts = []string{"tests/fence-test.sh", "tests/image-test.sh", "tests/build-ccf-test.sh", "tests/gc-test.sh", "tests/resume-test.sh"}
 
 // Load reads and parses a rules file. It does not validate; call Validate.
 func Load(path string) ([]Rule, error) {
@@ -80,6 +88,12 @@ func Parse(src string) ([]Rule, error) {
 				r.Where, _ = v.(string)
 			case "backends":
 				r.Backends = strs(v)
+			case "image":
+				b, ok := v.(bool)
+				if !ok {
+					return nil, fmt.Errorf("rule #%d (%s): image must be true or false", i+1, r.ID)
+				}
+				r.Image = b
 			case "invariants":
 				arr, ok := v.([]any)
 				if !ok {
@@ -150,6 +164,12 @@ func Validate(rs []Rule) []string {
 		}
 		if len(r.Invariants) == 0 {
 			bad = append(bad, who+": no invariants (name the invariant the rule enforces)")
+		}
+		for _, sc := range ImageScripts {
+			if !r.Image && (strings.Contains(r.Allow, sc) || strings.Contains(r.Block, sc)) {
+				bad = append(bad, fmt.Sprintf("%s: a twin runs %s but the rule lacks image = true (helper-mode evidence would not count it)", who, sc))
+				break
+			}
 		}
 	}
 	return bad

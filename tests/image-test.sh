@@ -18,6 +18,8 @@ case "${1:-}" in -h|--help|"") sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 
 RULE=$1 TWIN=${2:-}
 IMG=${CCSBX_TEST_IMAGE:-ccsbx-fence:dev}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
+. "$HERE/tests/twin-lib.sh"
+twin_direct_only "a read-only scan of the pinned image (docker image inspect/history/save) and docker build/run of deliberately bad images derived from it"
 docker image inspect "$IMG" >/dev/null 2>&1 || { echo "FAIL: image $IMG not present (image/build.sh)"; exit 1; }
 fail() { echo "FAIL [$RULE/$TWIN]: $*"; exit 1; }
 ok()   { echo "ok   [$RULE/$TWIN]: $*"; }

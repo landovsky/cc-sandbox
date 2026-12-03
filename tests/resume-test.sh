@@ -10,6 +10,8 @@ set -u
 MODE=${1:-both}
 case "${1:-}" in -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; esac
 IMG=${CCSBX_TEST_IMAGE:-python:3.12-slim}; BIN=${CCSBX_BIN:-bin/ccsbx}
+. "$(dirname "$0")/twin-lib.sh"
+twin_direct_only "a probe command run inside the fence (ccsbx-root run only starts claude), to write steering files into g1's home and read them back in g2"
 export CCSBX_ROOT=direct   # these twins are DIRECT-mode checks: never let the mode resolve to helper (auto) on a machine that has ccsbx-root
 docker image inspect "$IMG" >/dev/null 2>&1 || { echo "FAIL: image $IMG not present locally (not pulling)"; exit 1; }
 mkdir -p /var/tmp/ccsbx-hello

@@ -13,6 +13,7 @@ import (
 	"github.com/landovsky/cc-sandbox/internal/cli"
 	"github.com/landovsky/cc-sandbox/internal/pins"
 	"github.com/landovsky/cc-sandbox/internal/profile"
+	"github.com/landovsky/cc-sandbox/internal/rules"
 )
 
 func pinCheckCmd() *cli.Command {
@@ -60,8 +61,12 @@ func pinPromoteCmd() *cli.Command {
 	return &cli.Command{
 		Name:    "pin-promote",
 		Summary: "pin a candidate digest as production, only after a green full suite on every required host (H2)",
-		Recipes: `  ccsbx pin-promote --ref ghcr.io/landovsky/ccsbx-fence@sha256:<64 hex> --cc 2.1.329 --result result.json
+		Recipes: `  ccsbx pin-promote --ref ghcr.io/landovsky/ccsbx-fence@sha256:<64 hex> --cc 2.1.329 --result result.json \
+      --selftest st-docker.json,st-unit.json
   result.json: {"suite":"full","ref":"<the same ref>","hosts":{"hp-ubuntu":"green","future-two":"green"}}
+  --selftest: the 'ccsbx selftest --json' reports the result rests on. Each must be green as
+  selftest defines it, recomputed here from its results: a sound table, no fail, and no SKIPPED
+  twin (a skip exits 0 but tested nothing). A report with evidence=false is accepted and said so.
   Add the Mac to --hosts only when it is in scope (plan Q12). A red or missing host refuses.`,
 		Setup: func(f *cli.Flags) {
 			f.String("ref", "", "digest reference to promote (required)")
@@ -69,12 +74,23 @@ func pinPromoteCmd() *cli.Command {
 			f.String("result", "", "suite result JSON file (required)")
 			f.String("hosts", "hp-ubuntu,future-two", "hosts that must be green, comma-separated")
 			f.String("pins", "pins.toml", "production pins file to append to")
+			f.String("selftest", "", "comma-separated 'ccsbx selftest --json' reports; each must be green (no fail, no skip) (required)")
 		},
 		Run: func(f *cli.Flags, _ []string, stdout, stderr io.Writer) int {
 			get := func(n string) string { return f.Lookup(n).Value.String() }
-			if get("ref") == "" || get("cc") == "" || get("result") == "" {
-				fmt.Fprintln(stderr, "ccsbx pin-promote: --ref, --cc and --result are required")
+			if get("ref") == "" || get("cc") == "" || get("result") == "" || get("selftest") == "" {
+				fmt.Fprintln(stderr, "ccsbx pin-promote: --ref, --cc, --result and --selftest are required")
 				return cli.ExitUsage
+			}
+			for _, sf := range strings.Split(get("selftest"), ",") {
+				note, err := selftestGreen(sf)
+				if err != nil {
+					fmt.Fprintln(stderr, "ccsbx pin-promote: refused:", err)
+					return cli.ExitRefused
+				}
+				if note != "" {
+					fmt.Fprintln(stderr, "ccsbx pin-promote: note:", note)
+				}
 			}
 			b, err := os.ReadFile(get("result"))
 			if err != nil {
@@ -94,4 +110,48 @@ func pinPromoteCmd() *cli.Command {
 			return cli.ExitOK
 		},
 	}
+}
+
+// selftestGreen reads one `ccsbx selftest --json` report and refuses it unless it is green. It does
+// not trust the report's own "green" field: it recomputes from the results (rules.Green), so a
+// report from before skips were counted, whose skips read as passes, cannot pass either: it has
+// no "green" field and is refused for that.
+func selftestGreen(path string) (note string, err error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	var rep struct {
+		Green    *bool          `json:"green"`
+		Evidence bool           `json:"evidence"`
+		Root     string         `json:"root"`
+		Problems []string       `json:"problems"`
+		Results  []rules.Result `json:"results"`
+	}
+	if err := json.Unmarshal(b, &rep); err != nil {
+		return "", fmt.Errorf("selftest report %s: %v", path, err)
+	}
+	if rep.Green == nil {
+		return "", fmt.Errorf("selftest report %s has no green field: it is from a ccsbx that counted skips as passes; re-run selftest", path)
+	}
+	if len(rep.Results) == 0 {
+		return "", fmt.Errorf("selftest report %s ran no twin", path)
+	}
+	if !rules.Green(rep.Problems, rep.Results) || !*rep.Green {
+		var bad []string
+		for _, r := range rep.Results {
+			if r.Status == rules.Fail || r.Status == rules.Skipped {
+				bad = append(bad, fmt.Sprintf("T:%s (%s) %s", r.ID, r.Twin, r.Status))
+			}
+		}
+		if len(bad) > 6 {
+			bad = append(bad[:6], fmt.Sprintf("+%d more", len(bad)-6))
+		}
+		bad = append(rep.Problems, bad...)
+		return "", fmt.Errorf("selftest report %s is not green: %s", path, strings.Join(bad, ", "))
+	}
+	if !rep.Evidence {
+		return fmt.Sprintf("%s is green but not evidence (root=%s): what you promote on is attested, not proven", path, rep.Root), nil
+	}
+	return "", nil
 }

@@ -8,8 +8,10 @@
 case "${1:-}" in -h|--help) sed -n 2,8p "$0" | sed 's/^# \{0,1\}//'; exit 0;; esac
 set -u
 mode=${1:-both}; here=$(cd "$(dirname "$0")/.." && pwd); BASE=${CCSBX_TEST_IMAGE:-ccsbx-fence:dev}
-docker image inspect "$BASE" >/dev/null 2>&1 || { echo "skip: image $BASE is not present"; exit 0; }
-docker run --rm "$BASE" python3 -c 'import json' >/dev/null 2>&1 || { echo "skip: $BASE has no python3 with json (rebuild it with image/build.sh)"; exit 0; }
+. "$here/tests/twin-lib.sh"
+twin_direct_only "docker build of a candidate client layer onto the fence image and docker run of the result"
+docker image inspect "$BASE" >/dev/null 2>&1 || twin_skip "image $BASE is not present"
+docker run --rm "$BASE" python3 -c 'import json' >/dev/null 2>&1 || twin_skip "$BASE has no python3 with json (rebuild it with image/build.sh)"
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT; fail=0; n=0
 mk() { # NAME [extra-file-content-cmd]: a good layer in $W/NAME; the caller edits it, then packs
   d=$W/$1; mkdir -p "$d"

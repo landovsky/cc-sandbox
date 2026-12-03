@@ -236,8 +236,8 @@ Your answer to ❓ cc-sandbox:55b2 was A: pin on hp only. Both gaps this leaves 
 
 What this does: it promotes the new fence digest from *candidate* (which runs only under `e2e-*` profiles) to *production* (which also runs under `dev-default`). This takes the image gate H2 (invariant 26) one step: H2 asks for a green full suite on hp **and** future-two. future-two has no fence leg yet, so this pin uses `--hosts hp-ubuntu`, and `pins.toml` records that (`promoted = "hp-ubuntu"`).
 
-**Read this first: what the evidence is and what it is not.** There is no root-path run of the rule table yet. `ccsbx selftest --root` only sets a label (`evidence` is true only when you write `helper`). Every docker twin also forces `CCSBX_ROOT=direct` and runs `docker` itself (`tests/fence-test.sh:20`). So the evidence for this pin is two things together, and neither proves enough on its own:
-1. **The full rule table, with the image twins on the new digest, in direct mode** (`evidence=false`, written as `root=direct`; this run never claims `helper`). Only the twins in `tests/fence-test.sh`, `image-test.sh`, `build-ccf-test.sh`, `gc-test.sh` and `resume-test.sh` (28 lines of `tests/rules.toml`) run the image. The rest are Go tests of the code and never see it, and the `unit` run never touches it. One twin, the `image-claude-pin` block, builds its own image from `image/build.sh` with the network. Also: a twin that **skips** exits 0 and counts as a pass, and its skip text is not in the JSON. `build-ccf-test.sh` skips when the image is missing or has no python3, which is why 5g-1 checks both first. `hub-spoke-test.sh` and `xmachine-mac-test.sh` skip on hp by design.
+**Read this first: what the evidence is and what it is not.** There is no root-path run of the rule table yet. `ccsbx selftest --root helper` is a real mode since #455y, but every image twin skips in it (no owner verb can drive the fence the way the twins need; see Known gaps), so it is never `evidence=true` today. In direct mode every image twin runs `docker` itself. So the evidence for this pin is two things together, and neither proves enough on its own:
+1. **The full rule table, with the image twins on the new digest, in direct mode** (`evidence=false`, written as `root=direct`; this run never claims `helper`). Only the twins in `tests/fence-test.sh`, `image-test.sh`, `build-ccf-test.sh`, `gc-test.sh` and `resume-test.sh` (28 lines of `tests/rules.toml`) run the image. The rest are Go tests of the code and never see it, and the `unit` run never touches it. One twin, the `image-claude-pin` block, builds its own image from `image/build.sh` with the network. A twin that **skips** exits 0. Since #455y it is reported as `skipped` with its reason (`skips` in the JSON), the report says `"green": false`, and `pin-promote` refuses it. `build-ccf-test.sh` skips when the image is missing or has no python3, which is why 5g-1 checks both first. `xmachine-mac-test.sh` skips on hp by design, so 5g-1 runs with `--where hp`, which leaves the Mac's rules out.
 2. **The real root path on the same digest:** Gate M steps 12–14 re-run in 4d, plus 5f. They show that hostd → `ccsbx-root run` → fence + forwarder starts this image with the root checks on.
 
 `result.json` says `green` for hp only when (1) has `fail=0`, and (2) passed. **You** are the one who attests to that, not a tool. Its `pending` count goes into the commit message: pending twins are rules with no twin yet. The docker `doors` and `approvals` suites are all pending today.
@@ -249,22 +249,22 @@ What this does: it promotes the new fence digest from *candidate* (which runs on
   FENCE=<the new fence digest, 4a>
   docker pull "$FENCE"
   docker run --rm "$FENCE" python3 -c 'import json' && echo "image has python3"
-  CCSBX_BIN=$PWD/dist/ccsbx CCSBX_TEST_IMAGE="$FENCE" dist/ccsbx selftest --backend docker --root direct --json > /tmp/st-docker.json; echo "exit=$?"
-  dist/ccsbx selftest --backend unit --root direct --json > /tmp/st-unit.json; echo "exit=$?"
+  CCSBX_BIN=$PWD/dist/ccsbx CCSBX_TEST_IMAGE="$FENCE" dist/ccsbx selftest --backend docker --where hp --root direct --json > /tmp/st-docker.json; echo "exit=$?"
+  dist/ccsbx selftest --backend unit --where hp --root direct --json > /tmp/st-unit.json; echo "exit=$?"
   ```
 - **Otherwise (after Gate M): through `sudo`.** This runs the repo's test scripts as root, the same kind of risk as Gate M step 7. Run it only on the tree you reviewed in step 1, with no agents running:
   ```
   sudo docker run --rm "$FENCE" python3 -c 'import json' && echo "image has python3"
-  sudo env PATH="$HOME/.local/go/bin:$PATH" GOTOOLCHAIN=local CCSBX_BIN=$PWD/dist/ccsbx CCSBX_TEST_IMAGE="$FENCE" dist/ccsbx selftest --backend docker --root direct --json > /tmp/st-docker.json; echo "exit=$?"
-  dist/ccsbx selftest --backend unit --root direct --json > /tmp/st-unit.json; echo "exit=$?"
+  sudo env PATH="$HOME/.local/go/bin:$PATH" GOTOOLCHAIN=local CCSBX_BIN=$PWD/dist/ccsbx CCSBX_TEST_IMAGE="$FENCE" dist/ccsbx selftest --backend docker --where hp --root direct --json > /tmp/st-docker.json; echo "exit=$?"
+  dist/ccsbx selftest --backend unit --where hp --root direct --json > /tmp/st-unit.json; echo "exit=$?"
   ```
-  (The unit backend needs no docker and runs as you.) Some twins check which uid did what. As root, such a twin can fail where it would pass as you. If a twin fails only in this mode, write it down and do not pin. Send its name to the manager.
+  (The unit backend runs as you. One unit twin, `T:hub-spoke` (`tests/hub-spoke-test.sh`), does use docker for a throwaway hub: as you after Gate M it **skips**, and since #455y a skip makes the report not green, so 5g-3 refuses it. If `skips` lists it, re-run the unit line under the same `sudo env ...` prefix as the docker line.) Some twins check which uid did what. As root, such a twin can fail where it would pass as you. If a twin fails only in this mode, write it down and do not pin. Send its name to the manager.
 
 `CCSBX_BIN` is needed because the twins default to `bin/ccsbx`, which `make dist-linux` does not build. Without it they fail with `bin/ccsbx missing`, which says nothing about the image. Expect `image has python3`, then both runs end with `exit=0`. Then look at the counts:
 ```
 python3 -c 'import json,sys; [print(f, json.load(open(f))["counts"]) for f in sys.argv[1:]]' /tmp/st-docker.json /tmp/st-unit.json
 ```
-Expect `fail` to be 0 or missing in both. Any `fail` > 0: **stop, do not pin**, and send the red twins' names to the manager (`python3 -c 'import json; [print(r["id"], r["twin"]) for r in json.load(open("/tmp/st-docker.json"))["results"] if r["status"]!="pass" and r["status"]!="pending"]'`; the status words are those of `internal/rules`).
+Expect `fail` and `skipped` to be 0 or missing in both, and `"green": true` (`python3 -c 'import json,sys; [print(f, json.load(open(f))["green"], json.load(open(f)).get("skips")) for f in sys.argv[1:]]' /tmp/st-docker.json /tmp/st-unit.json`). A skip exits 0 but tested nothing; `skips` names each one and why. Any `fail` > 0 or any skip: **stop, do not pin**, and send the red twins' names to the manager (`python3 -c 'import json; [print(r["id"], r["twin"]) for r in json.load(open("/tmp/st-docker.json"))["results"] if r["status"]!="pass" and r["status"]!="pending"]'`; the status words are those of `internal/rules`).
 
 **5g-2. The Claude Code version inside the image:**
 ```
@@ -277,11 +277,11 @@ Expect a version like `2.1.329`. If the output is something else, stop and send 
 dist/ccsbx pin-check --image "$FENCE" --profile e2e-default --root helper   # must print candidate: the ref is one of OUR repos (promote does not check that)
 printf '{"suite":"full","ref":"%s","hosts":{"hp-ubuntu":"green"}}\n' "$FENCE" > /tmp/pin-result.json
 dist/ccsbx pin-check --image "$FENCE" --profile dev-default --root helper; echo "exit=$?"
-dist/ccsbx pin-promote --ref "$FENCE" --cc "$CC" --result /tmp/pin-result.json --hosts hp-ubuntu
+dist/ccsbx pin-promote --ref "$FENCE" --cc "$CC" --result /tmp/pin-result.json --selftest /tmp/st-docker.json,/tmp/st-unit.json --hosts hp-ubuntu
 dist/ccsbx pin-check --image "$FENCE" --profile dev-default --root helper; echo "exit=$?"
 git diff pins.toml
 ```
-Expect: the e2e `pin-check` prints `candidate` (anything else: wrong ref, stop). The first dev-default `pin-check` prints `ccsbx pin-check: refused: ... a candidate digest (not in pins.toml): only e2e-* profiles may run it` and `exit=2`. `pin-promote` prints `pinned <ref> in pins.toml`. The second `pin-check` prints `production` and `exit=0`. The diff is a blank line and one new block `[[pin]] ref = ... cc = ... promoted = "hp-ubuntu"`. If `pin-promote` says `already pinned` or `not green on`, read the message and stop.
+Expect: the e2e `pin-check` prints `candidate` (anything else: wrong ref, stop). The first dev-default `pin-check` prints `ccsbx pin-check: refused: ... a candidate digest (not in pins.toml): only e2e-* profiles may run it` and `exit=2`. `pin-promote` prints `note: ... green but not evidence (root=direct)` twice (to stderr: this pin is attested, see 5g's first paragraph) and then `pinned <ref> in pins.toml`. It refuses (`is not green`) a report with a failed or skipped twin, and one from a ccsbx older than #455y (`no green field`). The second `pin-check` prints `production` and `exit=0`. The diff is a blank line and one new block `[[pin]] ref = ... cc = ... promoted = "hp-ubuntu"`. If `pin-promote` says `already pinned`, `not green on` or `is not green`, read the message and stop.
 
 **5g-4. Commit `pins.toml`.** It is a reviewed file. You are the reviewer here, and the counts go in the message:
 ```
@@ -330,6 +330,8 @@ bin/ccsbx-nightly-e2e --dry-run
 ```
 
 **My guess, from the code:** `ccsbx selftest` runs in `--root direct` by default, and direct mode calls `docker` as you. After Gate M you are not in the docker group, so the `fence@docker`, `doors` and `xmachine` legs will come out **broken** (red), and so will `make e2e` (the e2e scripts also run docker directly).
+
+*Optional, after Gate M (#455y):* `bin/ccsbx-nightly-selftest --set hp --root helper` (or `CCSBX_NIGHTLY_ROOT=helper` in the job's environment). The selftest legs then run in helper mode: you get no docker, and each image twin either goes through `sudo -n ccsbx-root` or skips, naming the owner verb it would need. Today no image twin has such a verb, so all 28 image lines skip: the table says `NOT GREEN: twins skipped` with `~` lines, exits 1, and `evidence` is false. That is visible, not broken. It is not a green night for C21 either. How C21 goes green after Gate M is a ❓ for Tomas (the missing verbs are listed in Known gaps).
 - If the hand run is **green** (or only `skip`): register (below).
 - If legs are **broken** with docker permission errors: **do not register.** A red table every night is noise, and C21's "three green nights" cannot start that way. Send the table to the manager. The fix is to run the nightlies in helper mode or as a docker-capable service user, which is work for C21, not for this sitting.
 
@@ -525,7 +527,7 @@ While it runs, the agent messages its manager `cc-sandbox:2f3e` ("C25 workday <s
 ## Known gaps (accepted by Tomas, ❓ 55b2 = A, 2026-12-04)
 
 - **H2 waiver: future-two is not in the pin.** H2 (invariant 26) asks for a green full suite on hp AND future-two before a digest is production. 5g pins with `--hosts hp-ubuntu` only, because future-two has no fence leg yet. `pins.toml` records it as `promoted = "hp-ubuntu"`. What closes it: a green fence@k8s run on future-two for the same digest. Until then a pod on future-two must not run this pin as if it had passed the full gate.
-- **No root-path run of the rule table.** `ccsbx selftest --root` is only a label (`cmd/ccsbx/selftest.go:70`). The docker twins force `CCSBX_ROOT=direct` and call docker themselves (`tests/fence-test.sh:20`). Only 28 of the 196 rule lines touch the image, and a skipping twin counts as a pass (`internal/rules/run.go:53`). So 5g's evidence is the direct-mode table plus the real root-path starts (4d, 5f), and Tomas attests to it. It is not `evidence=true`. What closes it: a helper-mode twin runner that drives the twins through hostd → `ccsbx-root`. That is new work, not planned yet.
+- **No root-path run of the rule table.** Since #455y, `ccsbx selftest --root helper` is a real mode: it is refused without an installed `ccsbx-root`, twins get `CCSBX_ROOT=helper` and no docker, and `evidence` is true only when every image twin (`image = true` in `tests/rules.toml`, 28 lines) reports that it ran through the helper. Skips are counted and named, and `pin-promote --selftest` refuses a run that has any. But no image twin can run through the helper yet: `ccsbx-root run` starts only claude, and no owner verb does what the twins need. So in helper mode they all skip, and 5g's evidence is still the direct-mode table plus the real root-path starts (4d, 5f), attested by Tomas. The verbs that are missing (none is built, by design: each would be a new root path, a ❓ for Tomas): (1) run a probe command in the fence (every `fence-test.sh` twin, `resume-test.sh`, `gc-test.sh`); (2) a read-only inspect of a live fence container's flags (`fence-flags`, `no-token-in-fence`); (3) a canary peer container on the fence's network (`no-internet`, `no-dns-exfil`); (4) a forwarder fed a test token beside the fence (`no-token-in-fence`); (5) SIGKILL a run so that it leaves its container behind (`orphan-reaped`); (6) a read-only scan of the pinned image, plus building bad images from it (all `image-test.sh` twins, `build-ccf-test.sh`).
 
 ## Undo, in one place
 

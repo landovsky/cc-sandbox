@@ -23,6 +23,7 @@ test: vet
 	HOME=$$(mktemp -d) $(GO) test ./...
 	tests/fence-cleanup-test.sh
 	tests/e2e-lib-test.sh
+	tests/install-linux-test.sh   # ~40 s, no root: catches unit/installer flags drifting from the binaries' --help
 
 build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o bin/ccsbx ./cmd/ccsbx

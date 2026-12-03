@@ -1,4 +1,4 @@
-# ccsbx-signer --help, from n1-b-signer 5e7d565 internal/signer/main.go Usage. Why: the unit and installer flags are checked against it.
+# ccsbx-signer --help, from cc-sandbox main (FD1 #2y2a, --allow-root) internal/signer/main.go Usage. Why: the unit and installer flags are checked against it. Regenerate: go run ./cmd/ccsbx-signer --help
 ccsbx-signer — the machine-key signer (U0b): sign(token_claims) and nothing else
 
 Usage:
@@ -24,7 +24,8 @@ Flags: (each also CCSBX_SIGNER_<NAME>, e.g. CCSBX_SIGNER_KEYS; a value that does
   --init              create machine.key if absent (0600), refuse a wrong owner, mode or symlink, print
                       "kid <kid>" and "public <base64>" and exit
   --write-scope       write the scope file for this key (atomic, 0600) and print its line; needs --owners,
-                      --machines and --pairs. Only this binary ever opens machine.key.
+                      --machines and --pairs (names: letters, digits . _ -). Only this binary ever opens
+                      machine.key. A destination outside KEYS must be given as --scope on the command line.
   --owners A,B        owners the key may sign for                                  (with --write-scope)
   --machines X,Y      machines the key may sign for                                (with --write-scope)
   --pairs P           exact profile→billing pairs: dev-default:api|stub,e2e-default:stub   (with --write-scope)
@@ -36,9 +37,17 @@ Flags: (each also CCSBX_SIGNER_<NAME>, e.g. CCSBX_SIGNER_KEYS; a value that does
   --max-ttl D         longest token lifetime, at most 12h                          (default 12h)
   --allow-user U      user name or numeric uid allowed to ask: the exact uid, not group membership (default ccsbx)
   --allow-group G     optional: the caller's primary gid must ALSO be this group (name or gid)  (default: not checked)
-  --keys-peer-user U  a second allowed caller (name or uid): the pod launcher, ccsbx-launch
-  --keys-peer-socket PATH   the second socket, for the pod launcher only (systemd: the second fd)
+  --keys-peer-user U  a second allowed caller (name or uid): the pod launcher, ccsbx-launch (never the signer's own user, which can read the machine key; refused). It may sign ONLY for
+                      --keys-peer-machines and only tokens with a cnf (a generation key it holds itself, so
+                      hostd never sees a pod session's token and key). Those machines are then closed to
+                      --allow-user. Off by default; needs --keys-peer-machines, and a uid other than --allow-user.
+  --keys-peer-socket PATH    the keys peer's OWN socket (mode 0660, created here; under systemd the second socket,
+                      LISTEN_FDS=2, with SocketGroup=ccsbx-launch): hostd's socket is group ccsbx and the launch
+                      user is not in it, so it needs a socket it can reach; each socket takes its own class only
   --keys-peer-machines M,N   the machines only the pod launcher may sign for, e.g. future-two
+  --allow-root        also let uid 0 ask, on hostd's socket: ccsbx-root minting the token of a docker session's
+                      forwarder (FD1). Only tokens with a cnf, hostd's machine rule, logged as peer "root". No new
+                      authority: root can read the machine key anyway. Off by default.
   --max-request N     largest request in bytes                                     (default 8192)
   --timeout D         per-connection read and write deadline                       (default 5s)
 

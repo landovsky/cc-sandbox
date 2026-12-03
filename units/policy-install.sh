@@ -66,6 +66,7 @@ else
 fi
 run install -o root -g root -m 0644 "$HERE/systemd/ccsbx-policy.service" /etc/systemd/system/ccsbx-policy.service
 run systemctl daemon-reload
-run systemctl enable --now ccsbx-policy.service
+run systemctl enable ccsbx-policy.service
+run systemctl restart ccsbx-policy.service   # a re-run (e.g. after the MCP endpoint exists) picks up the new env
 echo "# next (Owner: tomas): sudo -u ccsbx-policy /usr/local/bin/ccsbx-policy totp enroll --store /var/lib/ccsbx-policy | qrencode -t ansiutf8"
 echo "# next: ccsbx-hostd.service drop-in Environment=CCSBX_POLICY_SOCKET=/run/ccsbx-policy/policy.sock, then restart hostd"

@@ -75,12 +75,12 @@ agent ─► endpoint /mcp/k8s-ops ─decide─► policy server (Action mcp__k8
 | K4 | The token goes only to the API server: TLS verified against the CA file alone, no redirects followed, no proxy from the environment, never in a result, an error or the log | It is the only credential here. Twin `k8s-ops-token-only-to-the-api-server` |
 | K5 | The apps and CA files must be root's (or the server uid's) and not group/other-writable; a token file must be 0600 | Either file swapped sends the token elsewhere or widens what an app means |
 | K6 | `since` has one spelling per span (`^[1-9][0-9]{0,5}[smh]$`) and a ceiling | A policy condition on `context.args.since` can't be passed by writing `1h` as `60m0s` or `3600s0ms` |
-| K7 | A selector with `matchExpressions` is refused, not trimmed to its `matchLabels` | Trimmed, it would list and read pods that are not the deployment's |
+| K7 | A pod counts only if the deployment's selector matches it **and** its controller is a ReplicaSet named `<deployment>-<pod-template-hash>`; a selector with `matchExpressions` is refused, not trimmed | Labels alone also match a `kubectl run -l`, a debug copy or a Job that reuses them: their logs would reach the agent under a policy that judged only the app (review of #6f3x). Trimmed, a selector would match more pods than the deployment's |
 | K8 | The RBAC proposal is generated (`ccsbx k8s-ops rbac`), and a test checks the doc copy equals it | One source: an app added to the apps file and not to the RBAC (or the other way) fails `make test` |
 | K9 | The service account lives in its own namespace `ccsbx-mcp`, not in `cc-sandbox` | Anyone who may create pods in a namespace can mount any Secret there, and the fence launcher creates pods in `cc-sandbox` |
 | K10 | A long-lived token Secret (`kubernetes.io/service-account-token`), not a TokenRequest | The wrapper reads the key once at start and has no renewer. Rotation is §7 K6. A bound, expiring token is the upgrade when a renewer exists |
 | K11 | The log line per call (stderr, the wrapper's journal) has tool, result, ms and the app only when it is a configured name | Same rule as the endpoint: argument values never reach a log |
-| K12 | Stateless per call; calls run concurrently (`--max-in-flight` 4) | The wrapper shares one child among all callers (mcp-endpoint.md); a slow `logs` must not hold a `get_pods` |
+| K12 | Built on `internal/mcpserve` (the shared action + entity convention and standard `can`); stateless per call, calls run concurrently (mcpserve's fixed 32 at once), each bounded by `--call-timeout` | One shape for every server of ours (irreversible (c)). The wrapper shares one child among all callers (mcp-endpoint.md); a slow `logs` must not hold a `get_pods` |
 
 ## 4. RBAC the token gets (proposal for the k3s side)
 
@@ -153,8 +153,7 @@ name that host (k3s's does for its node IPs and names; if not, add `--tls-server
 ssh hp-ubuntu 'sudo install -d -o root -g root -m 0755 /etc/ccsbx/k8s-ops'
 kubectl -n ccsbx-mcp get secret ccsbx-k8s-ops-token -o jsonpath='{.data.ca\.crt}' | base64 -d | \
   ssh hp-ubuntu 'sudo install -o root -g root -m 0644 /dev/stdin /etc/ccsbx/k8s-ops/ca.crt'
-scp ~/git/cc-sandbox/etc/k8s-ops.apps.json hp-ubuntu:/tmp/k8s-ops.apps.json && \
-  ssh hp-ubuntu 'sudo install -o root -g root -m 0644 /tmp/k8s-ops.apps.json /etc/ccsbx/k8s-ops/apps.json && rm /tmp/k8s-ops.apps.json'
+ssh hp-ubuntu 'sudo install -o root -g root -m 0644 /dev/stdin /etc/ccsbx/k8s-ops/apps.json' < ~/git/cc-sandbox/etc/k8s-ops.apps.json
 ```
 
 **K4. Register and wrap** (on hp, `~/git/cc-sandbox` on main, after `make dist-linux` and the root install put the
@@ -203,7 +202,7 @@ reversible.
 **Known limitations:**
 
 - `pods` `list` and `pods/log` `get` cover **every pod in the app's namespace** (RBAC can't name pods that change on
-  every rollout). The server only reads its deployments' pods, but the token itself could read, say, the
+  every rollout). The server only reads its deployments' own pods (K7), but the token itself could read, say, the
   `postgres-prod` log in `c-hriste-prod`, or `product-search` and `fair-catalog` in `c-hriste`. A stolen token is
   that much, plus restarts of the eight deployments.
 - Log content goes to the agent as the app wrote it: secrets or personal data an app logs are not redacted

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -144,6 +145,12 @@ func run(cmd string, args []string, stdin io.Reader, stdout, stderr io.Writer, v
 	if *maxSince < time.Second || *maxLog < 1 || *maxPods < 1 || *callTO <= 0 || *apiTO <= 0 {
 		return die("limits must be positive")
 	}
+	if *maxLog > maxAPIBody {
+		return die("--max-log-bytes is at most %d (one API answer's limit)", maxAPIBody)
+	}
+	if badEnv != "" {
+		return die("%s does not parse", badEnv)
+	}
 	apps, err := LoadApps(*appsF)
 	if err != nil {
 		return die("%v", err)
@@ -243,9 +250,17 @@ func accessString(a Access) string {
 	return a.Verb + ":" + a.Namespace + "/" + r
 }
 
+// badEnv names the first CCSBX_K8S_OPS_* limit that did not parse: run refuses to start (exit 2)
+// rather than fall back to the default without a word.
+var badEnv string
+
 func durEnv(name string, def time.Duration) time.Duration {
 	if v := env(name, ""); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
+		d, err := time.ParseDuration(v)
+		if err != nil && badEnv == "" {
+			badEnv = "CCSBX_K8S_OPS_" + name
+		}
+		if err == nil {
 			return d
 		}
 	}
@@ -254,8 +269,11 @@ func durEnv(name string, def time.Duration) time.Duration {
 
 func intEnv(name string, def int) int {
 	if v := env(name, ""); v != "" {
-		var n int
-		if _, err := fmt.Sscan(v, &n); err == nil {
+		n, err := strconv.Atoi(v)
+		if err != nil && badEnv == "" {
+			badEnv = "CCSBX_K8S_OPS_" + name
+		}
+		if err == nil {
 			return n
 		}
 	}

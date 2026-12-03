@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/landovsky/cc-sandbox/internal/mcpserve"
 )
@@ -131,9 +132,15 @@ func (o *Ops) podsOf(ctx context.Context, a App) ([]podSet, bool, error) {
 		if err != nil {
 			return nil, false, err
 		}
-		ps, err := o.Kube.ListPods(ctx, a.Namespace, sel)
+		all, err := o.Kube.ListPods(ctx, a.Namespace, sel)
 		if err != nil {
 			return nil, false, fmt.Errorf("pods of %s/%s: %v", a.Namespace, dn, err)
+		}
+		var ps []Pod
+		for i := range all {
+			if all[i].ownedBy(dn) {
+				ps = append(ps, all[i])
+			}
 		}
 		sort.Slice(ps, func(i, j int) bool { return ps[i].Metadata.Name < ps[j].Metadata.Name })
 		if n+len(ps) > o.MaxPods {
@@ -251,7 +258,12 @@ func (o *Ops) logs(ctx context.Context, name, since string) (string, error) {
 					continue
 				}
 				if int64(len(lg)) > left {
-					lg = lg[:left]
+					n := int(left)
+					for n > 0 && !utf8.RuneStart(lg[n]) {
+						n--
+					}
+					lg = lg[:n]
+					left = int64(n) // what's cut is spent: the next container is not read
 				}
 				left -= int64(len(lg))
 				b.Write(lg)

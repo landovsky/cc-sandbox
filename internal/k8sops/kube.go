@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Kube talks to one API server.
@@ -148,6 +149,22 @@ func unwrapURL(err error) error {
 	return err
 }
 
+// ownedBy: the pod's controller is a ReplicaSet of deployment d (named d-<pod-template-hash>, the
+// way the deployment controller names them). A label match alone would also take a `kubectl run`
+// pod, a debug copy or a Job that reuses the labels.
+func (p *Pod) ownedBy(d string) bool {
+	h := p.Metadata.Labels["pod-template-hash"]
+	if h == "" {
+		return false
+	}
+	for _, o := range p.Metadata.OwnerReferences {
+		if o.Controller && o.Kind == "ReplicaSet" && o.Name == d+"-"+h {
+			return true
+		}
+	}
+	return false
+}
+
 // clean keeps an API string printable and short: it reaches the agent.
 func clean(s string, n int) string {
 	s = strings.Map(func(r rune) rune {
@@ -157,6 +174,9 @@ func clean(s string, n int) string {
 		return ' '
 	}, s)
 	if len(s) > n {
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n-- // don't cut a character in two
+		}
 		s = s[:n] + "…"
 	}
 	return s
@@ -203,8 +223,14 @@ func (k *Kube) RestartDeployment(ctx context.Context, ns, name string, at time.T
 // Pod is the part of a pod the tools read.
 type Pod struct {
 	Metadata struct {
-		Name              string `json:"name"`
-		CreationTimestamp string `json:"creationTimestamp"`
+		Name              string            `json:"name"`
+		CreationTimestamp string            `json:"creationTimestamp"`
+		Labels            map[string]string `json:"labels"`
+		OwnerReferences   []struct {
+			Kind       string `json:"kind"`
+			Name       string `json:"name"`
+			Controller bool   `json:"controller"`
+		} `json:"ownerReferences"`
 	} `json:"metadata"`
 	Spec struct {
 		NodeName   string `json:"nodeName"`

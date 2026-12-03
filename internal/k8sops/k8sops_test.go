@@ -146,8 +146,10 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		app := strings.TrimSuffix(strings.TrimPrefix(sel, "app="), ",tier=x")
 		var items []string
 		for i := 0; i < f.pods; i++ {
-			items = append(items, fmt.Sprintf(`{"metadata":{"name":"%s-%d"},"spec":{"nodeName":"n1","containers":[{"name":"main","image":"img:1"},{"name":"side","image":"img:2"}]},"status":{"phase":"Running","startTime":"2026-12-03T10:00:00Z","containerStatuses":[{"name":"main","ready":true,"restartCount":1},{"name":"side","ready":false,"restartCount":2}]}}`, app, i))
+			items = append(items, fmt.Sprintf(`{"metadata":{"name":"%s-%d","labels":{"pod-template-hash":"h1"},"ownerReferences":[{"kind":"ReplicaSet","name":"`+app+`-h1","controller":true}]},"spec":{"nodeName":"n1","containers":[{"name":"main","image":"img:1"},{"name":"side","image":"img:2"}]},"status":{"phase":"Running","startTime":"2026-12-03T10:00:00Z","containerStatuses":[{"name":"main","ready":true,"restartCount":1},{"name":"side","ready":false,"restartCount":2}]}}`, app, i))
 		}
+		// a pod with the deployment's labels that the deployment does not own (kubectl run, a debug copy)
+		items = append(items, fmt.Sprintf(`{"metadata":{"name":"stray-%s","labels":{"pod-template-hash":"h1"},"ownerReferences":[{"kind":"Job","name":"x","controller":true}]},"spec":{"containers":[{"name":"main","image":"evil"}]},"status":{"phase":"Running"}}`, app))
 		fmt.Fprintf(w, `{"items":[%s]}`, strings.Join(items, ","))
 	case logRe.MatchString(r.URL.Path) && r.Method == "GET":
 		m := logRe.FindStringSubmatch(r.URL.Path)
@@ -761,5 +763,34 @@ func TestCheckNamesWhatRBACRefuses(t *testing.T) {
 	}
 	if strings.Contains(o.String()+e.String(), token) {
 		t.Fatal("check printed the token")
+	}
+}
+
+// A pod with the deployment's labels that the deployment does not own (a `kubectl run -l`, a debug
+// copy, a Job reusing the labels) is neither listed nor read: the policy judged the app, not whatever
+// shares its labels.
+func TestOnlyTheDeploymentsOwnPodsAreListedOrRead(t *testing.T) {
+	f := newFakeAPI(t)
+	o := f.ops(t)
+	pods := okText(t, one(t, o, ToolPods, `{"app":"pharmacy"}`))
+	logs := okText(t, one(t, o, ToolLogs, `{"app":"pharmacy"}`))
+	if strings.Contains(pods, "stray-") || strings.Contains(logs, "stray-") || !strings.Contains(pods, "pharmacy-web-0") {
+		t.Fatalf("a pod the deployment does not own was used:\n%s\n%s", pods, logs)
+	}
+	for _, r := range f.requests() {
+		if strings.Contains(r.Path, "stray-") {
+			t.Fatalf("read a stray pod: %s", r.Path)
+		}
+	}
+}
+
+// A limit in the environment that doesn't parse stops the start, instead of quietly becoming the default.
+func TestAnUnparsableLimitStopsTheStart(t *testing.T) {
+	t.Setenv("CCSBX_K8S_OPS_MAX_SINCE", "2d")
+	badEnv = ""
+	defer func() { badEnv = "" }()
+	var o, e bytes.Buffer
+	if rc := Main([]string{"serve", "--api-server", "https://x"}, strings.NewReader(""), &o, &e, "t"); rc != 2 || !strings.Contains(e.String(), "CCSBX_K8S_OPS_MAX_SINCE") {
+		t.Fatalf("rc %d: %s", rc, e.String())
 	}
 }

@@ -8,9 +8,11 @@ package model
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -607,5 +609,89 @@ func TestShapeSaysWhatKindOfCredentialWithoutRevealingIt(t *testing.T) {
 	s := fakeSecret("sk-ant-oat01-", 95, 1)
 	if got := Shape(s); got != "sk-ant-… len 108" {
 		t.Fatalf("%q", got)
+	}
+}
+
+// Review round (FD2): text that leaves outside the scanned JSON string values.
+func TestNothingLeavesUnscanned(t *testing.T) {
+	r := newRig(t)
+	tok := r.mint("tomas/hp-ubuntu/sR/g1", "subscription")
+	pat := fakeSecret("ghp_", 36, 21)
+	t.Run("a header the fence made up never reaches upstream, so it can't carry text past the scanner", func(t *testing.T) {
+		code, _ := r.callBody(tok, "POST", "/v1/messages", []byte(ccBody), map[string]string{"X-Note": "key " + pat, "Idempotency-Key": "k1"})
+		if code != 200 {
+			t.Fatal(code)
+		}
+		h := r.last().Header
+		if h.Get("X-Note") != "" || h.Get("Idempotency-Key") != "" || strings.Contains(fmt.Sprint(h), pat) {
+			t.Fatalf("header forwarded: %v", h)
+		}
+	})
+	t.Run("a secret in a header the door does forward refuses the call", func(t *testing.T) {
+		before := r.nCalls()
+		if code, _ := r.callBody(tok, "POST", "/v1/messages", []byte(ccBody), map[string]string{"Anthropic-Beta": "x," + pat}); code != 400 || r.nCalls() != before {
+			t.Fatalf("got %d", code)
+		}
+	})
+	t.Run("a secret-shaped query value refuses the call", func(t *testing.T) {
+		before := r.nCalls()
+		if code, _ := r.callBody(tok, "GET", "/v1/models?after_id=AKIA"+base32ish(16, 9), nil, nil); code != 400 || r.nCalls() != before {
+			t.Fatalf("got %d", code)
+		}
+	})
+	t.Run("'..' is not a model id", func(t *testing.T) {
+		if code, _ := r.callBody(tok, "GET", "/v1/models/..", nil, nil); code != 404 {
+			t.Fatalf("got %d", code)
+		}
+	})
+	t.Run("a plain-text document source is scanned; only base64 data is skipped", func(t *testing.T) {
+		body := `{"model":"m","max_tokens":1,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"see ` + pat + `"}}]}]}`
+		if code, _ := r.callBody(tok, "POST", "/v1/messages", []byte(body), nil); code != 200 || bytes.Contains(r.last().Body, []byte(pat)) {
+			t.Fatalf("got %d, secret upstream: %v", code, bytes.Contains(r.last().Body, []byte(pat)))
+		}
+	})
+	t.Run("a client-chosen tool_use id is scanned like any text", func(t *testing.T) {
+		body := `{"model":"m","max_tokens":1,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"` + pat + `","name":"Bash","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"` + pat + `","content":"x"}]}]}`
+		r.callBody(tok, "POST", "/v1/messages", []byte(body), nil)
+		if bytes.Contains(r.last().Body, []byte(pat)) {
+			t.Fatal("secret id upstream")
+		}
+	})
+	t.Run("a secret-shaped object key can't be redacted in place, so the call is refused", func(t *testing.T) {
+		before := r.nCalls()
+		body := `{"model":"m","max_tokens":1,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"` + pat + `":1}}]}]}`
+		if code, _ := r.callBody(tok, "POST", "/v1/messages", []byte(body), nil); code != 400 || r.nCalls() != before {
+			t.Fatalf("got %d", code)
+		}
+	})
+}
+
+// Review round (FD2): a restart during a long stream must still log the call's end with its tokens.
+func TestShutdownWritesTheDoneLineOfAStreamItCuts(t *testing.T) {
+	r := newRig(t)
+	r.srv.Close()
+	r.answer = func(w http.ResponseWriter, q *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":77,\"output_tokens\":1}}}\n\n")
+		w.(http.Flusher).Flush()
+		<-q.Context().Done()
+	}
+	base, cutAll := context.WithCancel(context.Background())
+	srv := httptest.NewUnstartedServer(r.door)
+	srv.Config.BaseContext = func(net.Listener) context.Context { return base }
+	srv.Start()
+	defer srv.Close()
+	r.srv = srv
+	resp := r.call(r.mint("tomas/hp-ubuntu/sS/g1", "subscription"), "POST", "/v1/messages", []byte(ccBody), nil)
+	defer resp.Body.Close()
+	bufio.NewReader(resp.Body).ReadString('\n')
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := r.door.Drain(ctx, cutAll); err != nil {
+		t.Fatal("drain did not finish:", err)
+	}
+	d := r.waitRecord("done", "cut-shutdown")
+	if d.In == nil || *d.In != 77 {
+		t.Fatalf("%+v", d)
 	}
 }

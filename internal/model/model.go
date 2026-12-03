@@ -77,6 +77,8 @@ type Door struct {
 	Now         func() time.Time
 
 	inflight atomic.Int64
+	calls    sync.WaitGroup // every call in ServeHTTP; Drain waits for their "done" lines
+	closing  atomic.Bool    // set by Drain: a call cut now is "cut-shutdown"
 	mu       sync.Mutex
 	dead     map[string][32]byte // billing -> hash of the credential upstream refused
 }
@@ -130,7 +132,7 @@ func trunc(s string, n int) string {
 	return s
 }
 
-var modelID = regexp.MustCompile(`^[A-Za-z0-9._:@-]{1,128}$`)
+var modelID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$`) // no leading dot: "/v1/models/.." is not a model
 
 // route says whether method+path is one the door forwards.
 func route(method, path string) bool {
@@ -140,7 +142,8 @@ func route(method, path string) bool {
 	case method == http.MethodGet && path == "/v1/models":
 		return true
 	case method == http.MethodGet && strings.HasPrefix(path, "/v1/models/"):
-		return modelID.MatchString(strings.TrimPrefix(path, "/v1/models/"))
+		id := strings.TrimPrefix(path, "/v1/models/")
+		return modelID.MatchString(id) && !strings.Contains(id, "..")
 	}
 	return false
 }
@@ -166,17 +169,14 @@ func cleanQuery(raw string) (string, bool) {
 	return q.Encode(), true
 }
 
-// dropIn are request headers never forwarded: credentials of any kind, the door's own headers,
-// identity/forwarding hints and hop-by-hop headers. Lower case.
-func dropIn(k string) bool {
-	switch k {
-	case "authorization", "x-api-key", "proxy-authorization", "cookie", "forwarded", "x-real-ip", "host",
-		"connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade", "content-length",
-		"accept-encoding", "proxy-connection", "via":
-		return true
-	}
-	return strings.HasPrefix(k, "x-ccsbx-") || strings.HasPrefix(k, "x-forwarded-") || strings.HasPrefix(k, "tailscale-")
-}
+// passIn are the only request headers forwarded (lower case). Everything else is dropped: the fence's
+// credentials, the door's own headers, forwarding hints, idempotency keys (they would let Go's
+// transport resend a POST) and any header the fence made up to carry text past the body scanner.
+// What passes is length-capped and scanned too (forwardHeaders).
+var passIn = map[string]bool{"anthropic-version": true, "anthropic-beta": true, "content-type": true, "accept": true, "user-agent": true}
+
+// maxHeaderValue caps a forwarded header value: real ones (a long anthropic-beta list) are < 1 KB.
+const maxHeaderValue = 2048
 
 // dropOut are response headers never passed back.
 func dropOut(k string) bool {
@@ -309,11 +309,29 @@ func writeErr(w http.ResponseWriter, code int, typ, msg string) {
 	w.Write(append(b, '\n'))
 }
 
+// Drain is the second half of a shutdown: after http.Server.Shutdown gave calls in flight their grace
+// time, cancel (the server's BaseContext cancel) cuts the ones still streaming, and Drain waits until
+// each has written its "done" line, so a restart doesn't leave "start" lines with no token count.
+func (d *Door) Drain(ctx context.Context, cancel context.CancelFunc) error {
+	d.closing.Store(true)
+	cancel()
+	ok := make(chan struct{})
+	go func() { d.calls.Wait(); close(ok) }()
+	select {
+	case <-ok:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && r.URL.Path == "/health" {
 		io.WriteString(w, "ok\n")
 		return
 	}
+	d.calls.Add(1)
+	defer d.calls.Done()
 	start := d.now()
 	rec := Record{Door: "model", Method: trunc(r.Method, 16), Path: trunc(r.URL.Path, 128)}
 	ts := func() string { return d.now().UTC().Format(time.RFC3339Nano) }
@@ -353,6 +371,24 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse(http.StatusBadRequest, "refused-query", "query has unknown keys or long values", "invalid_request_error", "query refused by the model door")
 		return
 	}
+	// Everything that leaves outside the JSON body: the allowlisted headers, the query values and a
+	// model id in the path. They can't be redacted in place without breaking the call, so a
+	// secret-shaped value in any of them refuses the call (fail closed).
+	hdr, why := d.forwardHeaders(r.Header)
+	for _, v := range []string{r.URL.RawQuery, r.URL.Path} {
+		if why == "" {
+			if u, err := url.QueryUnescape(v); err == nil {
+				v = u
+			}
+			if _, ids := d.Redact.Text(v); len(ids) > 0 {
+				why = "a secret-shaped value (" + ids[0] + ") in the path or query"
+			}
+		}
+	}
+	if why != "" {
+		refuse(http.StatusBadRequest, "refused-unscannable", why, "invalid_request_error", "the model door refused a header, path or query value")
+		return
+	}
 
 	// 3. Which credential: the signed billing claim decides, nothing in the request does.
 	path, ok := d.Creds[c.Billing]
@@ -378,7 +414,7 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		out, hits, err := d.Redact.Body(body)
 		if err != nil {
-			refuse(http.StatusBadRequest, "refused-body", "body is not JSON: "+err.Error(), "invalid_request_error", "body must be JSON")
+			refuse(http.StatusBadRequest, "refused-body", "body refused: "+err.Error(), "invalid_request_error", "body must be JSON with no secret-shaped object keys")
 			return
 		}
 		body = out
@@ -438,11 +474,8 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "api_error", "the model door could not build the call")
 		return
 	}
-	for k, vs := range r.Header {
-		if lk := strings.ToLower(k); !dropIn(lk) {
-			out.Header[k] = append([]string(nil), vs...)
-		}
-	}
+	out.Header = hdr
+	out.GetBody = nil // the door never resends: no transparent retry on GOAWAY/REFUSED_STREAM either
 	if r.Method == http.MethodGet {
 		out.Body, out.ContentLength = http.NoBody, 0
 	}
@@ -454,7 +487,9 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	resp, err := d.transport().RoundTrip(out)
 	if err != nil {
 		why := "upstream-fail"
-		if r.Context().Err() != nil {
+		if d.closing.Load() {
+			why = "cut-shutdown"
+		} else if r.Context().Err() != nil {
 			why = "cut-client-gone"
 		}
 		rec.Why = trunc(strings.ReplaceAll(err.Error(), cred, "[credential]"), 200)
@@ -516,7 +551,9 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if rerr != nil {
 			result = "cut-upstream"
-			if v, ok := cutWhy.Load().(string); ok {
+			if d.closing.Load() {
+				result = "cut-shutdown"
+			} else if v, ok := cutWhy.Load().(string); ok {
 				result = v
 			} else if r.Context().Err() != nil {
 				result = "cut-client-gone"
@@ -539,6 +576,27 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Why: "upstream answered 401 (" + trunc(u.errType, 64) + ": " + trunc(strings.ReplaceAll(u.errMsg, cred, "[credential]"), 160) +
 				"); the door refuses this billing until the credential file changes", SID: rec.SID, Gen: rec.Gen, RequestID: rec.RequestID, TS: ts()})
 	}
+}
+
+// forwardHeaders keeps only passIn headers, each value capped and scanned. A non-empty reason means
+// the call must be refused.
+func (d *Door) forwardHeaders(in http.Header) (http.Header, string) {
+	out := http.Header{}
+	for k, vs := range in {
+		if !passIn[strings.ToLower(k)] {
+			continue
+		}
+		for _, v := range vs {
+			if len(v) > maxHeaderValue {
+				return nil, "header " + k + " longer than " + fmt.Sprint(maxHeaderValue)
+			}
+			if _, ids := d.Redact.Text(v); len(ids) > 0 {
+				return nil, "a secret-shaped value (" + ids[0] + ") in header " + k
+			}
+			out.Add(k, v)
+		}
+	}
+	return out, ""
 }
 
 func contains(l []string, s string) bool {

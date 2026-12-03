@@ -167,7 +167,8 @@ flowchart LR
   upstream 401 marks it dead until the file changes. Bodies pass unchanged except redactions; one
   log line before the call (or 503) and one after, with tokens and no text.
 - **Unknowns.** Redaction is rules only (no known-values index at the door): a secret with no known
-  shape passes. Whether `claude-haiku-5-5` (the `--probe` default) is on the subscription.
+  shape passes, and base64 image/PDF data is not scanned. Headers are an allowlist of five; a
+  secret-shaped header/query/path value or JSON key refuses the call. Whether `claude-haiku-5-5` (the `--probe` default) is on the subscription.
 - **Decisions.** None open. **2bv6** (doors on hp, own uid) and U4s are applied.
 
 ### 2.7 The egress door

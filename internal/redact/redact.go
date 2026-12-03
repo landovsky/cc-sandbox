@@ -19,10 +19,13 @@
 // owner secrets. So this is rules only (layer 2): shapes, not values. A secret with no recognisable
 // shape passes. Known limitation, recorded in the door's --help.
 //
-// Body rules (the same choices cc-secret-proxy's proxy makes, for the same reasons):
-//   - Only JSON string leaves are scanned, and only leaves of 8+ bytes.
-//   - Structural fields (type, id, role, model, ...) outside tool input are not scanned.
-//   - Image/document base64 ("data" under source/content) is not scanned.
+// Body rules (stricter than cc-secret-proxy's proxy: the door is the last stop before the provider):
+//   - Every JSON string value of 8+ bytes is scanned, ids and the model name included (a client
+//     chooses those too). Object KEYS are scanned as well; a secret-shaped key can't be replaced in
+//     place, so Body returns ErrSecretInKey and the door refuses the call.
+//   - Only "data" next to "type":"base64" (image/PDF bytes) is skipped. Known limitation: a secret
+//     encoded inside base64 image/PDF data is not found. A "data" with any other type (a plain
+//     text document source) is scanned like any text.
 //   - thinking and signature leaves are scanned but NEVER altered: upstream verifies their
 //     signature, so changing them turns the whole call into a 400. They are reported as hits with
 //     Altered=false so the log says a secret went out there.
@@ -35,6 +38,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"strconv"
 	"strings"
 
 	"github.com/landovsky/cc-sandbox/internal/redact/jsonspan"
@@ -114,9 +120,39 @@ func (s *Scanner) Text(text string) (string, []string) {
 	return b.String(), ids
 }
 
-// Body redacts a JSON request body. An error means the body is not valid JSON: the caller must not
-// forward it (fail closed: what can't be scanned doesn't leave).
+// ErrSecretInKey: a JSON object key looks like a secret. Keys can't be redacted in place, so the
+// caller refuses the call.
+var ErrSecretInKey = errors.New("a secret-shaped JSON object key")
+
+// pathKey names a leaf's parent object, for matching a "data" leaf to its sibling "type".
+func pathKey(p []jsonspan.PathElem) string {
+	var b strings.Builder
+	for _, e := range p {
+		if e.IsIndex {
+			b.WriteString("[" + strconv.Itoa(e.Index) + "]")
+		} else {
+			b.WriteString("." + strconv.Quote(e.Key))
+		}
+	}
+	return b.String()
+}
+
+// Body redacts a JSON request body. An error means the body must not be forwarded: it is not valid
+// JSON (what can't be scanned doesn't leave), or ErrSecretInKey.
 func (s *Scanner) Body(body []byte) ([]byte, []Hit, error) {
+	// Pass 1: which objects are base64 sources (their "data" is binary, not text).
+	b64 := map[string]bool{}
+	if _, err := jsonspan.WalkTop(body, func(l *jsonspan.Leaf) error {
+		if l.Key() == "type" && l.Value == "base64" {
+			b64[pathKey(l.Path[:len(l.Path)-1])] = true
+		}
+		return nil
+	}); err != nil {
+		return nil, nil, err
+	}
+	if err := s.keys(body); err != nil {
+		return nil, nil, err
+	}
 	var edits []jsonspan.Edit
 	var hits []Hit
 	_, err := jsonspan.WalkTop(body, func(l *jsonspan.Leaf) error {
@@ -129,9 +165,7 @@ func (s *Scanner) Body(body []byte) ([]byte, []Hit, error) {
 			signed = true
 		case key == "thinking" && len(l.Path) >= 2:
 			signed = true
-		case key == "data" && (l.ParentKey() == "source" || l.ParentKey() == "content"):
-			return nil
-		case structural(l.Path):
+		case key == "data" && b64[pathKey(l.Path[:len(l.Path)-1])]:
 			return nil
 		}
 		nv, ids := s.Text(l.Value)
@@ -153,20 +187,34 @@ func (s *Scanner) Body(body []byte) ([]byte, []Hit, error) {
 	return out, hits, err
 }
 
-// structural reports fields that are never user content: block types, ids, roles and the model
-// name, outside any tool input (copied from cc-secret-proxy's proxy).
-func structural(p []jsonspan.PathElem) bool {
-	if len(p) == 0 || p[len(p)-1].IsIndex {
-		return false
+// keys scans every object key (the leaf walk sees values only).
+func (s *Scanner) keys(body []byte) error {
+	var v any
+	if err := json.Unmarshal(body, &v); err != nil {
+		return err
 	}
-	for _, e := range p {
-		if !e.IsIndex && (e.Key == "input" || e.Key == "metadata") {
-			return false
+	var walk func(any) error
+	walk = func(v any) error {
+		switch t := v.(type) {
+		case map[string]any:
+			for k, c := range t {
+				if len(k) >= 8 {
+					if _, ids := s.Text(k); len(ids) > 0 {
+						return ErrSecretInKey
+					}
+				}
+				if err := walk(c); err != nil {
+					return err
+				}
+			}
+		case []any:
+			for _, c := range t {
+				if err := walk(c); err != nil {
+					return err
+				}
+			}
 		}
+		return nil
 	}
-	switch p[len(p)-1].Key {
-	case "type", "id", "tool_use_id", "media_type", "role", "model", "stop_reason":
-		return true
-	}
-	return false
+	return walk(v)
 }

@@ -53,10 +53,13 @@ Credentials (re-read on every call, so replacing the file takes effect at once):
   until the file's content changes. Revoke at claude.ai -> Settings -> Claude Code is the kill switch.
 
 Redaction: the rules of cc-secret-proxy (Gitleaks + tomas packs, vendored in internal/redact) over every
-JSON string leaf; values are replaced by a marker naming the rule, length and an id. Known limitation:
-rules only, no known-values index (the door holds no owner secrets), so a secret with no recognisable
-shape passes; thinking/signature blocks are signed and sent unaltered (their hits are counted as
-signed_hits). A body that is not JSON is refused 400.
+JSON string value (ids and model included); values are replaced by a marker naming the rule, length and
+an id. Refused 400 instead (they can't be redacted in place): a body that is not JSON, a secret-shaped
+object key, a secret-shaped value in a forwarded header, the query or the path. Only anthropic-version,
+anthropic-beta, content-type, accept and user-agent are forwarded (each <= 2 KB); every other header is
+dropped. Known limitations: rules only, no known-values index (the door holds no owner secrets), so a
+secret with no recognisable shape passes; base64 image/PDF data is not scanned; thinking/signature
+blocks are signed and sent unaltered (their hits are counted as signed_hits).
 
 Log: one JSON line per call before it goes upstream ("start"; if it can't be written the call is refused
 503) and one when it ends ("done": sid, gen, profile, billing, model, stream, status, tokens_in,
@@ -272,7 +275,10 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "model:", err)
 		return 1
 	}
-	srv := &http.Server{Handler: d, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 << 10}
+	base, cutAll := context.WithCancel(context.Background())
+	defer cutAll()
+	srv := &http.Server{Handler: d, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 << 10,
+		BaseContext: func(net.Listener) context.Context { return base }}
 	ctx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stopSig()
 	served := make(chan error, 1)
@@ -288,13 +294,19 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return 1
 	case <-ctx.Done():
 	}
-	// SIGTERM: stop taking calls and let the ones in flight finish (and write their "done" line)
-	// for up to 30 s; a longer stream is cut, its "start" line stays.
+	// SIGTERM: stop taking calls and let the ones in flight finish for up to 30 s; then cut the
+	// streams still open and wait (10 s more) until each has written its "done" line with the tokens
+	// seen so far ("cut-shutdown"). The log file is closed only after that (deferred above).
 	logf("model: shutting down")
 	sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(sctx); err != nil {
-		logf("model: shutdown: %v (streams still open were cut)", err)
+		logf("model: shutdown: calls still open after 30s; cutting them")
+	}
+	dctx, dcancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer dcancel()
+	if err := d.Drain(dctx, cutAll); err != nil {
+		logf("model: shutdown: some calls did not log their end: %v", err)
 	}
 	return 0
 }

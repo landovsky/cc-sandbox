@@ -254,5 +254,6 @@ Everything else (config format, key format, caps, the module split) changes with
 - A query that hits a cap has still made the server do the work up to `statement_timeout`.
 - Only Postgres. SQLite apps are out of scope.
 - Until Gate M, `tomas` can read `/etc/ccsbx/mcp/db-ops.key` with sudo, as with every key on hp.
-- With the endpoint in front, duplicate keys and case variants of params' own keys are refused
-  there (E2). db-ops itself relies on mcpserve's parser for that.
+- db-ops has no JSON parser of its own. Duplicate keys and case variants are refused twice: by the
+  endpoint (E2) and by mcpserve's strict parser (`internal/jsonstrict`). The unit tests check the
+  second without the endpoint.

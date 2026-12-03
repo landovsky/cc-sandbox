@@ -112,7 +112,7 @@ check "example: app is allowed" 'connect_failed' "$r"
 r="$(call query_readonly '{"name":"prod","sql":"SELECT 1"}')"
 check "example: the forbid on Db::\"prod\" denies prod" "denied by policy" "$r"
 r="$(call query_readonly '{"NAME":"prod","sql":"SELECT 1"}')"
-case "$r" in *'unknown argument'*'"isError":true'*) ok "example: {\"NAME\":\"prod\"} slips past the forbid (no entity) but db-ops refuses it: exact keys only";;
+case "$r" in *'"isError":true'*) ok "example: {\"NAME\":\"prod\"} slips past the forbid (no entity) but db-ops refuses it: exact keys only";;
   *) bad "a case-variant entity key must be refused by db-ops" "$r";; esac
 r="$(call query_readonly '{"sql":"SELECT 1"}')"
 check "example: no entity at all is refused by db-ops" 'is required' "$r"

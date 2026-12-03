@@ -106,7 +106,11 @@ type toolRes struct {
 
 func callRaw(t *testing.T, s *Server, params string) toolRes {
 	t.Helper()
-	r := rpc(t, s, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":`+params+`}`)["1"]
+	got := rpc(t, s, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":`+params+`}`)
+	r := got["1"]
+	if r == nil {
+		r = got["null"] // a message mcpserve refuses to read at all (ambiguous keys) is answered with id null
+	}
 	if r == nil {
 		t.Fatalf("no reply to %s", params)
 	}
@@ -178,8 +182,8 @@ func TestEntityArgExactAllow(t *testing.T) {
 
 // A spelling the policy server would read as another entity, or as none, never reaches a database:
 // a case variant of the key, an extra key, a non-string or missing entity, a name not configured.
-// (Duplicate keys and case variants of params' own keys are refused by the endpoint, E2, and by
-// mcpserve's parser.)
+// Duplicate keys and case variants of params' own keys are refused too (mcpserve's strict parser,
+// behind the endpoint's own E2), so db-ops never sees a body two parsers could read differently.
 func TestEntityArgExactBlock(t *testing.T) {
 	f := &fake{facts: goodFacts()}
 	s, _ := newTestServer(t, f)
@@ -199,6 +203,9 @@ func TestEntityArgExactBlock(t *testing.T) {
 		"a name with a trailing space":    `{"name":"query_readonly","arguments":{"name":"prod ","sql":"SELECT 1"}}`,
 		"a name the config doesn't have":  `{"name":"query_readonly","arguments":{"name":"../prod","sql":"SELECT 1"}}`,
 		"can with the entity key in caps": `{"name":"can","arguments":{"action":"query_readonly","NAME":"prod"}}`,
+		"duplicate key, the last differs": `{"name":"query_readonly","arguments":{"name":"app","name":"prod","sql":"SELECT 1"}}`,
+		"params key in another case":      `{"name":"query_readonly","Arguments":{"name":"prod","sql":"SELECT 1"}}`,
+		"duplicate arguments objects":     `{"name":"query_readonly","arguments":{"name":"app","sql":"SELECT 1"},"arguments":{"name":"prod","sql":"SELECT 1"}}`,
 	}
 	for what, p := range bad {
 		if r := callRaw(t, s, p); !r.isErr {

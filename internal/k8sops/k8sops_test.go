@@ -296,16 +296,23 @@ func TestOnlyConfiguredAppsAreTouchedBlock(t *testing.T) {
 		`{"app":"pharmacy","namespace":"kube-system"}`, `{"app":"pharmacy","deployment":"coredns"}`,
 		`{"app":["pharmacy"]}`, `{"app":{"name":"pharmacy"}}`, `{"app":7}`, `{"app":null}`, `"pharmacy"`, `["pharmacy"]`,
 	}
+	refused := func(got map[string]resp) bool {
+		for _, r := range got {
+			if r.Error == nil && (r.Result == nil || !r.Result.IsError) {
+				return false
+			}
+		}
+		return len(got) > 0
+	}
 	for _, tool := range []string{ToolRestart, ToolPods, ToolLogs} {
 		for _, a := range bad {
-			r := one(t, o, tool, a)
-			if r.Error == nil && (r.Result == nil || !r.Result.IsError) {
-				t.Errorf("%s %s was served: %q", tool, a, r.text())
+			if got, _ := session(t, o, call(1, tool, a)); !refused(got) {
+				t.Errorf("%s %s was served: %+v", tool, a, got)
 			}
 		}
 	}
 	for _, a := range []string{`{"app":"pharmacy","ſince":"1h"}`, `{"app":"pharmacy","since":"1h","Since":"2h"}`, `{"app":"pharmacy","since":3600}`} {
-		if r := one(t, o, ToolLogs, a); r.Result == nil || !r.Result.IsError {
+		if got, _ := session(t, o, call(1, ToolLogs, a)); !refused(got) {
 			t.Errorf("logs %s was served", a)
 		}
 	}
@@ -548,9 +555,10 @@ func TestAHalfDoneRestartSaysWhatRestarted(t *testing.T) {
 	}
 }
 
-// canArgs is the standard can's input for one action on one app (mcpserve's shape, in one place).
+// canArgs is the standard can's input for one action on one app: flat, so the policy server's
+// App mapping sees can calls too (mcpserve's shape, in one place).
 func canArgs(action, app string) string {
-	return `{"action":"` + action + `","entity":{"app":"` + app + `"}}`
+	return `{"action":"` + action + `","app":"` + app + `"}`
 }
 
 // can is what the agent's planning skill asks before proposing a policy: may this server's service
@@ -608,7 +616,7 @@ func TestToolNamesAreTheAcceptedVocabulary(t *testing.T) {
 	for _, tl := range got["1"].Result.Tools {
 		names = append(names, tl["name"].(string))
 		s := tl["inputSchema"].(map[string]any)
-		if s["additionalProperties"] != false {
+		if tl["name"] != ToolCan && s["additionalProperties"] != false { // can's extra keys are its action's entity args, checked by mcpserve
 			t.Errorf("%s accepts extra arguments", tl["name"])
 		}
 		if p, ok := s["properties"].(map[string]any)["app"].(map[string]any); ok {

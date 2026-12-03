@@ -32,11 +32,11 @@ steps, after the endpoint (step 1, 2) and the policy server are installed.
 | `get_pods` | `app` | the pods of the app's deployments: phase, ready, restarts, start, node, images | get deployment (its selector), list pods |
 | `logs` | `app`, `since` (optional) | every container of those pods, the last `since` (`90s`, `15m`, `2h`; default 15m, at most `--max-since` 24h), with timestamps, at most `--max-log-bytes` (256 KiB) in all | as get_pods, plus get pods/log |
 | `rollout_restart` | `app` | `kubectl rollout restart` of each of the app's deployments (the same `restartedAt` annotation) | patch deployment |
-| `can` | `action` (`get_pods`, `logs`, `rollout_restart`, `*`), `entity` (`App::"x"` or `x`) | per action: is the app configured here, and does RBAC allow each API call it makes (SelfSubjectAccessReview). It says what the **server** can do; whether the **session** may is the policy server's answer | SelfSubjectAccessReview |
+| `can` | `action` (`get_pods`, `logs`, `rollout_restart`), `app` (flat: `{"action":"logs","app":"pharmacy"}`) | mcpserve's standard `can`: `{"verdict":"yes"\|"no"\|"unverified","reason","as":"system:serviceaccount:ccsbx-mcp:ccsbx-k8s-ops"}`. Yes when RBAC allows every API call the action makes; no names the refused call; unverified when the API can't be asked. It says what the **server** may do; whether the **session** may is the policy server's answer. It never acts | SelfSubjectAccessReview |
 
 Cedar names: actions `Action::"mcp__k8s-ops__<tool>"`, resource `App::"<app>"` (with the policy server's
-`--entities k8s-ops=App:app`). `can`'s argument is `entity`, not `app`, so its resource is the tool
-(`Tool::"k8s-ops/can"`): it only reads, so a policy can allow it for any entity.
+`--entities k8s-ops=App:app`). `can` takes `app` at the top level too, so its resource is also `App::"<app>"`;
+it only reads, so the template allows it for any app.
 
 **Apps** (`etc/k8s-ops.apps.json`, D5): the apps the Mac helper served, found in the kubectl commands of the
 gitops docs and `~/.dotfiles` (`kubectl rollout restart deployment/pharmacy-web deployment/pharmacy-worker -n
@@ -70,7 +70,7 @@ agent ─► endpoint /mcp/k8s-ops ─decide─► policy server (Action mcp__k8
 | # | Decision | Why |
 |---|---|---|
 | K1 | A `ccsbx` subcommand in `internal/k8sops`, plain HTTPS, no client-go | The main module has zero third-party modules (client-go is hundreds), the server needs five calls, and `/usr/local/bin/ccsbx` is already installed, so step 3 adds no binary to the install's checksum list |
-| K2 | **Arguments are read strictly**: exact key spelling, nothing unknown, no duplicate (also up to Unicode case folding), strings only; the JSON-RPC envelope the same way | The policy server judges `context.args.app` and maps `app` to the resource. Go's `encoding/json` matches `App` and `ſince` to the fields and keeps the last duplicate, so a loose reader here would act on an app the policy never judged (the endpoint's E2, one hop further). Twin `k8s-ops-acts-only-on-configured-apps` |
+| K2 | **Arguments are read strictly**: exact key spelling, nothing unknown, no duplicate (also up to Unicode case folding), typed, `app` an enum of the configured apps; the JSON-RPC envelope the same way (done by `internal/mcpserve` with `internal/jsonstrict`, shared with db-ops) | The policy server judges `context.args.app` and maps `app` to the resource. Go's `encoding/json` matches `App` and `ſince` to the fields and keeps the last duplicate, so a loose reader here would act on an app the policy never judged (the endpoint's E2, one hop further). Twin `k8s-ops-acts-only-on-configured-apps` |
 | K3 | The app name picks namespace and deployments from the apps file; the agent can't name either | The narrow tool is the defence (his open questions 2, 3): a policy on `App::"pharmacy"` means exactly those two deployments |
 | K4 | The token goes only to the API server: TLS verified against the CA file alone, no redirects followed, no proxy from the environment, never in a result, an error or the log | It is the only credential here. Twin `k8s-ops-token-only-to-the-api-server` |
 | K5 | The apps and CA files must be root's (or the server uid's) and not group/other-writable; a token file must be 0600 | Either file swapped sends the token elsewhere or widens what an app means |

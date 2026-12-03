@@ -31,7 +31,7 @@ const (
 	ToolCan     = "can"
 )
 
-// Actions are the tools that act on an app, in the order can("*") reports them.
+// Actions are the tools that act on an app (the ones `can` and `check` ask about).
 var Actions = []string{ToolPods, ToolLogs, ToolRestart}
 
 // Ops holds what a call needs.

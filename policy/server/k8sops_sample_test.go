@@ -30,8 +30,8 @@ func TestK8sOpsTemplateGrantsOnlyTheBoundApp(t *testing.T) {
 		wantDecision(t, h.decide(s, "k8s-ops", "get_pods", `{"app":"pharmacy"}`, ""), "allow", "")
 		wantDecision(t, h.decide(s, "k8s-ops", "logs", `{"app":"pharmacy","since":"30m"}`, ""), "allow", "")
 	})
-	t.Run("can answers for any entity, since it only reads", func(t *testing.T) {
-		wantDecision(t, h.decide(s, "k8s-ops", "can", `{"action":"*","entity":"App::\"hriste-prod\""}`, ""), "allow", "")
+	t.Run("can answers for any app, since it only reads", func(t *testing.T) {
+		wantDecision(t, h.decide(s, "k8s-ops", "can", `{"action":"get_pods","app":"hriste-prod"}`, ""), "allow", "")
 	})
 	t.Run("another app is not covered, for reads or a restart", func(t *testing.T) {
 		wantDecision(t, h.decide(s, "k8s-ops", "logs", `{"app":"hriste-prod"}`, ""), "deny", "not_permitted")

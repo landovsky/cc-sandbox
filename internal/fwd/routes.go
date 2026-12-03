@@ -37,6 +37,10 @@ var DefaultRules = []Rule{
 	{Door: "egress", Methods: []string{"GET"}, Path: "/github/**"},
 	{Door: "egress", Methods: []string{"POST"}, Path: "/github/repos/*/*/pulls"},
 	{Door: "egress", Methods: []string{"POST"}, Path: "/github/repos/*/*/issues/*/comments"},
+	// The MCP endpoint (docs/mcp-endpoint.md, step 7): /mcp/<server> is streamable HTTP, so POST for
+	// messages, GET for the server's stream, DELETE to end an MCP session. One segment only; the
+	// endpoint checks the pass, the profile's grant and each tools/call.
+	{Door: "mcp", Methods: []string{"POST", "GET", "DELETE"}, Path: "/*"},
 }
 
 // GitHeader carries the sidecar's own capability for the git routes. Only the sidecar's git sends it, and the

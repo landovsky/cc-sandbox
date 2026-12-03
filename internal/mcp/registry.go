@@ -209,7 +209,8 @@ func (r Registry) Get(name string) (*Server, error) {
 		return nil, ErrNotRegistered
 	}
 	p := filepath.Join(r.Dir, name+".json")
-	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	// O_NONBLOCK: a FIFO planted under the name must not hang the reader (ccsbx-root reads this as root)
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, ErrNotRegistered
@@ -239,6 +240,25 @@ func (r Registry) Get(name string) (*Server, error) {
 		return nil, fmt.Errorf("registry %s declares name %q", p, s.Name)
 	}
 	return s, nil
+}
+
+// CheckDir refuses a registry directory that someone other than root (or owner uid) could write:
+// a root reader (ccsbx-root) must not trust entries a user planted.
+func (r Registry) CheckDir(owner int) error {
+	st, err := os.Lstat(r.Dir)
+	if err != nil {
+		return err
+	}
+	if !st.IsDir() {
+		return fmt.Errorf("%s is not a directory", r.Dir)
+	}
+	if st.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("%s is mode %o; group/other must not write the registry", r.Dir, st.Mode().Perm())
+	}
+	if sys, ok := st.Sys().(*syscall.Stat_t); ok && int(sys.Uid) != 0 && int(sys.Uid) != owner {
+		return fmt.Errorf("%s is owned by uid %d, not root", r.Dir, sys.Uid)
+	}
+	return nil
 }
 
 // Names lists the registered names (files that look like <valid-name>.json), sorted.

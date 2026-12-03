@@ -25,6 +25,7 @@ func settingsCmd() *cli.Command {
 			f.String("profile", "dev-default", "profile to compile")
 			f.String("base-url", "", "the forwarder's model route (required)")
 			f.String("fetch-url", "", "the forwarder's fetch route, becomes HTTPS_PROXY (optional)")
+			f.String("mcp-url", "", "the forwarder's MCP route, e.g. http://fwd:8080/mcp; each server the profile grants is managed at <url>/<name> (required if it grants any)")
 			f.String("ccf-cmd", "", "command of the managed ccf MCP server (default: /usr/bin/python3 -I /opt/ccf/ccf-mcp)")
 			f.String("out", "-", "directory to write both files into, or - to print managed-settings.json")
 		},
@@ -35,7 +36,7 @@ func settingsCmd() *cli.Command {
 				fmt.Fprintln(stderr, "ccsbx settings:", err)
 				return cli.ExitFail
 			}
-			r, err := settings.Compile(p, settings.Params{BaseURL: get("base-url"), FetchURL: get("fetch-url"), CCFCmd: get("ccf-cmd")})
+			r, err := settings.Compile(p, settings.Params{BaseURL: get("base-url"), FetchURL: get("fetch-url"), MCPURL: get("mcp-url"), CCFCmd: get("ccf-cmd")})
 			if err != nil {
 				fmt.Fprintln(stderr, "ccsbx settings:", err)
 				return cli.ExitRefused

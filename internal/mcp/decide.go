@@ -29,6 +29,8 @@ type Principal struct {
 	Gen     int    `json:"gen"`
 	Profile string `json:"profile"`
 	UID     int    `json:"uid"` // the caller's uid when known (hp-host), else -1
+
+	live func() bool // sessions: is the generation still live (the stream watcher asks)
 }
 
 // Key is the principal as one log/tally string.

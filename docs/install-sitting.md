@@ -21,8 +21,8 @@ Written by cc-sandbox:#45xw on 2026-12-03 from main `a3f6961` (9b checked at `e2
 | Piece | State on 2026-12-03 evening | What it means for you |
 |---|---|---|
 | Gate M step 9b (#2dcd, root timers) | **merged** (`e241b5c`), just before this list | Phase 2 follows gate-m.md step 9b as it is on main. Check: `grep -n '^#* *9b' docs/gate-m.md` prints the heading. |
-| C25 run block (#2ttf) | **written** (Phase 8): installed mode, a real agent, no docker for you; never run yet | Phase 8 runs only if F2 #6q45 is merged and 55b2 is yes. A9 (manager reply) needs #22rq (F5: hostd on the hub). |
-| Dotfiles `n1-c`, `n1-f`, `n1-g-cc` (#2xq4) | pushed, not merged into dotfiles main (each is 119 commits behind it; `n1-g-cc` is already inside `n1-c`) | Phase 7: the dev manager runs the merge and deploy commands, and you watch. |
+| C25 run block (#2ttf) | **written** (Phase 8): installed mode, a real agent, no docker for you; never run yet | Phase 8 runs only if 55b2 is yes (F2 #6q45 is merged). A9 (manager reply) needs #22rq (F5: hostd on the hub). |
+| Dotfiles `n1-c`, `n1-f`, `n1-g-cc` (#2xq4) | merged onto dotfiles main in branch `n1-deploy-5xs3` (`53dd26f`, pushed), **not** in dotfiles main | Phase 7: you fast-forward main to it and deploy, with the dev manager reading along. |
 | FD5 Ruby image (#5s5a), FD2 model door (#4fgv), FD3 | **merged** to local main | they get into the install by building from main. The new fence image exists only after you push (Phase 0). |
 | New image digests | **not built**: local main is 12 commits ahead of `origin/main` | They are the FILL-AFTER-PUSH slot in Phase 4. |
 
@@ -265,27 +265,117 @@ Checkpoint: registered with a green hand run, OR not registered and the table se
 
 ## 7. The dotfiles deploy (#2xq4), with the dev manager · ~30 min
 
-Your decision on 2026-12-03 was: deploy `n1-c`, `n1-f` and `n1-g-cc` at one gate right after Gate M, with you present and the rollback ready. The dev manager runs the dotfiles side. This list cannot read the deploy tools (`ccsp`, `sb-deploy-hub`), so the merge and deploy commands are the **dev manager's slot**. You do what is yours, in this order:
+Your decision on 2026-12-03 was: deploy `n1-c`, `n1-f` and `n1-g-cc` at one gate right after Gate M, with you present and the rollback ready. They are merged onto dotfiles main in one branch, **`n1-deploy-5xs3` at `53dd26f`** (pushed; not in dotfiles main). It holds `n1-c` (which contains `n1-g-cc` and N2-F's chain up to `faacfd0`), `n1-f` (its 15 commits are byte-for-byte copies already inside `n1-c`, so that merge changes no file), and two small fixes: `SB_DOCKER`, so the hub build can run with `sudo docker` now that you are out of the docker group, and a test that loaded cc-tree without its library path. Suites on the merge: see 7a.
 
-1. **Before:** the dev manager says which branch goes in first and names the rollback, which is the P0 tag `pre-ccsbx-2026-11-19` (runbook §9: turn the flag off first, then roll back). Facts for that talk: `n1-g-cc` is already inside `n1-c`, and both `n1-c` (with N2-F's chain, `faacfd0`) and `n1-f` are 119 commits behind dotfiles main.
-2. **DEV-MANAGER SLOT: merge and deploy** cc-tree / cc-tree-web (`n1-c` + `n1-f`), and move the hub from the docker container to the native release under your user unit (B9), on `100.101.219.96:4011`.
-3. **The hub unit gets the claims file** (do not read or print the unit): `SB_NODE_CLAIMS_FILE=$HOME/.local/state/session-bus/node-claims/claims.json`. The hub creates the directory itself.
-4. **Check that the hub is native and yours:** `ss -ltnpH 'sport = :4011'` must show only your processes, with no `docker-proxy`. Then `sudo docker stop session-bus`, if the container is still running, after the dev manager's OK.
-5. **Re-run the install with the hub.** This is the repeat of 5e:
+**You type every line below.** The runbook's deny list keeps builders off live services (§9, §10), so the dev manager reads the output with you and does not run it. All of it runs on hp, as you, in `~/.dotfiles` unless a line says otherwise. Three things change: `~/.dotfiles` main moves to the branch (cc-tree, cc-pick, cc-tree-web, ccmsg/ccq are live from that checkout), cc-tree-web restarts, and the hub moves from the docker container to the native release under your user unit (B9). The bus is down for about a minute while the hub moves (the release built in 16 s on hp in a dry rehearsal). Running Claude sessions keep working, only messages sent in that minute fail.
+
+**7a. Before: the branch, and nothing of anyone else's in the way**
+
+```
+cd ~/.dotfiles && git fetch origin
+git log --oneline -1 main; git log --oneline -1 origin/n1-deploy-5xs3
+git merge-base --is-ancestor main origin/n1-deploy-5xs3 && echo FF-OK
+comm -12 <(git status --porcelain | cut -c4- | sort) <(git diff --name-only main origin/n1-deploy-5xs3 | sort)
+git tag -f pre-n1-deploy main
+```
+
+Expect: main is `6c19381` (or newer), the branch is `53dd26f`, then `FF-OK`, then **no** line from `comm` (other sessions' uncommitted files in `~/.dotfiles` are fine, as long as none of them is a file the deploy changes). No `FF-OK`: main moved overnight, so stop and ask the dev manager to merge main into the branch and re-run the suites. A `comm` line: stop, that file belongs to a live session, so ask the dev manager.
+
+Suites on the merge (3 Dec evening, `make standalone` incl. the Elixir hub tests: **all steps passed**). Five cc-tree suites are red, and they are the same five that are red on dotfiles main today: `artifacts-who`, `closedms`, `create`, `longtext`, `words`. They are on the known-red list and are not caused by the merge. Two ccf suites, `ccf-hook` and `ccf-cctask`, are red on one check each, "host hooks/settings byte-identical to the P0 tag". Main changed those files after 19 Nov, and the merge changes no `claude/` file compared with main, so the thing the check protects still holds. A real native hub build was rehearsed on a spare port (127.0.0.1:4991): built in 16 s, `/health` ok, `/v1/nodes` 401. It was removed afterwards.
+
+**7b. cc-tree and cc-tree-web**
+
+```
+git merge --ff-only origin/n1-deploy-5xs3 && git push origin main
+git log --oneline -1
+systemctl --user restart cc-tree-web; sleep 3; systemctl --user is-active cc-tree-web
+cc-tree machines
+cc-tree placement cc-sandbox:5xs3
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:4320/api/tree
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: evil.example' http://127.0.0.1:4320/api/tree
+grep -c '^class Daemons' ~/.dotfiles/bin/cc-tree-web
+```
+
+Expect: `Fast-forward`, the push succeeds, `git log` shows `53dd26f`, `active`, then
+
+```
+hp-ubuntu hp-ubuntu  (this machine)
+toms-macbook-pro toms-macbook-pro
+cc-sandbox:5xs3: unfenced (no Host: line)
+200
+403
+1
+```
+
+`cc-tree machines` is the proof the new cc-tree is live: the old one says `unknown command 'machines'`. `200`/`403` is the web: it answers its own name and refuses any other Host. `1` says the running file is C24's. future-two is not in the list because `~/cc-tree/machines.json` does not exist yet. Adding it is not part of this phase. On the Mac: `cd ~/.dotfiles && git pull` (no restart needed). It keeps both machines on the same cc-tree.
+
+**7c. The hub: from the docker container to the native release**
+
+```
+sudo -v
+curl -s -o /dev/null -w '%{http_code}\n' http://100.101.219.96:4011/v1/nodes
+SB_DOCKER="sudo docker" session-bus/bin/sb-deploy-hub --host local --dry-run native-deploy | head -3
+sudo docker update --restart=no session-bus && sudo docker stop session-bus
+SB_DOCKER="sudo docker" session-bus/bin/sb-deploy-hub --host local native-deploy
+```
+
+Expect: `404` (today's hub has no `/v1/nodes`). The dry run's first line says `ref=main (53dd26f)` and `port=4011 bind=100.101.219.96`. The deploy ends with `==> 6. wait for http://100.101.219.96:4011/health  ok`. The order matters: `native-deploy` refuses while anything else holds :4011, and `--restart=no` keeps the container from coming back at the next reboot and taking the port. If the deploy says `FAILED`, go to the hub rollback below.
+
+**7d. The claims file, and the check that the hub is native and yours.** Do not read or print `hub.env`: it holds the hub secret.
+
+```
+echo 'SB_NODE_CLAIMS_FILE=/home/tomas/.local/state/session-bus/node-claims/claims.json' >> ~/.config/session-bus/hub.env
+systemctl --user restart session-bus-hub.service
+session-bus/bin/sb-deploy-hub --host local native-status
+curl -s -o /dev/null -w '%{http_code}\n' http://100.101.219.96:4011/v1/nodes
+ss -ltnpH 'sport = :4011'
+```
+
+Expect: `unit session-bus-hub.service: active`, `current : releases/<time>-53dd26f/rel`, `previous: (none)`, `health  : {"ok":true,"role":"hub+spoke"}`. Then **`401`**: the new hub, whose `/v1/nodes` asks for credentials. Then exactly one line, ending in `users:(("beam.smp",pid=…))`: your process. A line without `users:` is a root process, so the container is still there. The hub creates the claims directory itself at the first claim.
+
+**7e. The hp hooks' copy of sb-hook.** hp's Claude hooks run `~/sb-m2/bin/sb-hook.sh`, not the one in `~/.dotfiles`, and the native deploy does not touch `~/sb-m2`:
+
+```
+install -m 755 session-bus/bin/sb-hook.sh session-bus/bin/_sb-common.sh ~/sb-m2/bin/
+diff -q session-bus/bin/sb-hook.sh ~/sb-m2/bin/sb-hook.sh && echo HOOK-OK
+```
+
+Expect `HOOK-OK`.
+
+**7f. Re-run the install with the hub.** This repeats 5e:
    ```
+   cd ~/git/cc-sandbox
    sudo units/install-linux.sh install --yes --image "$FENCE" --side-image "$SIDE" --revoke-doors http://127.0.0.1:8091,http://127.0.0.1:8092 --hub-url http://100.101.219.96:4011
    sudo systemctl restart ccsbx-hostd.service
    sudoedit /etc/ccsbx/ccsbx-root.toml        # add the two docker_doors / docker_fwd_image lines from 5e again
    sudo units/hub-probe --owner "$USER" --hub http://100.101.219.96:4011
    units/install-linux.sh check; echo "exit=$?"
    ```
-   Expect: the install passes the B9 gate (no `UNMET`). `hub-probe` prints `POST 201`, `DELETE 200` and `hub secret OK`. `check` exits 0, and its note "no hub_url" is gone. A 401 or 403 from `hub-probe` means the secret does not match. **Stop**, fix `~/.config/session-bus/secret`, then re-run the install.
-6. **The live tools still work:** `ccq` lists the sessions, `CCMSG_DRY_RUN=1 ccmsg cc-sandbox:2f3e x` resolves the node, and cc-tree-web opens.
-7. **Optional, not today unless the dev manager asks:** the per-machine spoke principal for owner sessions. It is behind a flag that is off by default. The steps and the rollback are in runbook "Moving a machine's owner sessions onto its spoke principal".
+   Expect: the install passes the B9 gate (no `UNMET`). `hub-probe` prints `POST 201`, `DELETE 200` and `hub secret OK`. `check` exits 0, and its note "no hub_url" is gone. A 401 or 403 from `hub-probe` means `/etc/ccsbx/hub-admin.secret` does not match the hub's secret (the native hub took `SB_SECRET` from SOPS, as the container did). **Stop** and send the output to the dev manager.
 
-If anything in 2–6 breaks a live tool: the dev manager rolls back (runbook §9). The cc-sandbox side needs nothing, because a re-run of the install without `--hub-url` puts it back.
+**7g. The live tools still work:** `ccq` lists the sessions of both machines, `CCMSG_DRY_RUN=1 ccmsg cc-sandbox:2f3e x` resolves the node, and cc-tree-web opens on your phone.
 
-Checkpoint: the hub is native, `hub-probe` OK, `check` exits 0, and the live tools work.
+**7h. Optional, not today unless the dev manager asks:** the per-machine spoke principal for owner sessions. It is behind a flag that is off by default. The steps and the rollback are in runbook "Moving a machine's owner sessions onto its spoke principal".
+
+**Rollback** (the dev manager says which; each one is separate):
+
+- **Hub** (the first native release has no previous one to go back to, so the rollback is the container, which still has its old code in `~/sb-m2`):
+  ```
+  systemctl --user disable --now session-bus-hub.service
+  sudo docker update --restart=always session-bus && sudo docker start session-bus
+  curl -s -o /dev/null -w '%{http_code}\n' http://100.101.219.96:4011/v1/nodes
+  ```
+  Expect `404` after ~30 s (the container runs `mix deps.get` first). Then re-run 7f without `--hub-url`, or leave the install as it is.
+- **cc-tree / cc-tree-web / ccmsg** (puts back only the files the deploy changed, and leaves other sessions' work alone):
+  ```
+  cd ~/.dotfiles && P=$(git diff --name-only pre-n1-deploy 53dd26f)
+  git restore --source=pre-n1-deploy --staged --worktree -- $P
+  git commit -m "roll back n1-deploy-5xs3 to pre-n1-deploy (#2xq4)" -- $P && git push origin main
+  systemctl --user restart cc-tree-web; cc-tree machines
+  ```
+  Expect `unknown command 'machines'`. On the Mac: `git pull`. The runbook's P0 tag `pre-ccsbx-2026-11-19` is the older, deeper rollback (§9). It also drops a month of main, so use it only if `pre-n1-deploy` is not enough.
+
+Checkpoint: `cc-tree machines` lists two machines, the hub answers `401` on `/v1/nodes` from your `beam.smp`, `hub-probe` OK, `check` exits 0, and the live tools work.
 
 ## 8. The C25 run (#2ttf) · ~45-60 min, mostly waiting
 

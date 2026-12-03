@@ -285,13 +285,16 @@ func (f *fx) writeConfig(extra string) {
 }
 
 // linkGitdir makes the workdir a linked worktree the way git does: <wd>/.git is a file naming a
-// host-owned gitdir that has a HEAD and a `gitdir` file pointing back at <wd>/.git. The record's
-// GitDir is set to it and written; the path is returned.
+// host-owned gitdir that has a HEAD, a `gitdir` file pointing back at <wd>/.git and a `commondir`
+// file ("../..") naming the main repository's .git, which has a HEAD of its own. The record's GitDir
+// is set to it and written; the path is returned.
 func (f *fx) linkGitdir() string {
 	f.t.Helper()
 	gd := filepath.Join(f.roots, "git", "repo", ".git", "worktrees", "wt")
 	mk(f.t, gd, 0o755)
 	put(f.t, filepath.Join(gd, "HEAD"), "ref: refs/heads/x\n", 0o644)
+	put(f.t, filepath.Join(gd, "commondir"), "../..\n", 0o644)
+	put(f.t, filepath.Join(f.roots, "git", "repo", ".git", "HEAD"), "ref: refs/heads/main\n", 0o644)
 	put(f.t, filepath.Join(gd, "gitdir"), filepath.Join(f.wd, ".git")+"\n", 0o644)
 	put(f.t, filepath.Join(f.wd, ".git"), "gitdir: "+gd+"\n", 0o644)
 	f.rec.GitDir = gd
@@ -835,20 +838,24 @@ func TestRunStagesPinnedDirectories(t *testing.T) {
 		t.Fatalf("%d %s", c, out)
 	}
 	s := f.fb.ran[0]
-	if s.MountWorkdir != filepath.Join(s.GenDir(), "wt") || s.MountGitDir != filepath.Join(s.GenDir(), "gd") {
-		t.Fatalf("docker would mount %q and %q", s.MountWorkdir, s.MountGitDir)
+	if s.MountWorkdir != filepath.Join(s.GenDir(), "wt") || s.MountGitDir != filepath.Join(s.GenDir(), "gd") || s.MountCommonDir != filepath.Join(s.GenDir(), "cd") {
+		t.Fatalf("docker would mount %q, %q and %q", s.MountWorkdir, s.MountGitDir, s.MountCommonDir)
 	}
-	if len(f.mounter.binds) != 2 {
+	if len(f.mounter.binds) != 3 {
 		t.Fatalf("binds %+v", f.mounter.binds)
 	}
-	w, g := f.mounter.binds[0], f.mounter.binds[1]
+	w, g, c := f.mounter.binds[0], f.mounter.binds[1], f.mounter.binds[2]
+	cst, _ := os.Stat(filepath.Join(f.roots, "git", "repo", ".git"))
+	if s.CommonDir != filepath.Join(f.roots, "git", "repo", ".git") || c.ino != cst.Sys().(*syscall.Stat_t).Ino || c.target != s.MountCommonDir || !c.readonly {
+		t.Errorf("commondir %q bind %+v (must be the repository's .git, read-only)", s.CommonDir, c)
+	}
 	if w.ino != wst.Sys().(*syscall.Stat_t).Ino || w.target != s.MountWorkdir || w.readonly {
 		t.Errorf("workdir bind %+v", w)
 	}
 	if g.ino != gst.Sys().(*syscall.Stat_t).Ino || g.target != s.MountGitDir || !g.readonly {
 		t.Errorf("gitdir bind %+v (must be read-only)", g)
 	}
-	if len(f.mounter.unbound) != 2 {
+	if len(f.mounter.unbound) != 3 {
 		t.Errorf("the staging was not undone: %v", f.mounter.unbound)
 	}
 }
@@ -936,7 +943,7 @@ func TestDockerBackendUnstageUnmountsBothMountpoints(t *testing.T) {
 	m := &fakeMounter{}
 	d := &dockerBackend{docker: "/x", mounter: m}
 	d.unstage(backend.Spec{Sid: sid, Gen: 3, StateDir: "/run-dir"})
-	if strings.Join(m.unbound, ",") != "/run-dir/s/"+sid+"/g3/wt,/run-dir/s/"+sid+"/g3/gd" {
+	if strings.Join(m.unbound, ",") != "/run-dir/s/"+sid+"/g3/wt,/run-dir/s/"+sid+"/g3/gd,/run-dir/s/"+sid+"/g3/cd" {
 		t.Errorf("%v", m.unbound)
 	}
 }
@@ -1226,6 +1233,66 @@ func TestDotGitFileIsHeldToWhatItNames(t *testing.T) {
 	put(t, filepath.Join(f.wd, ".git"), "gitdir: "+rel+"\n", 0o644)
 	if c, out := f.call("run", sid); c != 7 {
 		t.Errorf("a relative gitdir target was refused: %d %s", c, out)
+	}
+}
+
+// F2 (e2e 07-workday): a linked worktree's commondir is mounted (git in the fence needs its refs,
+// objects and config), but only <repo>/.git as derived from the gitdir's path, read-only, pinned and
+// walked on its staged mount like the gitdir. A commondir file naming anything else is refused.
+func TestLinkedWorktreeCommondirIsPinnedStagedAndHeldToItsPath(t *testing.T) {
+	cases := []struct {
+		why, msg string
+		mod      func(f *fx, gd string)
+	}{
+		{"a commondir naming another repository", "the commondir of", func(f *fx, gd string) {
+			other := filepath.Join(f.roots, "git", "other", ".git")
+			mk(f.t, other, 0o755)
+			put(f.t, filepath.Join(other, "HEAD"), "ref: refs/heads/main\n", 0o644)
+			put(f.t, filepath.Join(gd, "commondir"), other+"\n", 0o644)
+		}},
+		{"a commondir naming /etc", "names /etc, not", func(f *fx, gd string) { put(f.t, filepath.Join(gd, "commondir"), "/etc\n", 0o644) }},
+		{"a commondir file that is a symlink", "commondir: too many levels", func(f *fx, gd string) {
+			real := filepath.Join(f.dir, "real-commondir")
+			put(f.t, real, "../..\n", 0o644)
+			os.Remove(filepath.Join(gd, "commondir"))
+			os.Symlink(real, filepath.Join(gd, "commondir"))
+		}},
+		{"a repository .git without a HEAD", "is not a git directory (no HEAD)", func(f *fx, gd string) { os.Remove(filepath.Join(gd, "..", "..", "HEAD")) }},
+	}
+	for _, c := range cases {
+		f := newFx(t)
+		gd := f.linkGitdir()
+		c.mod(f, gd)
+		f.writeRecord()
+		f.wantRefusedMsg(c.why, c.msg, "run", sid)
+	}
+	// the staged commondir is walked: one the fence could write is refused
+	f := newFx(t)
+	f.linkGitdir()
+	f.mounter.after = func(target string) {
+		if strings.HasSuffix(target, "/cd") {
+			os.Chmod(target, 0o777)
+		}
+	}
+	if c, out := f.call("run", sid); c != 2 || !strings.Contains(out, "world-writable") || f.fb.staged {
+		t.Errorf("a writable staged commondir: %d %s", c, out)
+	}
+	// swapped after the checks: what is mounted is the .git that was pinned
+	f = newFx(t)
+	f.linkGitdir()
+	common := filepath.Join(f.roots, "git", "repo", ".git")
+	cst, _ := os.Stat(common)
+	victim := filepath.Join(f.dir, "victim")
+	mk(t, victim, 0o755)
+	f.fb.beforeStage = func() {
+		os.Rename(common, common+".moved")
+		os.Symlink(victim, common)
+	}
+	if c, out := f.call("run", sid); c != 7 {
+		t.Fatalf("%d %s", c, out)
+	}
+	if b := f.mounter.binds[2]; b.ino != cst.Sys().(*syscall.Stat_t).Ino {
+		t.Errorf("the commondir mount is not the directory that was pinned: %+v", b)
 	}
 }
 

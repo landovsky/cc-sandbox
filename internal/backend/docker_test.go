@@ -577,7 +577,7 @@ func TestPrepareRechecksTheRecordedGitDirOnResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := spec(t)
-	s.Workdir, s.WorktreeRoot, s.GitDir, s.Uid = wt, filepath.Dir(wt), gd, os.Getuid()
+	s.Workdir, s.WorktreeRoot, s.GitDir, s.CommonDir, s.Uid = wt, filepath.Dir(wt), gd, filepath.Join(repo, ".git"), os.Getuid()
 	if err := s.Prepare(); err != nil {
 		t.Fatalf("generation 1: %v", err)
 	}

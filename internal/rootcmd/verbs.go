@@ -172,6 +172,11 @@ func (e *env) run(sid string, tty bool, stdout, stderr io.Writer) (int, error) {
 		return 0, err
 	}
 	defer gpin.close()
+	cd, cpin, err := e.commonDirOf(rec.Uid, gd, gpin)
+	if err != nil {
+		return 0, err
+	}
+	defer cpin.close()
 	extra, err := harnessArgs(rec.Spec.HarnessArgs)
 	if err != nil {
 		return 0, err
@@ -211,7 +216,7 @@ func (e *env) run(sid string, tty bool, stdout, stderr io.Writer) (int, error) {
 	}
 	spec := backend.Spec{
 		Sid: rec.Sid, Label: rec.Label, Gen: rec.Gen, Image: image, StateDir: e.cfg.RunDir,
-		Workdir: wd, GitDir: gd, Uid: rec.Uid, WorktreeRoot: root,
+		Workdir: wd, GitDir: gd, CommonDir: cd, Uid: rec.Uid, WorktreeRoot: root,
 		MemoryMB: p.MemoryMB, Pids: p.Pids, Cmd: append([]string{"claude"}, extra...), TTY: tty,
 		NotEvid: false, Chown: e.d.Chown, Class: backend.ClassOf(p.E2E), Seccomp: seccompFile, OutGid: w.serviceGid, ServiceUID: w.service,
 	}
@@ -220,7 +225,10 @@ func (e *env) run(sid string, tty bool, stdout, stderr io.Writer) (int, error) {
 	if gd != "" {
 		spec.MountGitDir = filepath.Join(spec.GenDir(), "gd")
 	}
-	stage := func(s backend.Spec) (func(), error) { return e.stage(s, wpin, gpin) }
+	if cd != "" {
+		spec.MountCommonDir = filepath.Join(spec.GenDir(), "cd")
+	}
+	stage := func(s backend.Spec) (func(), error) { return e.stage(s, wpin, gpin, cpin) }
 	files := rec.FenceFiles(e.cfg.Machine, res.Settings, res.MCP)
 	minted, err := e.mintFwd(rec, &spec, stderr)
 	if err != nil {
@@ -261,10 +269,11 @@ func (e *env) mintFwd(rec *start.Record, spec *backend.Spec, stderr io.Writer) (
 	return true, nil
 }
 
-// stage makes the two mountpoints under the generation directory and binds the pinned
-// directories onto them: nosuid, nodev, the gitdir read-only. The gitdir's ownership and mode
-// walk then runs on the staged mount, which is the inode that will be mounted into the fence.
-func (e *env) stage(s backend.Spec, w, g *pinned) (func(), error) {
+// stage makes the mountpoints under the generation directory and binds the pinned directories onto
+// them: nosuid, nodev, the gitdir and the commondir (a linked worktree's, c; nil for none) read-only.
+// The ownership and mode walk then runs on the staged mounts, which are the inodes that will be
+// mounted into the fence.
+func (e *env) stage(s backend.Spec, w, g, c *pinned) (func(), error) {
 	// before the new generation sees the worktree: whatever the last one left with a setid bit
 	if _, err := e.d.Strip(w.f, s.Uid, e.logf); err != nil {
 		return nil, fmt.Errorf("clearing setid bits in the workdir: %w", err)
@@ -294,7 +303,15 @@ func (e *env) stage(s backend.Spec, w, g *pinned) (func(), error) {
 			rollback()
 			return nil, err
 		}
-		if err := backend.CheckGitDirOwned(s.MountGitDir, s.Uid); err != nil {
+		staged := ""
+		if c != nil {
+			if err := bind(c, s.MountCommonDir, true); err != nil {
+				rollback()
+				return nil, err
+			}
+			staged = s.MountCommonDir
+		}
+		if err := backend.CheckStagedGitDirOwned(s.MountGitDir, staged, s.Uid); err != nil {
 			rollback()
 			return nil, refuse("%v", err)
 		}
@@ -536,12 +553,12 @@ func (d *dockerBackend) runner(sessions string) *backend.Runner {
 	return &backend.Runner{Docker: d.docker, SessionsDir: sessions, Unstage: d.unstage}
 }
 
-// unstage unmounts the two staging mountpoints of a generation (a run that died leaves them).
+// unstage unmounts the staging mountpoints of a generation (a run that died leaves them).
 func (d *dockerBackend) unstage(s backend.Spec) {
 	if d.mounter == nil {
 		return
 	}
-	for _, n := range []string{"wt", "gd"} {
+	for _, n := range []string{"wt", "gd", "cd"} {
 		t := filepath.Join(s.GenDir(), n)
 		d.mounter.Unmount(t)
 		os.Remove(t)

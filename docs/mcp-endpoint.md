@@ -9,6 +9,7 @@ covers:
   - internal/mcp/endpoint.go
   - internal/mcp/peer.go
   - internal/mcp/main.go
+  - internal/mcpserve/mcpserve.go
   - internal/mcp/wrap.go
   - internal/mcp/peercred_linux.go
   - units/systemd/ccsbx-mcp-wrap@.service
@@ -193,3 +194,28 @@ None of the step 1 choices is irreversible. The registry format, log fields and 
 change with a rebuild. The decide API is shared with the policy server, so changing it means a
 `v:2` that both sides accept. That is a coordination cost, not a one-way door. Irreversibles
 (a)–(d) in the plan still hold, and step 1 builds on (a) and (d).
+
+## Our own servers: action + entity, and `can`
+
+Irreversible (c): our own servers (k8s-ops and db-ops, plan steps 3 and 4) name their tools as an
+action on an entity, and each server has a `can` tool. `internal/mcpserve` is the small stdio
+MCP server they are built on. It enforces the convention when the server starts, so a server
+that breaks it doesn't run.
+
+- **Tools.** A tool's name is the action (`rollout_restart`, `logs`, `get_pods`). Its arguments
+  are typed (string with an optional enum, integer, boolean), and at least one is marked
+  `Entity`: it names what the action acts on. A call with an undeclared argument, a wrong type,
+  a value outside the enum or a missing required argument is a tool error, and the tool doesn't
+  run. Tools say `readOnlyHint`/`destructiveHint`.
+- **`can`.** Every server lists `can` with `{"action": <one of its tool names>, "entity":
+  {<that tool's Entity arguments only>}}`. It answers `structuredContent`
+  `{"verdict": "yes"|"no"|"unverified", "reason", "as"}`. `as` is the identity checked (the
+  service account, the DB role). A tool without a check answers `unverified`, and so does any
+  answer other than yes/no. `can` never runs the action. In Tomas's note, the agent's planning
+  skill calls it to propose a policy that grants no more than the user may do. What can't be
+  checked is marked unverified in the plan. The policy server needs no downstream credential.
+- **Behind the endpoint.** A server built on this runs as a wrapped stdio server (step 2) under
+  its own uid. Its `can` calls go through the checker like any `tools/call`, as action
+  `mcp__<server>__can`. The policy server's templates should allow `can` wherever they allow
+  discovery.
+

@@ -30,6 +30,34 @@ type Profile struct {
 	// HarnessArgs are the flags a remote start may pass the harness (e.g. "--model"); a flag not listed, or a
 	// bare word that is not the value of one, is refused. None listed = no harness_args from a remote caller.
 	HarnessArgs []string `json:"harness_args,omitempty"`
+	// MCP are the MCP servers this profile grants (docs/mcp-layer-path.md step 7): each must be in the
+	// endpoint's registry when a session starts, and the endpoint refuses any other server for a session
+	// of this profile. "ccf" (the in-image server) may be listed; it is always there anyway.
+	MCP []string `json:"mcp,omitempty"`
+}
+
+var mcpNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,40}$`)
+
+// MCPServers are the granted servers other than the in-image "ccf", in profile order.
+func (p *Profile) MCPServers() []string {
+	var out []string
+	for _, n := range p.MCP {
+		if n != "ccf" {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// GrantsMCP reports whether the profile grants MCP server name (never "ccf": that one is not behind
+// the endpoint).
+func (p *Profile) GrantsMCP(name string) bool {
+	for _, n := range p.MCPServers() {
+		if n == name {
+			return true
+		}
+	}
+	return false
 }
 
 var grantRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
@@ -96,6 +124,13 @@ func (p *Profile) Validate() error {
 		if !flagRe.MatchString(f) {
 			return fmt.Errorf("profile %s: harness_args entry %q is not a --flag", p.Name, f)
 		}
+	}
+	seen := map[string]bool{}
+	for _, n := range p.MCP {
+		if !mcpNameRe.MatchString(n) || seen[n] {
+			return fmt.Errorf("profile %s: mcp entry %q is not a server name or is listed twice", p.Name, n)
+		}
+		seen[n] = true
 	}
 	if p.E2E != (len(p.Name) >= 4 && p.Name[:4] == "e2e-") {
 		return fmt.Errorf("profile %s: e2e=%v must match the e2e- name prefix", p.Name, p.E2E)

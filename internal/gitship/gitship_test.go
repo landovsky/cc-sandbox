@@ -665,3 +665,31 @@ func TestDirectModeWithoutATokenIsNoCredential(t *testing.T) {
 		t.Fatal("pushed without the configured credential")
 	}
 }
+
+// context: the PR is opened with the OWNER's token, so GitHub reads its text as the owner's own. A
+// fence that writes "@someone" pings a real person in the owner's name, and "Closes #12" closes the
+// owner's issue on merge. Both are side effects the agent must not get by writing prose; inside a code
+// span GitHub does neither, and the words stay readable.
+func TestPRTextCannotMentionPeopleOrCloseIssuesAsTheOwner(t *testing.T) {
+	body := "Thanks @octocat and @acme/security-team.\nCloses #12, fixes acme/widget#3\nResolved: #4\nmail me at a@b.org\nalready `@quoted`"
+	b, _ := json.Marshal(map[string]any{"type": "git.pr", "title": "cc @octocat: fixes #9", "body": body})
+	title, text, _, c := ParsePR(b, DefaultMaxTitle, DefaultMaxBody)
+	if c != "" {
+		t.Fatalf("refused: %s", c)
+	}
+	for _, s := range []string{title, text} {
+		for _, live := range []string{" @octocat", " @acme/", "Closes #", "fixes acme/", "Resolved: #", "fixes #"} {
+			if strings.Contains(s, live) {
+				t.Fatalf("%q still reaches GitHub live in %q", live, s)
+			}
+		}
+	}
+	for _, want := range []string{"`@octocat`", "`@acme/security-team`", "Closes `#12`", "fixes `acme/widget#3`", "Resolved: `#4`", "a@b.org", "already `@quoted`"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("body is missing %q (the text must stay readable): %q", want, text)
+		}
+	}
+	if title != "cc `@octocat`: fixes `#9`" {
+		t.Fatalf("title: %q", title)
+	}
+}

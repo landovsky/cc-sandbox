@@ -226,6 +226,10 @@ shim_refusals() {
   refused "$img" log --output=/tmp/pwned || return 1
   refused "$img" diff --output /tmp/pwned || return 1
   refused "$img" grep -O sh x || return 1
+  refused "$img" pr || return 1                              # a PR needs a title
+  refused "$img" pr -t x --repo evil/x || return 1           # the host picks repo, head and base
+  refused "$img" pr -t x --head main || return 1
+  refused "$img" pr -t x --base main || return 1
   return 0
 }
 # shim_allowed <image>: the legitimate cases, with their effects checked.
@@ -246,6 +250,8 @@ line2 -x	tab '$'\x01''end' got
   o=$(shim_run "$img" push origin work); echo "$o" | grep -q '"refspec":"work"' || { echo "push work: $o"; return 1; }
   o=$(shim_run "$img" push -u origin work); echo "$o" | grep -q '"set_upstream":true' || { echo "push -u: $o"; return 1; }
   o=$(shim_run "$img" push --set-upstream origin work:refs/heads/feature/x); echo "$o" | grep -q '"set_upstream":true' || { echo "push --set-upstream: $o"; return 1; }
+  o=$(shim_run "$img" pr -t 'Fix $(x)' -b 'body' --draft)
+  echo "$o" | grep -q 'REQ:{"type":"git.pr","title":"Fix $(x)","body":"body","draft":true}' || { echo "pr request is wrong: $o"; return 1; }
   # reads pass through, with the real output
   o=$(shim_run "$img" log --oneline); echo "$o" | grep -q 'first commit' || { echo "log: $o"; return 1; }
   o=$(shim_run "$img" status --short); echo "$o" | grep -q '^rc=0$' || { echo "status: $o"; return 1; }

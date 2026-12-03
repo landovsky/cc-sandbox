@@ -54,20 +54,29 @@ type Request struct {
 type Reply struct {
 	Rid    string `json:"rid"`
 	ID     string `json:"id"`
-	Status string `json:"status"` // queued|ok|refused|error|stale
-	Result any    `json:"result,omitempty"`
-	Seq    int    `json:"seq,omitempty"`
+	Status string `json:"status"` // queued|ok|refused|error|stale; "" from a Handler: Deferred
+
+	Result any `json:"result,omitempty"`
+	Seq    int `json:"seq,omitempty"`
 }
 
 // Handler answers one stamped request. M4's queue and U3b's delivery plug in here.
+//
+// A handler whose work takes seconds (a git push) returns Deferred: Scan then writes no reply, and the
+// handler writes the one final answer itself, later, with WriteReply. That keeps one slow request
+// from stalling every other outbox's scan, and gives the fence one reply, not "queued" then the result
+// (the git shim stops waiting at the first reply it sees).
 type Handler func(Request) Reply
+
+// Deferred is the Reply a Handler returns when it will write the answer itself.
+var Deferred = Reply{Status: ""}
 
 // Types are the request types the fence may send (plan §4.2).
 var Types = map[string]bool{
 	"ccf.outcome": true, "ccf.subtask": true, "ccf.checkpoint": true, "ccf.rename": true,
 	"ccf.mark": true, "ccf.done": true, "ccf.cctask": true, "ccf.question": true,
 	"msg.send": true, "msg.reply": true,
-	"git.commit": true, "git.push": true,
+	"git.commit": true, "git.push": true, "git.pr": true,
 	"grant.request": true,
 }
 
@@ -445,6 +454,9 @@ func (h *Hostd) scanOne(gdir, sid, gen string, rec *start.Record, box *outbox, s
 		box.seen[n] = ino
 		st.Accepted++
 		rep := h.Cfg.Handler(req)
+		if rep.Status == "" {
+			continue // Deferred: the handler answers later
+		}
 		rep.Rid, rep.ID = rid, id
 		h.reply(gdir, rep)
 	}

@@ -17,6 +17,10 @@
 #                                  configured remote NAME (never a URL), REFSPEC SRC or SRC:DST of plain
 #                                  ref characters: no '+' (force), no empty source (delete), no flags,
 #                                  and never main/master as the destination
+#   git pr -t TITLE [-b BODY | -F FILE] [--draft]
+#                                  request {"type":"git.pr","title":..,"body":..,"draft":bool}: the host
+#                                  opens a PR from the session's own branch (push it first); the host
+#                                  picks repo, head and base, the fence only the text
 #   anything else                  refused with exit 1 and a message
 # Recipes: CCSBX_OUT / CCSBX_IN override the outbox/inbox (tests); CCSBX_GIT_TIMEOUT seconds to wait
 # for the answer (default 120). A reply must appear whole (the host writes a temp file and renames
@@ -89,10 +93,10 @@ case "$VERB" in
     check_read_args "$@"; exec "$REAL" "$@" ;;
   reflog)
     case "$(sub_after_verb "$@")" in ""|show|list|exists) check_read_args "$@"; exec "$REAL" "$@";; *) refuse "reflog $(sub_after_verb "$@") is not allowed in the fence";; esac ;;
-  commit|push)
+  commit|push|pr)
     [ "$NSKIP" -eq 0 ] || refuse "$VERB takes no global options in the fence"
     ;;
-  *) refuse "$VERB is not available in the fence; reads, 'git commit' and 'git push' are. (The host does the writing.)" ;;
+  *) refuse "$VERB is not available in the fence; reads, 'git commit', 'git push' and 'git pr' are. (The host does the writing.)" ;;
 esac
 
 # --- build the request -------------------------------------------------------------------------
@@ -142,6 +146,19 @@ case "$VERB" in
     fi
     [ -z "$refspec" ] || [ -n "$remote" ] || refuse "push: a refspec needs a remote"
     body=$(jq -cn --arg r "$remote" --arg s "$refspec" --argjson u "$upstream" '{type:"git.push",remote:$r,refspec:$s,set_upstream:$u}') ;;
+  pr)
+    title=""; prbody=""; draft=false
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -t|--title) [ $# -ge 2 ] || refuse "pr: $1 needs a title"; title=$2; shift 2;;
+        -b|--body) [ $# -ge 2 ] || refuse "pr: $1 needs a body"; prbody=$2; shift 2;;
+        -F|--body-file) [ $# -ge 2 ] || refuse "pr: $1 needs a file"; prbody=$(cat -- "$2") || refuse "pr: cannot read $2"; shift 2;;
+        --draft) draft=true; shift;;
+        *) refuse "pr: only -t TITLE, -b BODY, -F FILE and --draft are supported (got '$1'); the host picks repo, head and base";;
+      esac
+    done
+    [ -n "$title" ] || refuse "pr: -t TITLE is required"
+    body=$(jq -cn --arg t "$title" --arg b "$prbody" --argjson d "$draft" '{type:"git.pr",title:$t,body:$b,draft:$d}') || refuse "pr: cannot encode the request" ;;
 esac
 
 # --- send it and wait for the answer -------------------------------------------------------------

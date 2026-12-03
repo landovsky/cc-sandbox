@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# e2e/08-policy-call — one approved policy checked on a fenced session's tool call, end to end, in DIRECT mode (cc-sandbox:#566a).
+# Why: the policy server and the MCP endpoint are proven pairwise (tests/policy-mcp-test.sh: endpoint + policy server, the
+# unfenced caller; internal/mcp/fenced_test.go: fwd + endpoint in one Go process). Nothing ran the whole fenced path with real
+# processes: a fence, its forwarder, the endpoint checking the session pass, the policy server, a tool server. This does.
+#
+# The path:  fence (profile e2e-mcp, grants MCP server "e2e-fake") --http://fwd:8080/mcp/e2e-fake--> fwd (adds the pass and a
+#   proof for aud ccsbx-mcp) --> `ccsbx mcp serve --listen` (verifies the pass, checks the profile's grant, asks the decider)
+#   --> `ccsbx-policy serve` (temp socket, TEST TOTP seed) ... allow --> a tiny fake MCP server that counts the calls it got.
+# The stub agent: no model. `docker exec` runs python3 in the fence; it reads the URL from the fence's managed-mcp.json (what
+# Claude Code would use) and sends JSON-RPC tools/call. The proposal goes the way an agent's does: a grant.request in the
+# session's outbox, which hostd (direct mode) stamps with the principal (sid/gen/profile) and proposes at the policy server.
+#
+# Checks (TAP): no policy -> denied, nothing reaches the tool · proposed via hostd grant.request -> pending -> still denied ·
+#   approved with a code (test seed) -> allowed, reaches the tool exactly once · a call outside the policy (other argument,
+#   other tool) -> denied · policy revoked -> denied · generation revoked (signed revoke at the endpoint's owner listener, as
+#   hostd does) -> an open stream is cut and the next call is refused 401 · the audit and the endpoint log carry the ids
+#   (request_id, sid/gen, proposal id) and no argument value.
+# Direct mode = docker as the caller, every service as the caller's uid (admin = proposer = decider): NOT EVIDENCE. Its twin
+# after Gate M is e2e/policy-call-installed (real install, real phone code; docs/install-sitting.md §8b).
+#
+# Tunables (env; --help prints this and runs nothing): E2E_IMAGE (the fence image; it runs the fence, the endpoint's container
+#   and fwd; default ccsbx-fence:dev, never pulled), CCSBX_BIN, GO (builds e2e/revokesign; default ~/.local/go/bin/go),
+#   E2E_KEEP / E2E_ROOT (keep the realm: e2e/lib.sh). Logs in $E2E_ROOT: hostd.log, policy.log, policy/audit.jsonl,
+#   mcpd/mcp.log (the endpoint's JSON lines), mcpd/door.log, mcpd/upstream.calls, fwd.log.
+# Docker objects: the fence ccsbx-<sid>-g1 and its network, ccsbx-fwd-<pid>, ccsbx-door-<pid> (endpoint + fake tool),
+#   the --internal network ccsbx-e2edoors-<pid>; all removed by exact name at exit (e2e/lib.sh, tests/fence-cleanup.sh).
+case "${1:-}" in -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; esac
+set -u
+# shellcheck disable=SC1091
+. "$(cd "$(dirname "$0")" && pwd)/lib.sh"
+e2e_init
+HOSTD="$REPO/bin/ccsbx-hostd" POLICY="$REPO/bin/ccsbx-policy" GO="${GO:-$HOME/.local/go/bin/go}"
+SERVER=e2e-fake PROFILE=e2e-mcp
+
+why=""
+have_image || why="the fence image $E2E_IMAGE (image/build.sh)"
+[ -z "$why" ] && [ ! -x "$HOSTD" ] && why="bin/ccsbx-hostd (make build)"
+[ -z "$why" ] && [ ! -x "$POLICY" ] && why="bin/ccsbx-policy (make build)"
+[ -z "$why" ] && [ ! -x "$GO" ] && why="the go toolchain at $GO (builds e2e/revokesign; set GO)"
+[ -z "$why" ] && ! "$CCSBX" mcp serve --help >/dev/null 2>&1 && why="ccsbx mcp serve in $CCSBX"
+if [ -n "$why" ]; then bad "the policy call can run in direct mode" "needs $why"; exit 0; fi
+mkdir -p "$E2E_ROOT/bin"
+"$GO" build -o "$E2E_ROOT/bin/revokesign" "$REPO/e2e/revokesign" 2>"$E2E_ROOT/revokesign.err" \
+  || { bad "build e2e/revokesign" "$(cat "$E2E_ROOT/revokesign.err")"; exit 0; }
+
+# ---- the policy server: a test-only TOTP seed stands in for Tomas's phone; this uid is admin, proposer (hostd) and decider
+PSDIR="$E2E_ROOT/psock"; mkdir -p -m 0700 "$PSDIR"; PSOCK="$PSDIR/policy.sock"; ST="$E2E_ROOT/policy"
+"$POLICY" totp enroll --store "$ST" >/dev/null 2>"$E2E_ROOT/enroll.err" || { bad "ccsbx-policy totp enroll (test seed)" "$(cat "$E2E_ROOT/enroll.err")"; exit 0; }
+me="$(id -u)"
+"$POLICY" serve --socket "$PSOCK" --store "$ST" --admin-uids "$me" --propose-uids "$me" --decide-uids "$me" >"$E2E_ROOT/policy.log" 2>&1 & E2E_PIDS+=("$!")
+e2e_wait 10 test -S "$PSOCK" || { bad "ccsbx-policy serve comes up" "$(tail -3 "$E2E_ROOT/policy.log")"; exit 0; }
+
+# ---- hostd (direct) proposing at the policy server, then the session (profile e2e-mcp) in its fence, running `cat`
+D="$E2E_ROOT/dstate"; mkdir -p "$D"; export CCSBX_STATE="$D"
+"$HOSTD" run --state "$D" --run-dir "$D" --root direct --machine hp-ubuntu --interval 100ms --worktree-root /var/tmp \
+  --local-socket "$D/hostd.sock" --tmux-socket "e2e-$$" --policy-socket "$PSOCK" >"$E2E_ROOT/hostd.log" 2>&1 & E2E_PIDS+=("$!")
+e2e_wait 15 test -S "$D/hostd.sock" || { bad "ccsbx-hostd run comes up" "$(tail -3 "$E2E_ROOT/hostd.log")"; exit 0; }
+# the pane's `ccsbx run` compiles the managed settings with an mcp route (CCSBX_MCP_URL = its --mcp-url)
+export CCSBX_IMAGE="$E2E_IMAGE" CCSBX_BASE_URL=http://fwd:8080/stub CCSBX_MCP_URL=http://fwd:8080/mcp
+spec e2e:policy lid-pc1 "s/\"e2e-default\"/\"$PROFILE\"/" > "$E2E_ROOT/pc.json"
+out="$("$CCSBX" start --json --spec "$E2E_ROOT/pc.json" --run-cmd "cat" 2>&1)"; sid="$(e2e_sid "$out")"
+c="ccsbx-$sid-g1"
+if [ -z "$sid" ] || ! e2e_wait 40 docker inspect "$c"; then bad "the session starts in its fence on profile $PROFILE" "$out"; exit 0; fi
+
+# ---- the pass, the keyring, the endpoint + fake tool server (one door container on a scratch --internal doors network), fwd
+"$CCSBX" token mint --key-file "$E2E_ROOT/dev.key" --sub "tomas/hp-ubuntu/$sid/g1" --label e2e --billing stub --profile "$PROFILE" \
+  --aud ccsbx-mcp --fwd-secrets > "$E2E_ROOT/secrets.json" 2>"$E2E_ROOT/mint.err" || { bad "mint the session pass (aud ccsbx-mcp)" "$(cat "$E2E_ROOT/mint.err")"; exit 0; }
+chmod 0600 "$E2E_ROOT/dev.key" "$E2E_ROOT/secrets.json"
+"$CCSBX" token pubkey --key-file "$E2E_ROOT/dev.key" --owners tomas --machines hp-ubuntu --profiles 'e2e-*' --billings stub > "$E2E_ROOT/keyring" \
+  || { bad "the keyring for the endpoint" ""; exit 0; }
+M="$E2E_ROOT/mcpd"; mkdir -p -m 0700 "$M" "$M/reg"; chmod 0700 "$M/reg"; : > "$M/upstream.calls"
+"$CCSBX" mcp add "$SERVER" --url http://127.0.0.1:9000/mcp --registry "$M/reg" >/dev/null 2>"$M/add.err" \
+  || { bad "register $SERVER in a scratch registry" "$(cat "$M/add.err")"; exit 0; }
+cat > "$M/fake.py" <<'EOF'
+# the fake MCP server: answers tools/call, logs each one it gets (tool name only) to the calls file; "follow" is a stream
+# that stays open until the endpoint cuts it
+import http.server, json, sys, time
+calls = sys.argv[2]
+def note(s):
+    with open(calls, "a") as f: f.write(s + "\n")
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        m, p = req.get("method"), req.get("params") or {}
+        if m == "tools/call" and p.get("name") == "follow":
+            note("follow")
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.send_header("Cache-Control", "no-cache"); self.end_headers()
+            try:
+                while True:
+                    self.wfile.write(b'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}\n\n'); self.wfile.flush(); time.sleep(0.5)
+            except Exception:
+                note("follow-closed"); return
+        if m == "tools/call":
+            note(p.get("name", "?"))
+            res = {"content": [{"type": "text", "text": "UPSTREAM-OK"}]}
+        elif m == "tools/list":
+            res = {"tools": [{"name": n, "inputSchema": {"type": "object"}} for n in ("logs", "follow", "delete")]}
+        else:
+            res = {}
+        body = json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": res}).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body)))
+        self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+EOF
+dn="ccsbx-e2edoors-$$" dc="ccsbx-door-$$" bin="$(readlink -f "$CCSBX")"
+echo "$dn" >> "$E2E_ROOT/nets"
+docker network create --internal "$dn" >/dev/null || { bad "the scratch doors network $dn" ""; exit 0; }
+dip="$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$dn" | python3 -c 'import ipaddress,sys; print(ipaddress.ip_network(sys.stdin.read().strip())[10])')"
+echo "$dc" >> "$E2E_ROOT/extras"
+# --user: the endpoint runs as this uid (the policy server's decider here); on hp it is the uid ccsbx-mcp
+docker run -d --rm --name "$dc" --user "$me:$(id -g)" --network "name=$dn,ip=$dip" \
+  -v "$bin:/ccsbx:ro" -v "$E2E_ROOT/keyring:/keyring:ro" -v "$M:/e" -v "$PSDIR:/psock" "$E2E_IMAGE" sh -c \
+  'python3 -I /e/fake.py 9000 /e/upstream.calls & exec /ccsbx mcp serve --listen "$0:8083" --keyring /keyring --state /e/state.json \
+     --owner-listen 127.0.0.1:8093 --recheck 1s --registry /e/reg --policy-socket /psock/policy.sock --log /e/mcp.log' "$dip" \
+  > "$M/door.cid" 2>"$M/door.err" || { bad "the endpoint's container starts" "$(cat "$M/door.err")"; exit 0; }
+if ! e2e_wait 20 sh -c "docker logs '$dc' 2>&1 | grep -q 'fenced endpoint on'"; then
+  bad "the MCP endpoint comes up on the doors network (fenced listener, session pass)" "$(docker logs "$dc" 2>&1 | tail -5)"; exit 0
+fi
+echo "ccsbx-fwd-$$" >> "$E2E_ROOT/extras"
+docker run --rm -i --name "ccsbx-fwd-$$" --network "name=ccsbx-net-$sid-g1,alias=fwd" --network "$dn" -v "$bin:/ccsbx:ro" "$E2E_IMAGE" \
+  /ccsbx fwd --listen :8080 --door "mcp=http://$dip:8083" < "$E2E_ROOT/secrets.json" > "$E2E_ROOT/fwd.log" 2>&1 & E2E_PIDS+=("$!")
+e2e_wait 20 grep -q "serving .*:8080" "$E2E_ROOT/fwd.log" || { bad "fwd comes up beside the fence" "$(tail -3 "$E2E_ROOT/fwd.log")"; exit 0; }
+ok "the session $sid runs fenced on $PROFILE; fwd routes /mcp/ to the endpoint (session pass), which asks ccsbx-policy (test seed) and fronts the fake server $SERVER"
+
+# ---- the stub agent: python3 in the fence, the URL from the managed MCP config Claude Code would read
+AGENT='import json, sys, urllib.request, urllib.error
+srv, tool, args, rid = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), sys.argv[4]
+cfg = json.load(open("/etc/claude-code/managed-mcp.json"))
+url = cfg["mcpServers"][srv]["url"]
+body = json.dumps({"jsonrpc": "2.0", "id": int(rid), "method": "tools/call", "params": {"name": tool, "arguments": args}}).encode()
+req = urllib.request.Request(url, data=body, method="POST", headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+try:
+    r = urllib.request.urlopen(req, timeout=20)
+    print("HTTP", r.status, flush=True)
+    for line in r:
+        print(line.decode().rstrip(), flush=True)
+    print("CLOSED eof", flush=True)
+except urllib.error.HTTPError as e:
+    print("HTTP", e.code, e.read().decode()[:300], flush=True)
+except Exception as e:
+    print("CLOSED", type(e).__name__, e, flush=True)'
+echo 10 > "$E2E_ROOT/rpc.id"
+call() { local n; n=$(( $(cat "$E2E_ROOT/rpc.id") + 1 )); echo "$n" > "$E2E_ROOT/rpc.id"; docker exec "$c" python3 -I -c "$AGENT" "$SERVER" "$1" "$2" "$n" 2>&1; }   # each call its own JSON-RPC id (call runs in $(...))
+calls() { grep -vc -e "^follow-closed$" -e "^$" "$M/upstream.calls"; }   # tool calls that reached the server (not the close notes)
+mu="$(docker exec "$c" python3 -I -c 'import json; print(json.load(open("/etc/claude-code/managed-mcp.json"))["mcpServers"]["'"$SERVER"'"]["url"])' 2>&1)"
+[ "$mu" = "http://fwd:8080/mcp/$SERVER" ] && ok "the fence's managed MCP config names $SERVER at $mu (the profile's grant, compiled by ccsbx run)" \
+  || bad "the managed MCP config routes $SERVER through fwd" "$mu"
+
+r="$(call logs '{"app":"pharmacy"}')"
+case "$r" in *"denied by policy: no_policy"*) [ "$(calls)" = 0 ] && ok "[stub agent] no policy: tools/call logs is denied (no_policy) and nothing reaches the tool" || bad "no policy: denied but the tool was called" "$r";;
+  *) bad "[stub agent] no policy: the tools/call is denied (no_policy)" "$r | fwd: $(tail -2 "$E2E_ROOT/fwd.log") | mcp: $(tail -2 "$M/mcp.log")";; esac
+
+# ---- the proposal: a grant.request in the outbox (as the fence's shell would write it); hostd stamps the principal
+greq() {
+  docker exec -i "$c" sh -c "cat > /run/ccsbx/out/requests/.g.tmp && mv /run/ccsbx/out/requests/.g.tmp /run/ccsbx/out/requests/$1.json"
+  e2e_wait 20 test -s "$D/s/$sid/g1/in/replies/$1.json"; cat "$D/s/$sid/g1/in/replies/$1.json" 2>/dev/null
+}
+CEDAR="permit (principal, action == Action::\"mcp__${SERVER}__logs\", resource) when { context.args.app == \"pharmacy\" };
+permit (principal, action == Action::\"mcp__${SERVER}__follow\", resource);"
+gr="$(python3 -c 'import json,sys; print(json.dumps({"v":1,"type":"grant.request","rid":"pc1","sid":"sforged1","data":{"policy":sys.argv[1],"why":"e2e 08-policy-call"}}))' "$CEDAR" | greq pc1)"
+pid="$(jget result.id <<<"$gr" 2>/dev/null)"
+[ "$(jget result.state <<<"$gr" 2>/dev/null)" = pending ] && [ -n "$pid" ] && ok "[stub agent] grant.request through hostd (direct) becomes proposal $pid, pending for Tomas" || bad "the grant.request becomes a pending proposal" "$gr | $(tail -3 "$E2E_ROOT/hostd.log")"
+sh_="$("$POLICY" show "$pid" --socket "$PSOCK" --json 2>&1)"
+[ "$(jget key <<<"$sh_" 2>/dev/null)" = "$sid/g1" ] && ok "the proposal is bound to $sid/g1 by hostd's stamp (the body's sid sforged1 is ignored)" || bad "the proposal's principal is hostd's stamp" "$sh_"
+r="$(call logs '{"app":"pharmacy"}')"
+case "$r" in *"denied by policy: no_policy"*) [ "$(calls)" = 0 ] && ok "[stub agent] pending is not approved: the same call is still denied, the tool not called" || bad "pending: denied but the tool was called" "$r";;
+  *) bad "a pending proposal must not allow" "$r";; esac
+
+# ---- Tomas approves: the digest from show, a code from the (test) seed
+code="$(python3 -I - "$ST/totp.seed" <<'EOF'
+import base64, hmac, hashlib, struct, sys, time
+s = open(sys.argv[1]).read().strip(); s += "=" * (-len(s) % 8)
+h = hmac.new(base64.b32decode(s), struct.pack(">Q", int(time.time()) // 30), hashlib.sha1).digest(); o = h[-1] & 15
+print("%06d" % ((struct.unpack(">I", h[o:o+4])[0] & 0x7fffffff) % 1000000))
+EOF
+)"
+dg="$(jget digest <<<"$sh_" 2>/dev/null)"
+out="$(printf '%s\n' "$code" | "$POLICY" approve "$pid" --digest "$dg" --socket "$PSOCK" 2>&1)"
+case "$out" in *"APPROVED $pid"*) ok "approved with the digest from show and a TOTP code (test seed standing in for the phone)";; *) bad "approve $pid" "$out";; esac
+st="$(python3 -c 'import json; print(json.dumps({"v":1,"type":"grant.request","rid":"pc2","data":{"op":"status","id":"'"$pid"'"}}))' | greq pc2)"
+[ "$(jget result.state <<<"$st" 2>/dev/null)" = approved ] && ok "[stub agent] grant.request status through hostd: $pid is approved" || bad "the status op says approved" "$st"
+
+r="$(call logs '{"app":"pharmacy"}')"
+case "$r" in *UPSTREAM-OK*) [ "$(calls)" = 1 ] && ok "[stub agent] approved: the call is allowed and reaches the tool exactly once" || bad "allowed, but the tool counted $(calls) calls" "$r";;
+  *) bad "[stub agent] after approval the call is allowed" "$r | mcp: $(tail -2 "$M/mcp.log")";; esac
+r="$(call logs '{"app":"argval-outside-7731"}')"
+case "$r" in *"denied by policy: not_permitted"*) [ "$(calls)" = 1 ] && ok "[stub agent] outside the policy (another app): denied, not_permitted, the tool not called" || bad "outside: denied but the tool was called" "$r";;
+  *) bad "[stub agent] a call outside the policy's condition is denied" "$r";; esac
+r="$(call delete '{"app":"pharmacy"}')"
+case "$r" in *"denied by policy: not_permitted"*) [ "$(calls)" = 1 ] && ok "[stub agent] outside the policy (a tool it does not name): denied, the tool not called" || bad "other tool: the tool was called" "$r";;
+  *) bad "[stub agent] a tool the policy does not name is denied" "$r";; esac
+
+# ---- an open stream (allowed), then the policy revoked: new calls denied
+docker exec "$c" python3 -I -c "$AGENT" "$SERVER" follow '{}' 99 > "$E2E_ROOT/follow.out" 2>&1 & E2E_PIDS+=("$!"); fpid=$!
+e2e_wait 15 grep -q progress "$E2E_ROOT/follow.out" && ok "[stub agent] an allowed streaming call (follow) is open through fwd and the endpoint" || bad "the follow stream opens" "$(cat "$E2E_ROOT/follow.out")"
+out="$("$POLICY" revoke "$pid" --reason e2e --socket "$PSOCK" 2>&1)"
+before="$(calls)"
+r="$(call logs '{"app":"pharmacy"}')"
+case "$r" in *"denied by policy: no_policy"*) [ "$(calls)" = "$before" ] && ok "[stub agent] policy revoked: the call that was allowed is denied again (no_policy), the tool not called" || bad "revoked: the tool was called" "$r";;
+  *) bad "[stub agent] after the policy's revoke the call is denied" "$out | $r";; esac
+
+# ---- the generation revoked at the endpoint (what hostd does when a generation ends): the open stream is cut, calls refused
+open_before=no; grep -q '^CLOSED' "$E2E_ROOT/follow.out" || grep -q follow-closed "$M/upstream.calls" || open_before=yes
+mapfile -t rv < <("$E2E_ROOT/bin/revokesign" --key-file "$E2E_ROOT/dev.key" --sid "$sid" --gen 1)
+rs="$(docker exec "$dc" python3 -I -c 'import sys, urllib.request
+req = urllib.request.Request("http://127.0.0.1:8093/_ccsbx/revoke", data=sys.argv[2].encode(), method="POST", headers={"X-Ccsbx-Revoke": sys.argv[1], "Content-Type": "application/json"})
+print(urllib.request.urlopen(req, timeout=5).status)' "${rv[0]:-}" "${rv[1]:-}" 2>&1)"
+[ "$rs" = 204 ] && ok "the endpoint takes the signed revoke of $sid/g1 on its owner listener (204)" || bad "the signed revoke is accepted" "$rs"
+# open until the revoke (so the cut is the revoke's doing), then closed at both ends: the agent's read ends, the endpoint logs
+# cut-revoked, and the tool server sees its stream closed (nothing left streaming upstream)
+if [ "$open_before" = yes ] && e2e_wait 15 grep -q '^CLOSED' "$E2E_ROOT/follow.out" \
+   && e2e_wait 5 sh -c "grep '\"event\":\"done\"' '$M/mcp.log' | grep '\"tool\":\"follow\"' | grep -q '\"result\":\"cut-revoked\"'" \
+   && e2e_wait 5 grep -q follow-closed "$M/upstream.calls"; then
+  ok "revoked generation: the stream open until then is cut within the recheck (endpoint: cut-revoked; the agent's read ended; the tool server saw it close)"
+else bad "the open stream of the revoked generation is cut" "open before the revoke: $open_before | agent: $(tail -2 "$E2E_ROOT/follow.out") | mcp: $(grep follow "$M/mcp.log" | tail -2) | tool: $(tr '\n' ' ' < "$M/upstream.calls")"; fi
+kill "$fpid" 2>/dev/null
+before="$(calls)"
+r="$(call logs '{"app":"pharmacy"}')"
+case "$r" in "HTTP 401"*) [ "$(calls)" = "$before" ] && ok "[stub agent] revoked generation: the next call is refused at the pass (401), the tool not called" || bad "401 but the tool was called" "$r";;
+  *) bad "[stub agent] a revoked generation's call is refused (401)" "$r";; esac
+
+# ---- the trail: ids everywhere, argument values nowhere
+aud="$ST/audit.jsonl" ml="$M/mcp.log"
+for ev in propose approve revoke; do
+  python3 -c 'import json,sys
+ev,pid=sys.argv[1:3]
+sys.exit(0 if any(json.loads(l).get("event")==ev and json.loads(l).get("id")==pid for l in open(sys.argv[3]) if l.strip()) else 1)' "$ev" "$pid" "$aud" 2>/dev/null \
+    && ok "audit: the $ev line names proposal $pid" || bad "audit has the $ev line for $pid" "$(tail -3 "$aud")"
+done
+tr="$(python3 - "$aud" "$ml" "$sid" <<'EOF'
+import json, sys
+aud = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+ml = [json.loads(l) for l in open(sys.argv[2]) if l.strip()]
+sid = sys.argv[3]
+dec = [e for e in aud if e.get("event") == "decide"]
+asked = [e for e in ml if e.get("event") == "decision" and e.get("decider", "").startswith("policy")]
+why = []
+if not dec: why.append("no decide lines in the audit")
+if len(asked) < 7: why.append("only %d endpoint decision lines asked the policy server (want 7: the calls this run made before the pass was revoked)" % len(asked))
+if any(e.get("key") != sid + "/g1" for e in dec): why.append("a decide line without key %s/g1" % sid)
+ids = {e.get("request_id") for e in dec}
+if not all(e.get("request_id") for e in dec): why.append("a decide line without request_id")
+if any(e.get("sid") != sid or e.get("gen") != 1 or e.get("profile") != "e2e-mcp" for e in asked): why.append("an endpoint decision line without sid/gen/profile")
+miss = [e.get("request_id") for e in asked if e.get("request_id") not in ids]
+if miss: why.append("endpoint request_ids not in the audit: %s" % miss)
+allow = [e for e in dec if e.get("decision") == "allow"]
+print("; ".join(why) if why else "ok %d decide lines (%d allow), %d endpoint decisions, request_ids match" % (len(dec), len(allow), len(asked)))
+EOF
+)"
+case "$tr" in ok*) ok "audit and endpoint log carry the ids: every endpoint decision's request_id is a decide line keyed $sid/g1 (${tr#ok })";; *) bad "the ids line up between the endpoint log and the audit" "$tr";; esac
+leak="$(grep -l -e pharmacy -e argval-outside "$aud" "$ml" "$E2E_ROOT/fwd.log" 2>/dev/null)"
+[ -z "$leak" ] && ok "no argument value (pharmacy, argval-outside-7731) in the audit, the endpoint log or fwd's log" || bad "argument values logged" "$leak"
+exit 0

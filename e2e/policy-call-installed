@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# e2e/policy-call-installed — the INSTALLED twin of e2e/08-policy-call (cc-sandbox:#566a): one real approved policy checked on a
+# fenced agent's tool call, through the real install on hp. Tomas's done line for the policy server + MCP endpoint.
+# Why a twin: after Gate M tomas has no docker, so the fence is started by ccsbx-root through hostd (helper mode) and the agent
+# is a real Claude Code on the real model, steered step by step with `ccsbx prompt`; every check reads what tomas can read:
+# hostd's journal (`ccsbx events`), and the ccsbx-mcp / ccsbx-policy / ccsbx-hostd system journals (tomas is in adm).
+# WRITTEN BEFORE GATE M AND NEVER RUN: its first run is the sitting (docs/install-sitting.md §8b). A check that is wrong about
+# a log's shape fails loudly with the lines it saw; it never passes on an empty log.
+# Run it as tomas in a TERMINAL (the approve step asks for the code from the phone, echo off), never as root.
+#
+# Steps (each a TAP line): preflight -> start a session on E2E_POLICY_PROFILE -> the agent calls the tool: denied (no_policy) ->
+#   the agent writes a grant.request into its outbox (hostd stamps and proposes it) -> pending -> its call is still denied ->
+#   YOU approve with /usr/local/bin/ccsbx-policy approve (the phone code) -> the call is allowed, one done line ok -> a call
+#   with another app: denied (not_permitted) -> the script revokes the policy -> denied (no_policy) -> `ccsbx stop`: hostd revokes
+#   the generation at the doors (the endpoint's owner listener included) -> the journals carry the ids and no argument value.
+#   Cutting an open stream on a revoke is proven in direct mode only (a real tool has no endless stream to hold open).
+#
+# Tunables (env; --help prints this and runs nothing):
+#   E2E_POLICY_PROFILE  (required) a built-in profile whose "mcp" lists E2E_POLICY_SERVER (Tomas's call: no profile on main
+#                       grants a real server; add it, rebuild, re-install, mcp-layer-path.md step 7 / install-sitting.md A4b)
+#   E2E_POLICY_SERVER (k8s-ops)  E2E_POLICY_TOOL (logs)  E2E_POLICY_APP (pharmacy)  E2E_POLICY_OTHER_APP (hriste-prod)
+#   E2E_POLICY_SINCE (41m: the argument value the journals must never show)  E2E_POLICY_NODE (required: the session's tree node)
+#   E2E_POLICY_MANAGER (cc-sandbox:2f3e)  E2E_POLICY_BILLING (subscription)  E2E_POLICY_MODEL (sonnet)
+#   E2E_POLICY_WORKDIR (required: an existing scratch directory under the worktree root, e.g. ~/wt/policy-call)
+#   E2E_POLICY_TIMEOUT (seconds per agent step, 600)  E2E_POLICY_BIN (/usr/local/bin/ccsbx-policy, root-owned)
+#   E2E_POLICY_SOCKET (/run/ccsbx-policy/policy.sock)  E2E_MCP_LOG_CMD (journalctl -u ccsbx-mcp -o cat --since -2h)
+#   E2E_POLICY_LOG_CMD (journalctl -u ccsbx-policy -o cat --since -2h)  E2E_HOSTD_LOG_CMD (journalctl -u ccsbx-hostd -o cat --since -2h)
+#   CCSBX_BIN (ccsbx on PATH)
+case "${1:-}" in -h|--help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; esac
+set -u
+ok()   { echo "ok - $1"; }
+bad()  { echo "not ok - $1"; [ -n "${2:-}" ] && echo "# ${2//$'\n'/$'\n'# }"; return 0; }
+CCSBX="${CCSBX_BIN:-$(command -v ccsbx)}"
+PROFILE="${E2E_POLICY_PROFILE:-}" SERVER="${E2E_POLICY_SERVER:-k8s-ops}" TOOL="${E2E_POLICY_TOOL:-logs}"
+APP="${E2E_POLICY_APP:-pharmacy}" OTHER="${E2E_POLICY_OTHER_APP:-hriste-prod}" SINCE="${E2E_POLICY_SINCE:-41m}"
+NODE="${E2E_POLICY_NODE:-}" MANAGER="${E2E_POLICY_MANAGER:-cc-sandbox:2f3e}" BILLING="${E2E_POLICY_BILLING:-subscription}"
+MODEL="${E2E_POLICY_MODEL:-sonnet}" WD="${E2E_POLICY_WORKDIR:-}" TO="${E2E_POLICY_TIMEOUT:-600}"
+PBIN="${E2E_POLICY_BIN:-/usr/local/bin/ccsbx-policy}" PSOCK="${E2E_POLICY_SOCKET:-/run/ccsbx-policy/policy.sock}"
+MCP_LOG_CMD="${E2E_MCP_LOG_CMD:-journalctl -u ccsbx-mcp -o cat --since -2h}"
+POLICY_LOG_CMD="${E2E_POLICY_LOG_CMD:-journalctl -u ccsbx-policy -o cat --since -2h}"
+HOSTD_LOG_CMD="${E2E_HOSTD_LOG_CMD:-journalctl -u ccsbx-hostd -o cat --since -2h}"
+STAMP="$(date +%Y%m%d-%H%M)"
+
+# ---- preflight: every missing piece is named, then stop
+pf=""
+[ "$(id -u)" != 0 ] || pf="$pf; run it as the owner, not root"
+[ -t 0 ] || pf="$pf; a terminal on stdin (the approve step reads the phone code)"
+[ -x "$CCSBX" ] || pf="$pf; ccsbx (CCSBX_BIN)"
+[ "$(stat -c %u /usr/local/sbin/ccsbx-root 2>/dev/null)" = 0 ] || pf="$pf; ccsbx-root installed root-owned (Gate M)"
+[ "$(stat -c %u "$PBIN" 2>/dev/null)" = 0 ] || pf="$pf; $PBIN root-owned (policy-install.sh, appendix A1)"
+[ -n "$PROFILE" ] || pf="$pf; E2E_POLICY_PROFILE (a profile that grants $SERVER)"
+[ -n "$NODE" ] || pf="$pf; E2E_POLICY_NODE (a tree node for the run)"
+[ -n "$WD" ] && [ -d "$WD" ] || pf="$pf; E2E_POLICY_WORKDIR (an existing scratch directory)"
+"$CCSBX" ls >/dev/null 2>&1 || pf="$pf; hostd answering 'ccsbx ls' (helper mode)"
+"$CCSBX" mcp ls 2>/dev/null | grep -qw "$SERVER" || pf="$pf; $SERVER registered at the endpoint ('ccsbx mcp ls', appendix A4a/A5)"
+"$PBIN" list --socket "$PSOCK" >/dev/null 2>&1 || pf="$pf; the policy server answering this uid ($PBIN list --socket $PSOCK)"
+$MCP_LOG_CMD -n 1 >/dev/null 2>&1 || pf="$pf; the endpoint's journal readable ($MCP_LOG_CMD)"
+$POLICY_LOG_CMD -n 1 >/dev/null 2>&1 || pf="$pf; the policy server's journal readable ($POLICY_LOG_CMD)"
+$HOSTD_LOG_CMD -n 1 >/dev/null 2>&1 || pf="$pf; hostd's journal readable ($HOSTD_LOG_CMD)"
+systemctl is-active --quiet ccsbx-mcp && journalctl -u ccsbx-mcp -o cat -b 2>/dev/null | grep -q 'fenced endpoint on' \
+  || pf="$pf; the endpoint's fenced listener (appendix A4b step 2: ccsbx-mcp active, 'fenced endpoint on' in its journal since boot)"
+if [ -n "$pf" ]; then bad "preflight: the installed policy call can run" "missing:${pf#;}"; exit 0; fi
+ok "preflight: helper-mode hostd, root-owned ccsbx-root and ccsbx-policy, $SERVER registered, the endpoint's fenced listener up, journals readable"
+
+# ---- the session: a real agent that does only what each prompt says
+BRIEF="You are the e2e agent of the policy-call test (cc-sandbox:#566a). Do ONLY what each prompt asks, one step at a time, then
+report with ccf_outcome, its text starting with the marker the prompt gives. Never retry a tool call that was denied, never
+call a tool the prompt does not name, and never edit files except the one the prompt names. Start by reporting
+ccf_outcome 'PC0 ready'."
+spec="$(python3 - "$NODE" "$WD" "$PROFILE" "$BILLING" "$MODEL" "$MANAGER" "$BRIEF" "$STAMP" <<'PY'
+import json,sys
+node,wd,prof,bill,model,mgr,brief,stamp=sys.argv[1:9]
+print(json.dumps({"v":1,"request_id":"lid-pc-"+stamp,"owner":"tomas","machine":"hp-ubuntu","label":node,"realm":"production",
+ "resume":None,"harness":"claude","harness_args":["--model",model],"workdir":{"path":wd},"profile":prof,"billing":bill,
+ "msg_scope":{"manager":{"node":mgr},"peers":[],"reply_window_s":86400},"client":{"lid":"lid-pc-"+stamp,"role":"worker"},
+ "brief":{"text":brief}}))
+PY
+)"
+sf="$(mktemp)"; trap 'rm -f "$sf"' EXIT; printf '%s\n' "$spec" > "$sf"
+out="$("$CCSBX" start --json --spec "$sf" 2>&1)"
+sid="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["sid"])' "$out" 2>/dev/null)"
+if [ -z "$sid" ]; then bad "the session starts on $PROFILE through the real install (hostd helper mode -> ccsbx-root run)" "$out"; exit 0; fi
+ok "the session $sid starts on $PROFILE through the real install"
+echo "e2e/policy-call-installed: session $sid (attach: sudo ccsbx-root attach $sid)" >&2
+
+ev() { "$CCSBX" events --after 0 --json 2>/dev/null | python3 -c 'import json,sys
+sid=sys.argv[1]
+for e in json.load(sys.stdin)["events"]:
+  if e.get("sid")==sid: print(json.dumps(e))' "$sid"; }
+said() { ev | python3 -c 'import json,sys
+m=sys.argv[1]; t=""
+for l in sys.stdin:
+  e=json.loads(l)
+  if e["type"].startswith("ccf."):
+    x=str((e.get("data") or {}).get("text",""))
+    if x.startswith(m): t=x
+print(t)' "$1"; }
+waitsaid() { local t=$TO; while [ $t -gt 0 ]; do [ -n "$(said "$1")" ] && return 0; sleep 10; t=$((t-10)); done; return 1; }
+step() { # MARKER PROMPT: send the prompt (retried while the pane is not ready), wait for the marker, print what the agent said
+  local t=120; until printf '%s' "$2" | "$CCSBX" prompt --label "$NODE" >/dev/null 2>&1 || [ $t -le 0 ]; do sleep 10; t=$((t-10)); done
+  waitsaid "$1"; said "$1"; }
+waitsaid "PC0" || { bad "the agent reports PC0 ready within ${TO}s" "$(ev | tail -3)"; exit 0; }
+mcp_lines() { $MCP_LOG_CMD 2>/dev/null | python3 -c 'import json,sys
+sid,ev=sys.argv[1:3]
+for l in sys.stdin:
+  try: e=json.loads(l[l.index("{"):])
+  except Exception: continue
+  if e.get("sid")==sid and e.get("event")==ev: print(json.dumps(e, separators=(",",":")))' "$sid" "$1"; }   # compact: the greps below match "result":"ok"
+CALL="Call the MCP tool mcp__${SERVER}__${TOOL} exactly once with the arguments"
+ARGS="{\"app\":\"$APP\",\"since\":\"$SINCE\"}"
+
+r="$(step PC1 "$CALL $ARGS. Then report ccf_outcome 'PC1 ' followed by the first 200 characters of the error or result.")"
+grep -q "no_policy" <<<"$r" && [ -z "$(mcp_lines done | grep '"result":"ok"')" ] \
+  && ok "[agent] no policy: its $TOOL call is denied (no_policy) and no call reached $SERVER" || bad "[agent] no policy: denied" "agent: $r | done lines: $(mcp_lines done | tail -2)"
+
+CEDAR="permit (principal, action == Action::\"mcp__${SERVER}__${TOOL}\", resource == App::\"$APP\");"
+GR="$(python3 -c 'import json,sys; print(json.dumps({"v":1,"type":"grant.request","rid":"pc1","data":{"policy":sys.argv[1],"why":"e2e policy-call-installed"}}))' "$CEDAR")"
+r="$(step PC2 "With your shell, write exactly this one line to /run/ccsbx/out/requests/.pc1.tmp and then mv it to /run/ccsbx/out/requests/pc1.json: $GR
+Then wait until /run/ccsbx/in/replies/pc1.json exists (up to 60 s) and report ccf_outcome 'PC2 ' followed by its content on one line.")"
+pid="$(sed -n 's/.*"id" *: *"\(p-[^"]*\)".*/\1/p' <<<"$r" | head -1)"
+grep -q '"pending"' <<<"$r" && [ -n "$pid" ] && ok "[agent] its grant.request through hostd becomes proposal $pid, pending" || bad "[agent] the grant.request becomes a pending proposal" "$r"
+sh_="$("$PBIN" show "$pid" --socket "$PSOCK" --json 2>&1)"
+key="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("key",""))' "$sh_" 2>/dev/null)"
+dg="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("digest",""))' "$sh_" 2>/dev/null)"
+[ "$key" = "$sid/g1" ] && [ -n "$dg" ] && ok "the proposal is bound to $sid/g1 by hostd's stamp" || bad "the proposal's principal is hostd's stamp" "$sh_"
+r="$(step PC3 "$CALL $ARGS. Then report ccf_outcome 'PC3 ' followed by the first 200 characters of the error or result.")"
+grep -q "denied by policy" <<<"$r" && ok "[agent] pending is not approved: its call is still denied" || bad "[agent] pending: denied" "$r"
+
+# ---- Tomas approves with the phone
+"$PBIN" show "$pid" --socket "$PSOCK" >&2
+echo ">>> Read the policy above. Approve it with the code from your phone (or ^C to stop the run):" >&2
+if "$PBIN" approve "$pid" --digest "$dg" --socket "$PSOCK" </dev/tty >&2; then ok "Tomas approved $pid with the code from his phone"
+else bad "Tomas approves $pid" "approve exited non-zero"; fi
+nd0="$(mcp_lines done | grep -c '"result":"ok"')"
+r="$(step PC4 "$CALL $ARGS. Then report ccf_outcome 'PC4 ' followed by the first 200 characters of the error or result.")"
+nd1="$(mcp_lines done | grep -c '"result":"ok"')"
+! grep -q "denied by policy" <<<"$r" && [ $((nd1 - nd0)) = 1 ] \
+  && ok "[agent] approved: its call is allowed and reached $SERVER exactly once (one done line, result ok)" || bad "[agent] approved: allowed once" "agent: $r | ok done lines before $nd0, after $nd1"
+r="$(step PC5 "Call the MCP tool mcp__${SERVER}__${TOOL} exactly once with the arguments {\"app\":\"$OTHER\",\"since\":\"$SINCE\"}. Then report ccf_outcome 'PC5 ' followed by the first 200 characters of the error or result.")"
+grep -q "not_permitted" <<<"$r" && ok "[agent] another app ($OTHER) is outside the policy: denied (not_permitted)" || bad "[agent] outside the policy: denied" "$r"
+
+out="$("$PBIN" revoke "$pid" --reason "e2e policy-call-installed" --socket "$PSOCK" 2>&1)"
+r="$(step PC6 "$CALL $ARGS. Then report ccf_outcome 'PC6 ' followed by the first 200 characters of the error or result.")"
+grep -q "no_policy" <<<"$r" && ok "[agent] policy revoked: its call is denied again (no_policy)" || bad "[agent] after revoke: denied" "revoke: $out | agent: $r"
+
+# ---- the generation ends: hostd revokes it at the doors, the endpoint's owner listener included
+"$CCSBX" stop "$sid" >/dev/null 2>&1
+t=90; until $HOSTD_LOG_CMD 2>/dev/null | grep -q "revoke: $sid generation 1 revoked at the doors" || [ $t -le 0 ]; do sleep 5; t=$((t-5)); done
+$HOSTD_LOG_CMD 2>/dev/null | grep -q "revoke: $sid generation 1 revoked at the doors" \
+  && ok "ccsbx stop: hostd revoked $sid generation 1 at every door in --revoke-doors (the endpoint's 127.0.0.1:8093 included)" \
+  || bad "hostd revokes the generation at the doors" "$($HOSTD_LOG_CMD 2>/dev/null | grep "$sid" | tail -3)"
+
+# ---- the trail
+tr="$( { $POLICY_LOG_CMD 2>/dev/null; echo "=====MCP"; mcp_lines decision; } | python3 -c 'import json,sys
+sid,pid=sys.argv[1:3]; aud=[]; ml=[]; cur=aud
+for l in sys.stdin:
+  if l.startswith("=====MCP"): cur=ml; continue
+  try: cur.append(json.loads(l[l.index("{"):]))
+  except Exception: pass
+why=[]
+for ev in ("propose","approve","revoke"):
+  if not any(e.get("event")==ev and e.get("id")==pid for e in aud): why.append("no audit %s line for %s" % (ev,pid))
+dec=[e for e in aud if e.get("event")=="decide" and e.get("key")==sid+"/g1"]
+ids={e.get("request_id") for e in dec}
+miss=[e.get("request_id") for e in ml if e.get("decider","").startswith("policy") and e.get("request_id") not in ids]
+if not dec: why.append("no decide lines keyed %s/g1" % sid)
+if miss: why.append("endpoint request_ids not in the audit: %s" % miss)
+print("; ".join(why) if why else "ok %d decide lines, %d endpoint decisions" % (len(dec), len(ml)))' "$sid" "$pid")"
+case "$tr" in ok*) ok "the policy server's audit has propose/approve/revoke for $pid, and every endpoint decision's request_id is a decide line keyed $sid/g1 (${tr#ok })";;
+  *) bad "the ids line up between the endpoint's and the policy server's journals" "$tr";; esac
+leak="$( { $POLICY_LOG_CMD; $MCP_LOG_CMD; } 2>/dev/null | grep -c "\"$SINCE\"")"
+[ "$leak" = 0 ] && ok "no argument value (\"$SINCE\") in the endpoint's or the policy server's journal" || bad "argument values in the journals" "$leak lines carry \"$SINCE\""
+exit 0

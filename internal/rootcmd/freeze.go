@@ -50,28 +50,63 @@ func (e *env) freezeDir() string { return filepath.Join(e.cfg.RunDir, "freeze") 
 // of the commit. A plain thaw is refused while it is held, so no caller can unpause the fence under a
 // commit; only the watchdog's thaw, at a deadline the commit's git has already passed, ignores it.
 func (e *env) commitLock(sid string) (*os.File, error) {
+	f, held, err := e.flockIn(sid + ".lock")
+	if held {
+		return nil, refuse("a commit of session %s is in progress: the fence stays frozen until it ends (or the watchdog's deadline)", sid)
+	}
+	return f, err
+}
+
+// markerLockTries x markerLockWait bounds how long a freeze or a plain thaw waits for another one of the
+// same session: each holds the lock only for one docker pause or unpause. The watchdog waits up to
+// MaxFreeze instead: its deadline has passed and nothing else will thaw the fence if it gives up.
+const (
+	markerLockTries = 50
+	markerLockWait  = 100 * time.Millisecond
+)
+
+// markerLock is <run>/freeze/<sid>.marker.lock, held by freeze from writing its marker to the pause, and
+// by every thaw from reading the marker to the unpause. Without it the watchdog's "is this still my
+// freeze?" and its unpause are two steps, and a newer freeze landing between them is unpaused at once
+// while hostd believes the fence is frozen. It waits a few seconds for the other holder, then refuses.
+func (e *env) markerLock(sid string, tries int) (*os.File, error) {
+	for i := 0; ; i++ {
+		f, held, err := e.flockIn(sid + ".marker.lock")
+		if !held {
+			return f, err
+		}
+		if i+1 >= tries {
+			return nil, refuse("session %s: another freeze or thaw is running; try again", sid)
+		}
+		e.sleep(markerLockWait)
+	}
+}
+
+// flockIn opens <run>/freeze/<name> (root-only directory, never a link) and takes an exclusive flock
+// without waiting; held says another holder has it.
+func (e *env) flockIn(name string) (f *os.File, held bool, err error) {
 	if err := e.ensureRunDir(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	dir := e.freezeDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := trustedFile(dir, e.cfg.TrustedUID, false); err != nil {
-		return nil, refuse("freeze directory: %v", err)
+		return nil, false, refuse("freeze directory: %v", err)
 	}
-	f, err := os.OpenFile(filepath.Join(dir, sid+".lock"), os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	f, err = os.OpenFile(filepath.Join(dir, name), os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
 		if err == syscall.EWOULDBLOCK {
-			return nil, refuse("a commit of session %s is in progress: the fence stays frozen until it ends (or the watchdog's deadline)", sid)
+			return nil, true, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
-	return f, nil
+	return f, false, nil
 }
 
 // writeMarker records "<nonce> <gen> <unix time the watchdog thaws>" for sid: root's file in a root-only directory, never a link.
@@ -155,6 +190,12 @@ func (e *env) freezeCmd() *cli.Command {
 			if err != nil {
 				return fail(stderr, "freeze", err)
 			}
+			// the record is read under the lock: the generation paused is the one current while it is held
+			ml, err := e.markerLock(sid, markerLockTries)
+			if err != nil {
+				return fail(stderr, "freeze", err)
+			}
+			defer ml.Close()
 			rec, err := e.session(w, sid)
 			if err != nil {
 				return fail(stderr, "freeze", err)
@@ -248,6 +289,20 @@ func (e *env) thawCmd() *cli.Command {
 					return fail(stderr, "thaw", err)
 				}
 				defer lf.Close()
+			}
+			// the nonce check, the unpause and the marker's removal are one step: a freeze between them
+			// would be undone at once
+			tries := markerLockTries
+			if ifNonce != "" {
+				tries = int(MaxFreeze / markerLockWait)
+			}
+			ml, err := e.markerLock(sid, tries)
+			if err != nil {
+				return fail(stderr, "thaw", err)
+			}
+			defer ml.Close()
+			if rec, err = e.session(w, sid); err != nil { // again: the watchdog slept, a resume may have moved it
+				return fail(stderr, "thaw", err)
 			}
 			nonce, gen, _ := e.readMarker(sid)
 			if ifNonce != "" && nonce != ifNonce {

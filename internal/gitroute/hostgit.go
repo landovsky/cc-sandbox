@@ -292,6 +292,10 @@ func (r *Runner) git() string {
 	return "git"
 }
 
+// CheckRepo is checkRepo for a caller that runs its own git against this gitdir (gitship's push): the
+// same refusals (gitdir inside the worktree, not host-owned, include settings, info/attributes).
+func (r *Runner) CheckRepo() error { return r.checkRepo() }
+
 // checkRepo validates the gitdir and worktree. It runs before every command.
 func (r *Runner) checkRepo() error {
 	if !filepath.IsAbs(r.GitDir) || !filepath.IsAbs(r.Worktree) {

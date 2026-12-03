@@ -54,10 +54,11 @@ type Request struct {
 type Reply struct {
 	Rid    string `json:"rid"`
 	ID     string `json:"id"`
-	Status string `json:"status"` // queued|ok|refused|error|stale; "" from a Handler: Deferred
-
-	Result any `json:"result,omitempty"`
-	Seq    int `json:"seq,omitempty"`
+	Status string `json:"status"` // queued|ok|refused|error|stale
+	Result any    `json:"result,omitempty"`
+	Seq    int    `json:"seq,omitempty"`
+	// Later: set only by Deferred. A zero Reply is NOT deferred (it is written, as an empty answer).
+	Later bool `json:"-"`
 }
 
 // Handler answers one stamped request. M4's queue and U3b's delivery plug in here.
@@ -69,7 +70,7 @@ type Reply struct {
 type Handler func(Request) Reply
 
 // Deferred is the Reply a Handler returns when it will write the answer itself.
-var Deferred = Reply{Status: ""}
+var Deferred = Reply{Later: true}
 
 // Types are the request types the fence may send (plan §4.2).
 var Types = map[string]bool{
@@ -454,7 +455,7 @@ func (h *Hostd) scanOne(gdir, sid, gen string, rec *start.Record, box *outbox, s
 		box.seen[n] = ino
 		st.Accepted++
 		rep := h.Cfg.Handler(req)
-		if rep.Status == "" {
+		if rep.Later {
 			continue // Deferred: the handler answers later
 		}
 		rep.Rid, rep.ID = rid, id

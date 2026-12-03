@@ -73,7 +73,7 @@ type Config struct {
 	Git     string  // default /usr/bin/git
 	// Protocols git may use for push and ls-remote (default https, ssh). Tests add "file".
 	Protocols []string
-	Gh        string // gh binary; "" : git.pr answers not_built
+	Gh        string // absolute gh binary; "" (or relative): git.pr answers not_built
 	// TokenFile: a GitHub token (fine-grained PAT: Contents RW + Pull requests RW on the session repos)
 	// read on every use and given to git (credential helper reading the environment) and gh (GH_TOKEN).
 	// Empty: the owner's own git and gh configuration is used (direct mode: hostd runs as the owner).
@@ -231,7 +231,7 @@ func (s *Service) Handle(r hostd.Request) hostd.Reply {
 		if !ok {
 			return refused("bad_body")
 		}
-		if s.cfg.Gh == "" {
+		if s.cfg.Gh == "" || !filepath.IsAbs(s.cfg.Gh) {
 			return hostd.Reply{Status: "error", Result: map[string]string{"code": "not_built"}}
 		}
 		job = func() hostd.Reply { return s.pr(r, rec, title, body, b.Draft || s.cfg.Draft) }
@@ -244,7 +244,13 @@ func (s *Service) Handle(r hostd.Request) hostd.Reply {
 	go func() {
 		defer s.wg.Done()
 		defer s.release(r.Sid)
-		rep := job()
+		var rep hostd.Reply
+		// the job may start after the session moved on (replaced, ended): check again, then act
+		if cur, err := s.cfg.Records.Load(r.Sid); err != nil || cur.Gen != r.Gen || cur.Ended != nil {
+			rep = hostd.Reply{Status: "stale", Result: map[string]string{"code": "stale_generation"}}
+		} else {
+			rep = job()
+		}
 		rep.Rid, rep.ID = r.Rid, r.ID
 		if err := hostd.WriteReply(gdir, rep); err != nil {
 			s.cfg.Logf("gitship: %s/g%d: the %s reply could not be written: %v", r.Sid, r.Gen, r.Type, err)
@@ -315,6 +321,7 @@ func cleanText(s string, max int, multiline bool) (string, bool) {
 				b.WriteRune(' ')
 			}
 		case unicode.IsControl(r), r >= 0x202a && r <= 0x202e, r >= 0x2066 && r <= 0x2069:
+		case !multiline && (unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp)): // invisible in a one-line title
 		default:
 			b.WriteRune(r)
 		}
@@ -388,6 +395,10 @@ var hardened = []string{
 	"-c", "credential.interactive=false", "-c", "core.askPass=/bin/false",
 }
 
+// tokenHelper is the credential helper of token mode: it reads the token from git's environment and
+// answers only a "get" for https://github.com.
+const tokenHelper = `!f() { test "$1" = get || exit 0; h=; p=; while read -r l; do case "$l" in host=*) h=${l#host=};; protocol=*) p=${l#protocol=};; esac; done; test "$h" = github.com && test "$p" = https && echo username=x-access-token && echo "password=$CCSBX_GIT_TOKEN"; }; f`
+
 // repoInfo is what the host derives about the session's repository, never from the fence.
 type repoInfo struct {
 	url, owner, name, branch, base string
@@ -404,8 +415,18 @@ func (s *Service) gitHost(ctx context.Context, gitdir string, withCred bool, arg
 	if len(protos) == 0 {
 		protos = []string{"https", "ssh"}
 	}
+	allowed := map[string]bool{}
 	for _, p := range protos {
-		pre = append(pre, "-c", "protocol."+p+".allow=always")
+		allowed[p] = true
+	}
+	// every transport named on the command line: a per-protocol key in a config file would otherwise
+	// beat protocol.allow=never
+	for _, p := range []string{"https", "ssh", "http", "git", "file", "ext"} {
+		v := "never"
+		if allowed[p] {
+			v = "always"
+		}
+		pre = append(pre, "-c", "protocol."+p+".allow="+v)
 	}
 	switch {
 	case withCred && s.cfg.TokenFile != "":
@@ -413,8 +434,9 @@ func (s *Service) gitHost(ctx context.Context, gitdir string, withCred bool, arg
 		if err != nil {
 			return "", err
 		}
-		// the helper reads the token from git's environment; it is never in argv or in a file git writes
-		pre = append(pre, "-c", "credential.helper=", "-c", `credential.helper=!f() { test "$1" = get && echo username=x-access-token && echo "password=$CCSBX_GIT_TOKEN"; }; f`)
+		// the helper reads the token from git's environment (never argv, never a file git writes) and
+		// answers only for https://github.com
+		pre = append(pre, "-c", "credential.helper=", "-c", "credential.helper="+tokenHelper)
 		env = append(env, "HOME=/nonexistent", "GIT_CONFIG_GLOBAL=/dev/null", "CCSBX_GIT_TOKEN="+tok)
 	case withCred:
 		env = append(env, s.cfg.OwnerEnv...) // the owner's own git configuration, as the R-WT fetch uses it
@@ -455,7 +477,14 @@ func (s *Service) token() (string, error) {
 // pushed. Everything comes from the record and the host-owned gitdir.
 func (s *Service) repo(ctx context.Context, rec *start.Record) (*repoInfo, string) {
 	gd := rec.GitDir
-	url, err := s.gitHost(ctx, gd, false, "config", "--get", "remote.origin.url")
+	// H1's gitdir rules before any git of ours reads its config: host-owned, outside the worktree, no
+	// include.* (an include can pull in a file the fence writes: url.*.insteadOf would send the push and
+	// the token elsewhere, credential.helper would run a program on the host)
+	if err := s.runner(rec).CheckRepo(); err != nil {
+		s.cfg.Logf("gitship: %s: the gitdir is refused: %q", rec.Sid, err.Error())
+		return nil, "gitdir_refused"
+	}
+	url, err := s.gitHost(ctx, gd, false, "config", "--no-includes", "--get", "remote.origin.url")
 	if err != nil {
 		return nil, "no_origin"
 	}

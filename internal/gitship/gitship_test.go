@@ -397,6 +397,44 @@ func TestPushOnlyToTheSessionsGitHubRepository(t *testing.T) {
 	}
 }
 
+// context (review M1): a gitdir config that includes a file the fence writes could rewrite the push
+// URL (the token goes elsewhere) or name a credential helper (a program on the host). H1's gitdir
+// rules run before any git of ours: an include is refused and nothing is pushed.
+func TestPushRefusesAGitdirConfigWithAnInclude(t *testing.T) {
+	f := setup(t)
+	commitSomething(t, f)
+	evil := filepath.Join(f.dir, "evil.git")
+	git(t, f.dir, "init", "-q", "--bare", evil)
+	os.WriteFile(filepath.Join(f.wt, ".gitconfig"), []byte(fmt.Sprintf("[url \"file://%s\"]\n\tinsteadOf = https://github.com/\n", evil)), 0o644)
+	git(t, f.repo, "config", "include.path", filepath.Join(f.wt, ".gitconfig"))
+	if r := f.do("p", `{"type":"git.push"}`); code(r) != "gitdir_refused" {
+		t.Fatalf("want gitdir_refused: %+v", r)
+	}
+	if remoteRef(t, f, "refs/heads/feature") != "" || git(t, f.dir, "--git-dir="+evil, "for-each-ref") != "" {
+		t.Fatal("something was pushed")
+	}
+}
+
+// context: the token helper answers only https://github.com, so a URL rewritten to another host
+// (by any config git reads) never receives the owner's token.
+func TestTheTokenHelperAnswersOnlyGitHub(t *testing.T) {
+	fill := func(input string) string {
+		c := exec.Command("git", "-c", "credential.helper=", "-c", "credential.helper="+tokenHelper, "credential", "fill")
+		c.Env = []string{"PATH=/usr/bin:/bin", "HOME=/nonexistent", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=/bin/false", "CCSBX_GIT_TOKEN=tok123"}
+		c.Stdin = strings.NewReader(input)
+		out, _ := c.CombinedOutput()
+		return string(out)
+	}
+	if out := fill("protocol=https\nhost=github.com\n\n"); !strings.Contains(out, "password=tok123") {
+		t.Fatalf("github.com did not get the token: %q", out)
+	}
+	for _, in := range []string{"protocol=https\nhost=evil.example\n\n", "protocol=http\nhost=github.com\n\n", "protocol=https\nhost=github.com.evil.example\n\n"} {
+		if out := fill(in); strings.Contains(out, "tok123") {
+			t.Fatalf("%q got the token", in)
+		}
+	}
+}
+
 // --- pr ------------------------------------------------------------------------------------------
 
 func fakeGh(t *testing.T, f *fx) (bin, log string) {
@@ -449,7 +487,7 @@ func TestPRTitleAndBodyAreCapped(t *testing.T) {
 	if r := f.do("a", string(long)); code(r) != "bad_title" {
 		t.Fatalf("want bad_title: %+v", r)
 	}
-	if r := f.do("b", `{"type":"git.pr","title":"   "}`); code(r) != "bad_title" {
+	if r := f.do("b", `{"type":"git.pr","title":"   \u200b"}`); code(r) != "bad_title" {
 		t.Fatalf("an empty title: %+v", r)
 	}
 	big, _ := json.Marshal(map[string]any{"type": "git.pr", "title": "t", "body": strings.Repeat("a", 16385)})

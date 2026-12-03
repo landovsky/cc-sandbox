@@ -516,7 +516,7 @@ func TestRunBlocks(t *testing.T) {
 		{"a record for another machine", func(f *fx) { f.rec.Spec.Machine = "other-host" }, "is for machine"},
 		{"a profile that is not in this build", func(f *fx) { f.rec.Spec.Profile = "made-up" }, "not approved in this build"},
 		{"a profile name that is a path", func(f *fx) { f.rec.Spec.Profile = "../../etc/passwd" }, ""},
-		{"a profile not approved for the billing mode", func(f *fx) { f.rec.Spec.Billing = "subscription" }, "is not approved for machine"},
+		{"a profile not approved for the billing mode", func(f *fx) { f.rec.Spec.Profile, f.rec.Spec.Billing = "e2e-default", "api" }, "with billing api"},
 		{"another user's session", func(f *fx) { f.env["SUDO_UID"] = fmt.Sprint(os.Getuid() + 7) }, "no such session"},
 		{"a gen that is not a generation", func(f *fx) { f.rec.Gen = 0 }, "out of range"},
 		{"a record that names another sid", func(f *fx) { f.rec.Sid = "s0zzzzzzzz" }, "names session"},

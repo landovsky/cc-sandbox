@@ -1,0 +1,10 @@
+# ccsbx-memstore-hc-sweep.timer — *-*-* *:15:00, as the tschedule job it replaces.
+[Unit]
+Description=ccsbx: claude-memory-store hc-sweep timer
+
+[Timer]
+OnCalendar=*-*-* *:15:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

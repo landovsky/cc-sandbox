@@ -1,0 +1,36 @@
+# ccsbx-docker-ps-dump.service — root writes `docker ps -a` JSON lines to /run/ccsbx-docker-ps.json (0644).
+# Why: Gate M takes tomas out of the docker group; the HP guardian reads this file instead (stale after 300 s).
+# Installed by units/hp-host/install; the script is root-owned in /usr/local/libexec/ccsbx-hp-host/.
+[Unit]
+Description=ccsbx: dump docker ps -a for the HP guardian
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/ccsbx-hp-host/docker-ps-dump
+UMask=0022
+# no /root under ProtectHome: point the docker client at a config dir that does not exist (defaults)
+Environment=DOCKER_CONFIG=/nonexistent-ccsbx-docker-config
+# Only the docker socket (a filesystem unix socket) and /run are needed.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ReadWritePaths=/run
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+TimeoutStartSec=50

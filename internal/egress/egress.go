@@ -22,20 +22,18 @@ package egress
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/landovsky/cc-sandbox/internal/door"
 	"github.com/landovsky/cc-sandbox/internal/token"
 )
 
@@ -142,49 +140,11 @@ type Record struct {
 	TS            string `json:"ts"`
 }
 
-// Logger writes records as JSON lines to every writer. A failed write is an error: the caller
-// refuses the CONNECT rather than open a tunnel that left no trace (inv 17).
-type Logger struct {
-	mu sync.Mutex
-	W  []io.Writer
-}
+// Logger and OpenLogFile are the door package's (shared with the model door since FD2).
+type Logger = door.Logger
 
-// Write logs one record.
-func (l *Logger) Write(r Record) error {
-	b, err := json.Marshal(r)
-	if err != nil {
-		return err
-	}
-	b = append(b, '\n')
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	var errs []error
-	for _, w := range l.W {
-		if _, err := w.Write(b); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// OpenLogFile opens (creating 0600) an append-only log file. An existing file that group or others
-// can read or write is refused: the log names every host every session reached.
-func OpenLogFile(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	st, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
-	if st.Mode().Perm()&0o077 != 0 {
-		f.Close()
-		return nil, fmt.Errorf("%s is mode %o; the egress log must be 0600", path, st.Mode().Perm())
-	}
-	return f, nil
-}
+// OpenLogFile opens a 0600 append-only log; see door.OpenLogFile.
+var OpenLogFile = door.OpenLogFile
 
 func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && r.URL.Path == "/health" {

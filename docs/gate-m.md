@@ -38,6 +38,7 @@ Where: hp, in `~/git/cc-sandbox` on `main`, unless a step says "Mac". Keep ONE s
 | 7 | Root-only bind-mount test of `ccsbx-root` | hp | 3 min | sudo |
 | 8 | Lockout guards (S9, S14) | hp | 3 min | sudo |
 | 9 | Read the plan | hp | 5 min | |
+| 9b | Root timers for what used your docker group (P15 G rows) | hp | 10 min | sudo; stops neo4j ~10 s |
 | 10 | The root install (first: manager tells workers to checkpoint) | hp | 5 min | sudo |
 | 11 | Seccomp profile and its docker test | hp | 5 min | sudo, docker |
 | 11b | Check: `--internal` bridge gets its gateway IP (Docker 29) | hp | 2 min | docker (not a blocker) |
@@ -46,7 +47,7 @@ Where: hp, in `~/git/cc-sandbox` on `main`, unless a step says "Mac". Keep ONE s
 | 14 | One e2e start reaches `ccsbx-root run` | hp | 5 min | |
 | 15 | future-two's ephemeral storage (each pod reserves 33 GiB) | Mac | 3 min | admin kubeconfig |
 
-About 55 minutes if nothing fails (steps 1 to 15), plus the time to answer the P15 questions (step 3). The point of no return is step 10; steps 1 to 9 change nothing outside your home. Steps 13 and 14 are the gate's ACCEPT.
+About 65 minutes if nothing fails (steps 1 to 15), plus the time to answer the P15 questions (step 3). The point of no return is step 10; steps 1 to 9 change nothing outside your home (9b adds root timers, undone by `units/hp-host/install uninstall --apply`). Steps 13 and 14 are the gate's ACCEPT.
 
 If any step fails and the text does not say what to do: stop, do not go on, and send the output to the manager. After step 10 the undo is `sudo units/install-linux.sh uninstall --yes` (restores the first backup; docker and lxd group membership are NOT re-granted on purpose).
 
@@ -192,6 +193,62 @@ Expect: a header, then `GATES (install refuses while any is unmet)` and, if ever
 
 What the ten steps do, in one line each: [01] users `ccsbx`, `ccsbx-keys` (signer only), `ccsbx-launch`, `ccsbx-term`, group `ccsbx-clients`; [02] binaries, `/etc/ccsbx/ccsbx-root.toml` (verbs, roots, both images' settings), pins; [03] machine and age keys, the signer's scope; [04] signer sockets and service; [05] tmux unit, run dir, hostd unit (loopback only, no firewall rule); [06] sops root-owned; [07] the lxd snap and socket removed; [08] sudoers (one NOPASSWD rule, for `ccsbx-root`; the rest stripped, the whole config re-checked, automatic restore if it does not parse); [09] you out of lxd, then docker LAST; [10] post-install check. If the plan shows anything you do not understand, stop; add `-v` to see the files it would write.
 
+## 9b. Root timers for what used your docker group (P15 G rows) · 10 min
+
+Step 10 takes you out of the docker group. Three things on hp still use docker as you and would stop without an error: the HP guardian's `docker ps` (G-guardian-docker), the restic backups (G-restic-hp), and the memory-store jobs (G-memstore-tschedule). This step moves each one to a root systemd timer and turns its tschedule entry off, so it doesn't run twice. Until this step, `units/p15 check` (step 3) and the plan (step 9) list these three rows as open. That is expected.
+
+**Memory store and the docker-ps dump** (cc-sandbox `units/hp-host/`; `units/hp-host/install --help` describes every unit):
+
+```
+units/hp-host/install
+units/hp-host/install --apply
+```
+
+The first command is a dry run. Expect `DRY RUN (nothing changes; add --apply)` and four sections: `== 1.` scripts to `/usr/local/libexec/ccsbx-hp-host`, `== 2.` nine units to `/etc/systemd/system`, `== 3.` the four timers, `== 4.` drop-ins for `tschedule-claude-memory-store-nightly-backup` and `-daily-report`, then the dump once. `--apply` asks for your sudo password once. Expect `ls -l` to show `-rw-r--r-- 1 root root ... /run/ccsbx-docker-ps.json`, followed by JSON lines like `{"Command":...,"Names":...}`, then `N containers in the dump` (N = the number of lines in `docker ps -a`, minus its header), the four `ccsbx-*` timers with their next run, and `DONE. Next: ...`.
+
+The job that moves out of tschedule is turned off by a drop-in, not by editing `jobs.yaml`: the tschedule timer still fires, but its service is skipped. `tschedule status` then shows the job's last run getting old, which is expected. Undo with `units/hp-host/install tschedule-on PROJECT/JOB --apply`. The healthcheck and cleanup-migration-anchors jobs stay in tschedule because they work without docker.
+
+Smoke test the backup. This **stops neo4j for about 10 s**, the same as the nightly run:
+
+```
+sudo systemctl start ccsbx-memstore-backup.service; sudo journalctl -u ccsbx-memstore-backup -n 30 --no-pager
+```
+
+Expect, in order: `stopping neo4j`, `dumping database via ephemeral neo4j:5-community (user 7474:7474)`, `starting neo4j back up`, `encrypted: neo4j-<stamp>.dump.age (~72000 KiB)`, `verified s3://memory-store/neo4j/<today>.age`, `backup complete`. **Mandatory:** check that neo4j is back with `docker inspect -f '{{.State.Health.Status}}' claude-memory-store-neo4j-1`. It must print `healthy`; if it doesn't, run `docker start claude-memory-store-neo4j-1` before step 10. The job also fails (and pages devops) when neo4j isn't healthy after the dump. If the run fails, look at the journal for `neo4j-admin stderr follows`. The most likely cause is the image refusing to run as `--user 7474:7474`. The unit retries once and tries to start neo4j after each attempt. It doesn't start neo4j if a bind mount turned into a symlink while neo4j was stopped; then the journal says `NOT starting neo4j`. Send the journal to the manager and do not close G-memstore-tschedule. The fallback is to run `sudo systemctl start ccsbx-memstore-backup.service` by hand tomorrow morning, after a fix.
+
+**Restic** (the units come from the HP guardian, `~/.dotfiles/hp-guardian/hitl/`). Those files and `~/git/assistant/scripts/restic-hp.sh`, which the installer copies to a root-owned location, are yours to write. Step 1 doesn't check them, so check them before running them as root:
+
+```
+git -C ~/.dotfiles status --short hp-guardian/hitl; git -C ~/.dotfiles log -1 --format='%h %s' -- hp-guardian/hitl
+git -C ~/git/assistant status --short scripts/restic-hp.sh; git -C ~/git/assistant log -1 --format='%h %s' -- scripts/restic-hp.sh
+```
+
+Expect no `status` lines (no uncommitted changes) and the guardian's commits on top (`74cde10` or later for `hitl`). If anything is modified, stop and ask the manager. Then:
+
+```
+sudo bash ~/.dotfiles/hp-guardian/hitl/units/install-restic-hp.sh
+sudo bash ~/.dotfiles/hp-guardian/hitl/units/install-restic-hp.sh --apply
+units/hp-host/install tschedule-off assistant/restic-hp-backup assistant/restic-hp-check assistant/restic-hp-drill --apply
+sudo systemctl start restic-hp-check.service; journalctl -u restic-hp-check -f
+```
+
+Read the dry run (first line) before `--apply`. The `tschedule-off` line stops the three tschedule entries from running alongside the root units. Expect `$ write .../tschedule-assistant-restic-hp-{backup,check,drill}.service.d/ccsbx-moved-to-root.conf`. The check runs until restic reports that no errors were found. Stop following the log with Ctrl-C.
+
+**Close the rows** once every part above has passed:
+
+```
+units/p15 mark G-guardian-docker done "root ccsbx-docker-ps-dump.timer (units/hp-host) writes /run/ccsbx-docker-ps.json every 60 s; guardian reads it"
+units/p15 mark G-restic-hp done "root restic-hp units (hp-guardian install-restic-hp.sh); tschedule entries off; check smoke ok"
+units/p15 mark G-memstore-tschedule done "root ccsbx-memstore-{backup,daily-report,hc-sweep} timers (units/hp-host); tschedule entries off; backup smoke ok"
+units/p15 check; echo "exit=$?"
+```
+
+Expect `p15: every row is done or dropped` and `exit=0`. If step 9's plan showed these rows as `UNMET`, run it again now: it should show none.
+
+Known exposure (not new with 9b, a decision for later): the neo4j container's bind mounts (`data/neo4j`, `data/neo4j-logs`) are in your repo, and docker resolves them again as root on every container start, including dockerd's own restart after a crash or a reboot. Someone writing as you could swap one for a symlink, and the root neo4j entrypoint would `chown` whatever it points at. The backup checks for symlinks before stopping, dumping and starting, which narrows the window but can't close it. The real fix is moving both directories to a root-owned path (for example `/srv/claude-memory-store/`) and recreating the container from a reviewed compose file. That is a claude-memory-store change.
+
+Known limits: `scripts/review-memory-store.sh` isn't scheduled anywhere, so after step 10 run it with `sudo` when you need it. Failures of the root memory-store jobs page devops through `ccsbx-hp-notify@`. A dump timer that fails is not paged, because the guardian already alerts when `/run/ccsbx-docker-ps.json` is more than 300 s old. shellcheck was not run on `units/hp-host` because it isn't installed on hp.
+
 ## 10. The root install · 5 min
 
 **Before this step:** tell the manager. The reboot in step 12 kills every Claude session on hp, live workers included; the manager tells each worker to commit and checkpoint first, and says when they have.
@@ -327,10 +384,11 @@ sudo systemctl restart ccsbx-hostd.service
 - **Repo form in helper mode and pods is `not_built`** (step 6). Starts by `workdir.path` work everywhere.
 - **The hub is still the docker container.** relay-mint and pod relays refuse cleanly (no hub secret, no `hub_url`); fenced-to-unfenced-manager messages wait for the hub spoke. After the reboot you manage the hub container with `sudo docker`.
 - **No doors before M1:** `revoke_doors` is empty, so pod tokens are not revoked at the end of a generation; they expire by themselves.
-- **No forwarder for docker fences (FD1 built, not configured):** without `docker_doors` in `ccsbx-root.toml`, `run` starts no forwarder and says so (step 14). Turning it on needs a door: FD2 (the model door, still being built) and/or FD4 below, plus `docker_fwd_image` = the sidecar digest. The `ccsbx-doors` network (`172.31.250.0/24`) is created by the first `run` that has `docker_doors`, not by the installer.
+- **No forwarder for docker fences (FD1 built, not configured):** without `docker_doors` in `ccsbx-root.toml`, `run` starts no forwarder and says so (step 14). Turning it on needs a door: FD2 (the model door, built: `ccsbx model`, below) and/or FD4 below, plus `docker_fwd_image` = the sidecar digest. The `ccsbx-doors` network (`172.31.250.0/24`) is created by the first `run` that has `docker_doors`, not by the installer.
 - **FD3 is installed, not proven live:** `freeze`/`thaw` are in `verbs` and hostd answers `git.commit`/`git.push`/`git.pr` (its `--git` default is on). Two checks belong to FD3 and wait until after this gate: a freeze/thaw from hostd under its unit's `ProtectSystem=strict`, and the thaw watchdog started by `systemd-run` (a transient `ccsbx-thaw-<sid>` unit). Gate M starts no git verb, so neither can fail here. `gh` is not on hostd's path, so `git.pr` answers `not_built` until `--gh` and `--git-token-file` are set.
 - **FD2 and anything else built after `bee3c71`** go in by pulling main, steps 5 and 9 again, and re-running the same install command (it is idempotent); a new sidecar or fence image needs LATER item 8 first.
 - **The egress door's web route (FD4, `ccsbx egress`) is built, not installed.** Once the `ccsbx-doors` network exists (FD1; see step 11b for whether its bridge gets the gateway IP on Docker 29), install it as root: `sudo units/egress-install.sh --keyring <door keyring> --apply`. Run it once without `--apply` first: it prints every step. It adds the user `ccsbx-egress`, `/etc/ccsbx/egress.env` (listen = the `ccsbx-doors` gateway, port 8081), the unit `ccsbx-egress.service` and the only inbound hole, `ufw allow in on <ccsbx-doors bridge> to <gateway> port 8081 proto tcp`. Then put `docker_doors egress=http://<gateway>:8081` in the root config and check with `ccsbx egress --check example.com` (allowed) and `ccsbx egress --check 10.0.0.1` (refused).
+- **The model door (FD2, `ccsbx model`) is built, not installed, and has no credential.** Once the `ccsbx-doors` network exists (FD1): `sudo units/model-install.sh --keyring <door keyring> --apply` (dry run first, without `--apply`). It adds the user `ccsbx-model`, `/etc/ccsbx/model/` (0700 ccsbx-model), `/etc/ccsbx/model.env` (listen = the `ccsbx-doors` gateway, port 8082; owner listener 127.0.0.1:8092), the unit `ccsbx-model.service` and the hole `ufw allow in on <ccsbx-doors bridge> to <gateway> port 8082 proto tcp`. **The credential (a SECOND setup-token; the U4s one is revoked):** on a machine with a browser run `claude setup-token` and copy the token it prints; on hp run `sudo units/model-install.sh --credential subscription --apply` and paste it at the prompt (echo is off; it is written to `/etc/ccsbx/model/setup-token`, 0600 `ccsbx-model:ccsbx-model`, via a temp file and rename; never on a command line). Check: `sudo -u ccsbx-model ccsbx model --check-credential --setup-token-file /etc/ccsbx/model/setup-token` (prints `sk-ant-… len N`, never the value), then `sudo -u ccsbx-model ccsbx model --probe subscription --setup-token-file /etc/ccsbx/model/setup-token` (one 1-token call; expect `probe subscription: ok: 200`; a 404 on the model means pass `--probe-model <a model on the plan>`). Then `docker_doors model=http://<gateway>:8082` in the root config, `http://127.0.0.1:8092` in hostd's `revoke_doors`, and, when `config/machines/hp-ubuntu.json` is written, the pair `dev-default` → `subscription` in its billings. Revoke: claude.ai → Settings → Claude Code; the door then logs `"event":"alert"` and answers 503 until a new token is installed the same way.
 - Nothing in this document starts a pod: a pod needs the launcher kubeconfig (LATER, first item).
 
 ## LATER (not needed for the fenced day on hp; kept, not dropped)

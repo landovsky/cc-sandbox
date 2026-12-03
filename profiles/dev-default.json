@@ -6,6 +6,7 @@
   ],
   "billing": [
     "api",
+    "subscription",
     "stub"
   ],
   "memory_mb": 4096,

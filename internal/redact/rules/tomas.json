@@ -1,0 +1,220 @@
+{
+ "source": "tomas",
+ "note": "Ported from ~/.dotfiles/bin/secret_patterns.py (RE2: lookarounds became groups + allowlists). Certificates are left out on purpose: they are public, and redacting them would make CA bundles uneditable.",
+ "allowlist": {
+  "description": "ccsp built-ins (PROPOSAL \u00a74 Allowlist): public keys and ids, placeholders, documented examples",
+  "regexes": [
+   "^pk_(?:live|test)_",
+   "^age1[02-9ac-hj-np-z]{58}$",
+   "\\.apps\\.googleusercontent\\.com$",
+   "^\\[REDACTED",
+   "^\\$\\{?[A-Za-z_][A-Za-z0-9_]*\\}?$",
+   "^<[^>]*>$",
+   "(?i)^(?:x{6,}|\\*{6,}|\\.{6,}|your[_-].*|.*placeholder.*|changeme|dummy[_-]?.*|redacted|example[_-]?.*)$",
+   "EXAMPLE$",
+   "^wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY$"
+  ]
+ },
+ "rules": [
+  {
+   "id": "tomas-private-key",
+   "description": "private key",
+   "keywords": [
+    "private key"
+   ],
+   "regex": "-----BEGIN[ A-Z]*PRIVATE KEY-----[\\s\\S]*?-----END[ A-Z]*PRIVATE KEY-----"
+  },
+  {
+   "id": "tomas-aws-secret",
+   "description": "AWS secret key",
+   "keywords": [
+    "secret"
+   ],
+   "regex": "(?i)(?:aws_secret_access_key|secret_?key|AWS_SECRET)\\s*[=:]\\s*['\\\"]?([A-Za-z0-9/+=]{40})(?:['\\\"]|[^A-Za-z0-9/+=]|$)",
+   "secretGroup": 1
+  },
+  {
+   "id": "tomas-env-assignment",
+   "description": "API key/token (env assignment)",
+   "keywords": [
+    "api_key",
+    "secret",
+    "token",
+    "private_key",
+    "encryption_key",
+    "signing_key",
+    "master_key"
+   ],
+   "regex": "(?i)(?:API_KEY|_SECRET|SECRET_KEY[A-Z_]*|_TOKEN|_PRIVATE_KEY|_ENCRYPTION_KEY|_SIGNING_KEY|_MASTER_KEY|API_SECRET|AUTH_TOKEN|ACCESS_TOKEN|PRIVATE_KEY|ENCRYPTION_KEY|SIGNING_KEY|APP_SECRET|MASTER_KEY)\\s*[=:]\\s*['\\\"]?([A-Za-z0-9_.~+/:=-]{16,})",
+   "secretGroup": 1,
+   "entropy": 3.0,
+   "allowlists": [
+    {
+     "regexes": [
+      "^\\$",
+      "^\\[REDACTED",
+      "^<[^>]*>$",
+      "^[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)+$",
+      "^https?:"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "tomas-openai-key",
+   "description": "OpenAI key",
+   "keywords": [
+    "sk-"
+   ],
+   "regex": "(?:^|[^A-Za-z0-9_-])(sk-(?:proj-)?[A-Za-z0-9_-]{20,})",
+   "secretGroup": 1,
+   "allowlists": [
+    {
+     "regexes": [
+      "^sk-ant-",
+      "^[^0-9]*$"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "tomas-anthropic-key",
+   "description": "Anthropic key",
+   "keywords": [
+    "sk-ant-"
+   ],
+   "regex": "sk-ant-[A-Za-z0-9_-]{20,}"
+  },
+  {
+   "id": "tomas-db-url-password",
+   "description": "database URL password",
+   "type": "password",
+   "keywords": [
+    "postgres",
+    "mysql",
+    "mongodb",
+    "redis",
+    "amqp"
+   ],
+   "regex": "(?i)(?:postgres(?:ql)?|mysql2?|mongodb(?:\\+srv)?|rediss?|amqps?)://[^:@\\s'\\\"/]*:([^@\\s'\\\"/]+)@",
+   "secretGroup": 1,
+   "allowlists": [
+    {
+     "regexes": [
+      "^\\$",
+      "^\\[REDACTED",
+      "^<[^>]*>$",
+      "(?i)^(?:password|pass|pwd|secret|changeme|postgres|root|x+|\\*+)$"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "tomas-url-userinfo",
+   "description": "password in URL",
+   "type": "password",
+   "keywords": [
+    "://"
+   ],
+   "regex": "[A-Za-z][A-Za-z0-9+.-]*://[^:@\\s/'\\\"]+:([^@\\s/'\\\"]{8,})@",
+   "secretGroup": 1,
+   "allowlists": [
+    {
+     "regexes": [
+      "^\\$",
+      "^\\[REDACTED",
+      "^<[^>]*>$",
+      "(?i)^(?:password|changeme|x+|\\*+)$"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "tomas-bearer",
+   "description": "bearer token",
+   "keywords": [
+    "bearer"
+   ],
+   "regex": "(?i)\\bBearer\\s+([A-Za-z0-9_.~+/=-]{20,})",
+   "secretGroup": 1,
+   "entropy": 3.0,
+   "allowlists": [
+    {
+     "regexes": [
+      "^\\$",
+      "^\\[REDACTED",
+      "^<[^>]*>$"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "tomas-password-assignment",
+   "description": "password",
+   "type": "password",
+   "keywords": [
+    "pass",
+    "pwd"
+   ],
+   "regex": "(?:(?:^|[^A-Za-z])(?i:password|passwd|pwd|pass)|[a-z](?:Password|Passwd|Pwd|Pass)|[A-Z](?:PASSWORD|PASSWD|PWD|PASS))\\s*[=:]\\s*['\\\"]?([^\\s'\\\"]{8,})",
+   "secretGroup": 1,
+   "allowlists": [
+    {
+     "regexes": [
+      "^\\$",
+      "^\\[REDACTED",
+      "^<[^>]*>$",
+      "^[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)+(?:[(\\[].*)?[,;)}\\]]*$",
+      "^[A-Za-z_][\\w.]*\\(.*$",
+      "^[A-Za-z_]\\w*\\[.*$",
+      "(?i)^(?:required|optional|true|false|none|null|undefined|string|str|text|hidden|password|\\*+)[,;]*$",
+      "^\\{\\{.*$",
+      "^%\\(.*$",
+      "^[a-z][a-z-]*:$"
+     ]
+    },
+    {
+     "description": "go test -v result lines (--- PASS: TestName) name a test, not a password (verify day 1)",
+     "regexTarget": "line",
+     "regexes": [
+      "^\\s*--- PASS: (?:Test|Benchmark|Example|Fuzz)\\S* \\([0-9.]+s\\)\\s*$"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "tomas-hex-secret",
+   "description": "hex secret",
+   "keywords": [
+    "secret",
+    "token",
+    "key",
+    "salt",
+    "pepper"
+   ],
+   "regex": "(?i)(?:SECRET|TOKEN|KEY|SALT|PEPPER)\\s*[=:]\\s*['\\\"]?([0-9a-f]{32,})(?:['\\\"]|[^0-9a-f]|$)",
+   "secretGroup": 1
+  },
+  {
+   "id": "tomas-env-secret-value",
+   "description": "secret (env value)",
+   "type": "password",
+   "keywords": [
+    "password",
+    "secret",
+    "master_key"
+   ],
+   "regex": "(?i)(?:DATABASE_PASSWORD|DB_PASSWORD|REDIS_PASSWORD|SMTP_PASSWORD|MAIL_PASSWORD|SESSION_SECRET|DEVISE_SECRET|LOCKBOX_MASTER_KEY)\\s*=\\s*['\\\"]?([^\\s'\\\"]+)",
+   "secretGroup": 1,
+   "allowlists": [
+    {
+     "regexes": [
+      "^\\$",
+      "^\\[REDACTED",
+      "^<[^>]*>$"
+     ]
+    }
+   ]
+  }
+ ]
+}

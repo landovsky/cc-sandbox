@@ -5,13 +5,16 @@ package door
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/landovsky/cc-sandbox/internal/machines"
@@ -99,4 +102,49 @@ func ServeOwner(addr string, h http.Handler, logf func(string, ...any)) error {
 		}
 	}()
 	return nil
+}
+
+// Logger writes records as JSON lines to every writer. A failed write is an error: the caller
+// refuses the request rather than act without a trace (inv 17). It keeps writing to the other
+// writers when one fails, so stderr (journald) still gets the line.
+type Logger struct {
+	mu sync.Mutex
+	W  []io.Writer
+}
+
+// Write logs one record (any JSON-marshalable value).
+func (l *Logger) Write(r any) error {
+	b, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var errs []error
+	for _, w := range l.W {
+		if _, err := w.Write(b); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// OpenLogFile opens (creating 0600) an append-only log file. An existing file that group or others
+// can read or write is refused: a door log names every session and what it reached.
+func OpenLogFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if st.Mode().Perm()&0o077 != 0 {
+		f.Close()
+		return nil, fmt.Errorf("%s is mode %o; a door log must be 0600", path, st.Mode().Perm())
+	}
+	return f, nil
 }

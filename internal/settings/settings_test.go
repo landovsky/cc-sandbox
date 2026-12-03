@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -137,6 +138,48 @@ func TestFreshFenceStartsWithoutPrompts(t *testing.T) {
 	}
 }
 
+// context "a fence with a web route must still reach its model (F1, #2a3e)": Claude Code sends its model call to
+// ANTHROPIC_BASE_URL (http://fwd:8080) THROUGH HTTPS_PROXY unless NO_PROXY exempts it, and the fetch route answers that POST
+// with 405 (CONNECT only). And "open web covers every process in the fence" (455v, F3): Ruby's Net::HTTP (bundler, gem)
+// reads only http_proxy / HTTP_PROXY, even for https, so HTTPS_PROXY alone leaves bundle install with no way out.
+func TestWebRouteKeepsTheModelAndReachesEveryTool(t *testing.T) {
+	s, _ := compiled(t, prof("bypassPermissions"))
+	env := s["env"].(map[string]any)
+	t.Run("the model route's host is exempt from the proxy in both spellings, so the model call goes straight to fwd", func(t *testing.T) {
+		for _, k := range []string{"NO_PROXY", "no_proxy"} {
+			v, _ := env[k].(string)
+			for _, h := range []string{"fwd", "localhost", "127.0.0.1"} {
+				if !slices.Contains(strings.Split(v, ","), h) {
+					t.Errorf("env %s = %q, want it to list %s", k, v, h)
+				}
+			}
+		}
+		if env["NO_PROXY"] != env["no_proxy"] {
+			t.Errorf("NO_PROXY %v and no_proxy %v differ: a tool reading the other spelling would proxy differently", env["NO_PROXY"], env["no_proxy"])
+		}
+	})
+	t.Run("http_proxy is the fetch route too, in both spellings, so Ruby's HTTPS (bundler, gem) goes out by the web route", func(t *testing.T) {
+		for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
+			if env[k] != "http://fwd:8081" {
+				t.Errorf("env %s = %v, want the fetch route", k, env[k])
+			}
+		}
+	})
+	t.Run("the exemption follows the model route's host, so a renamed forwarder is not sent through the proxy", func(t *testing.T) {
+		r, err := Compile(prof("bypassPermissions"), Params{BaseURL: "http://model-door:9000", FetchURL: "http://fwd:8081"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(r.Settings, &got); err != nil {
+			t.Fatal(err)
+		}
+		if v, _ := got["env"].(map[string]any)["NO_PROXY"].(string); !slices.Contains(strings.Split(v, ","), "model-door") {
+			t.Errorf("NO_PROXY = %q, want it to name the model route's host model-door", v)
+		}
+	})
+}
+
 // The real token never goes into settings: the forwarder holds it (invariant 2).
 func TestNoRealTokenInSettings(t *testing.T) {
 	r, _ := Compile(prof("bypassPermissions"), par)
@@ -158,8 +201,8 @@ func TestCompileRefusals(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.Contains(string(r.Settings), "HTTPS_PROXY") {
-			t.Fatal("HTTPS_PROXY present")
+		if out := strings.ToLower(string(r.Settings)); strings.Contains(out, "https_proxy") || strings.Contains(out, `"http_proxy"`) {
+			t.Fatal("a proxy variable is present with no fetch route")
 		}
 	})
 	t.Run("output is byte-stable so a diff of two compiles shows real changes only", func(t *testing.T) {

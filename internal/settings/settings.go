@@ -34,7 +34,7 @@ var BaseDeny = []string{
 // Params are the values that vary per session but not per profile.
 type Params struct {
 	BaseURL  string // the forwarder's model route, e.g. http://fwd:8080
-	FetchURL string // the forwarder's fetch route (HTTPS_PROXY); empty = no web fetch route
+	FetchURL string // the forwarder's fetch route (HTTPS_PROXY and http_proxy, both cases); empty = no web fetch route
 	CCFDir   string // where the client layer is installed in the fence image (default /opt/ccf; read-only, root-owned)
 	// NoCCF: the image carries no client layer (no org.ccsbx.ccf.digest label). Then there are no hooks, no statusLine and no ccf MCP
 	// server: a hook whose script is missing makes python exit 2, which Claude Code treats as BLOCKING, so wiring a layer the image
@@ -102,8 +102,20 @@ func Compile(p *profile.Profile, par Params) (*Result, error) {
 		"CCF_OUT": "/run/ccsbx/out", "CCF_IN": "/run/ccsbx/in", "CCF_WAIT": "3",
 		"PATH": "/usr/local/bin:/usr/bin:/bin", "BASH_ENV": "", "ENV": "", "PYTHONNOUSERSITE": "1",
 	}
+	// The proxy variables only steer traffic; the fence network is the guard (a process that ignores them still reaches only
+	// what the fence network routes). NO_PROXY always names the model route's host: Claude Code sends its model call through
+	// HTTPS_PROXY otherwise, and the fetch route answers that POST with 405 (CONNECT only), so a fence with a web route had
+	// no model (F1, #2a3e). Both spellings of each name are set because tools disagree on which one they read.
+	noProxy := hostOf(par.BaseURL) + ",localhost,127.0.0.1"
+	env["NO_PROXY"], env["no_proxy"] = noProxy, noProxy
 	if par.FetchURL != "" {
-		env["HTTPS_PROXY"] = par.FetchURL
+		// HTTPS_PROXY / https_proxy: curl, Go, Python (pip, requests), npm, Claude Code. http_proxy / HTTP_PROXY too: Ruby's
+		// Net::HTTP (bundler, gem) reads only those even for https, and "open web covers every process in the fence" (455v).
+		// A plain-http request then goes to the fetch route as a proxy GET, which it refuses (CONNECT only); without the
+		// variable it would go direct and be refused by the fence network instead, so nothing that worked before breaks.
+		for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
+			env[k] = par.FetchURL
+		}
 	}
 	s := map[string]any{
 		"permissions": map[string]any{
@@ -172,6 +184,12 @@ func denyList(p *profile.Profile) []string {
 		}
 	}
 	return out
+}
+
+// hostOf is the host part of an already-checked URL, without the port: the form every NO_PROXY reader matches.
+func hostOf(v string) string {
+	u, _ := url.Parse(v)
+	return u.Hostname()
 }
 
 func checkURL(what, v string, required bool) error {

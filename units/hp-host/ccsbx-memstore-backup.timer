@@ -1,0 +1,10 @@
+# ccsbx-memstore-backup.timer — *-*-* 03:30:00, as the tschedule job it replaces.
+[Unit]
+Description=ccsbx: claude-memory-store backup timer
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

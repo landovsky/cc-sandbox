@@ -69,6 +69,7 @@ How each step was checked: **ran** = run tonight without root and the output com
 - [ ] 6. Nightly self-test registration (C21)
 - [ ] 7. The dotfiles deploy (#2xq4), with the dev manager
 - [ ] 8. The C25 run (#2ttf)
+- [ ] 8b. One approved policy on a fenced tool call (#566a), after appendix A1–A5
 
 Time: 0 = 2 min · 1–3 = ~70 min · 4 = 15 min · 5 = 25 min · 6 = 10 min · 7 = 30 min (the dev manager's estimate wins) · 8 = 45-60 min. The point of no return is Gate M step 10. If a step fails and its text does not say what to do, stop and send the output to the manager.
 
@@ -558,6 +559,41 @@ While it runs, the agent messages its manager `cc-sandbox:2f3e` ("C25 workday <s
 **Logs:** the TAP file `~/c25-run-<date>.tap`, and `~/c25-logs/<stamp>/` (the specs, the sid, the stop/prompt output). The last `#` line names the sid, the branch and the worktree. The rest is in the journals: `journalctl -u ccsbx-egress -u ccsbx-model -u ccsbx-hostd --since -2h | grep <sid>`, and `ccsbx events --after 0` for the agent's verbs.
 
 **Afterwards:** close the draft PR (`gh pr close <url> --delete-branch`), then `git -C ~/git/kopernici-web worktree remove ~/wt/c25-workday-<stamp>` and `git -C ~/git/kopernici-web branch -D c25/workday-<stamp>`, and `ccsbx stop <sid>` if it still runs. Send the TAP file to the manager.
+
+## 8b. One approved policy on a fenced tool call (#566a) · ~15 min · after 8 and appendix A1–A5
+
+The done line of the policy server + MCP endpoint: a fenced agent's tool call is checked against a policy you approve
+with your phone. Run it after Phase 8 and after the appendix below (A1–A4, A4b all five steps, and A5 for k8s-ops).
+Direct mode (`e2e/08-policy-call`: stub agent, fake tool, test seed) was green on 2026-12-03 and is NOT evidence.
+This is the installed twin, `e2e/policy-call-installed`. It has **never run**.
+
+**Before you start, all of these must be true** (the script's preflight names what is missing):
+- ❓ **A profile that grants k8s-ops.** No profile on main does: that is your call (A4b, "The first real grant"). For
+  example, a new `profiles/dev-k8s.json` = `dev-default` plus `"mcp": ["ccf", "k8s-ops"]`. Then rebuild and
+  re-install (Phase 4b, then 5e/A4b-4). Without it, skip 8b.
+- A4b done: the fenced listener is up, the signer signs `ccsbx-mcp`, `docker_doors` has `mcp=`, and `--revoke-doors`
+  includes `http://127.0.0.1:8093`.
+- A5 done: `ccsbx mcp ls` lists `k8s-ops`, and the policy server runs with `--entities k8s-ops=App:app`.
+
+**Run** (in a terminal: the approve step asks for the phone code):
+
+```
+NODE=$(cc-tree add cc-sandbox:566a --no-derive --title "policy call $(date +%F)" "policy call e2e" | awk '/^cc-sandbox:/{print $1;exit}')
+mkdir -p ~/wt/policy-call
+E2E_POLICY_PROFILE=dev-k8s E2E_POLICY_NODE="$NODE" E2E_POLICY_WORKDIR=~/wt/policy-call \
+  e2e/policy-call-installed | tee ~/policy-call-$(date +%F).tap
+```
+
+The agent calls `mcp__k8s-ops__logs` on `pharmacy` (since `41m`). Without a policy, the call is denied. The agent then
+proposes `permit … logs … resource == App::"pharmacy"` through its outbox. The script prints the proposal, and
+`/usr/local/bin/ccsbx-policy approve` waits for **your phone code**. Read the policy before you type the code. After the
+approval, one call is allowed and a call for `hriste-prod` is denied. The script then revokes the policy (no code
+needed), and the call is denied again. `ccsbx stop` must log hostd revoking the generation at the doors. Last, the
+journals must carry the ids and never the argument value `"41m"`. `E2E_POLICY_APP` / `E2E_POLICY_OTHER_APP` change the
+apps (`--help` lists every knob).
+
+**PASS looks like:** `grep -c '^not ok' ~/policy-call-*.tap` prints 0. The policy it approved is revoked at the end.
+**Afterwards:** `ccsbx stop <sid>` if it still runs, `rmdir ~/wt/policy-call`, and send the TAP file to the manager.
 
 ## Known gaps (accepted by Tomas, ❓ 55b2 = A, 2026-12-04)
 

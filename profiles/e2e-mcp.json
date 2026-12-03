@@ -1,0 +1,11 @@
+{
+  "name": "e2e-mcp",
+  "machines": ["hp-ubuntu"],
+  "billing": ["stub"],
+  "memory_mb": 4096,
+  "pids": 512,
+  "deny": [],
+  "mode": "bypassPermissions",
+  "e2e": true,
+  "mcp": ["ccf", "e2e-fake"]
+}

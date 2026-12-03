@@ -28,7 +28,7 @@ func runCmd() *cli.Command {
 			f.String("sid", "", "session id minted by 'ccsbx start' (required)")
 			f.Int("gen", 1, "generation number (the record's gen)")
 			f.String("image", "ccsbx-fence:dev", "fence image reference")
-			f.String("base-url", "http://fwd:8080", "the forwarder's model route written into managed settings")
+			f.String("base-url", "http://fwd:8080/model", "the forwarder's model route written into managed settings (fwd routes /<door>/<path>)")
 			f.String("fetch-url", "", "the forwarder's fetch route (HTTPS_PROXY), optional")
 			f.String("docker", "docker", "docker binary")
 		},

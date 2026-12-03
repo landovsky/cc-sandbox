@@ -66,8 +66,16 @@ type Config struct {
 	K8sHubURL       string   // the operator egress Service to the hub, handed to the sidecar as --hub-url; empty until it exists
 	K8sDoors        []string // NAME=URL doors the sidecar's forwarder may reach
 	RevokeDoors     []string // base URLs of the doors' owner listeners that take a signed revoke at the end of a pod generation
-	MinUID          int      // a session record must belong to a uid at least this large (never root or a system user)
-	TrustedUID      int
+	// the docker fence's forwarder (FD1): empty DockerDoors means no forwarder (and no way out)
+	DockerDoors        []string // NAME=URL doors the docker fence's forwarder may reach (a host service on the doors gateway, or a door container's name)
+	DockerFwdImage     string   // ghcr.io/landovsky/ccsbx@sha256:..., the image with `ccsbx fwd` (the sidecar image)
+	DockerDoorsNet     string   // the shared doors network (only forwarders join it)
+	DockerDoorsSubnet  string   // its subnet; a host-service door listens on its gateway (the .1)
+	DockerTokenHours   int      // lifetime of a docker session's token (1..12)
+	DockerAudiences    []string // the token's audiences
+	DockerSignerSocket string   // the signer's hostd socket, which root (--allow-root) may ask too
+	MinUID             int      // a session record must belong to a uid at least this large (never root or a system user)
+	TrustedUID         int
 }
 
 // DefaultConfigPath is where the installer puts the file.
@@ -82,7 +90,10 @@ func Defaults() Config {
 		PinsFile: "/etc/ccsbx/pins.toml", SeccompFile: "/etc/ccsbx/seccomp.json", Kubectl: "/usr/local/bin/kubectl", Kubeconfig: "/var/lib/ccsbx-launch/launcher.kubeconfig", K8sConn: "/etc/ccsbx/k8s-conn.json", LaunchUser: "ccsbx-launch", K8sNamespace: "cc-sandbox", HubURL: "http://127.0.0.1:4011", HubSecret: "/etc/ccsbx/hub-admin.secret", TermUser: "ccsbx-term", SignerUser: "ccsbx-keys",
 		K8sMachine: "future-two", K8sReadySeconds: 120, K8sCPU: 2, K8sEphemeralMB: 32768, K8sWorktreeMB: 10240, K8sTokenHours: 8,
 		K8sAudiences: []string{"ccsbx-model", "ccsbx-egress"}, SignerSocket: "/run/ccsbx-signer/launch.sock",
-		ServiceUser: "ccsbx", BaseURL: "http://fwd:8080", MinUID: 1000,
+		// fwd routes /<door>/<path>: the model route is the "model" door, so the base URL carries /model
+		ServiceUser: "ccsbx", BaseURL: "http://fwd:8080/model", MinUID: 1000,
+		DockerDoorsNet: "ccsbx-doors", DockerDoorsSubnet: "172.31.250.0/24", DockerTokenHours: 12,
+		DockerAudiences: []string{"ccsbx-model", "ccsbx-egress"}, DockerSignerSocket: "/run/ccsbx-signer/sign.sock",
 	}
 }
 
@@ -92,6 +103,7 @@ var configKeys = map[string]bool{
 	"kubectl": true, "kubeconfig": true, "k8s_conn": true, "launch_user": true, "k8s_namespace": true,
 	"k8s_machine": true, "revoke_doors": true, "k8s_hub_url": true, "k8s_doors": true, "hub_url": true, "hub_secret": true, "hub_user": true, "term_user": true, "signer_user": true, "k8s_ready_seconds": true, "k8s_side_image": true, "k8s_cpu": true, "k8s_ephemeral_mb": true, "k8s_worktree_mb": true,
 	"k8s_token_hours": true, "k8s_audiences": true, "signer_socket": true,
+	"docker_doors": true, "docker_fwd_image": true, "docker_doors_net": true, "docker_doors_subnet": true, "docker_token_hours": true, "docker_audiences": true, "docker_signer_socket": true,
 }
 
 // LoadConfig reads and validates the file. The file and its directory must be owned by trustedUID
@@ -153,7 +165,8 @@ func LoadConfig(path string, trustedUID int) (*Config, error) {
 		return out, true, nil
 	}
 	for k, dst := range map[string]*string{"state_dir": &c.StateDir, "run_dir": &c.RunDir, "docker": &c.Docker, "tmux": &c.Tmux,
-		"tmux_socket": &c.TmuxSocket, "pins_file": &c.PinsFile, "seccomp_profile": &c.SeccompFile, "service_user": &c.ServiceUser, "kubectl": &c.Kubectl, "kubeconfig": &c.Kubeconfig, "k8s_conn": &c.K8sConn, "launch_user": &c.LaunchUser, "k8s_namespace": &c.K8sNamespace, "k8s_machine": &c.K8sMachine, "k8s_hub_url": &c.K8sHubURL, "hub_url": &c.HubURL, "hub_secret": &c.HubSecret, "hub_user": &c.HubUser, "term_user": &c.TermUser, "signer_user": &c.SignerUser, "k8s_side_image": &c.K8sSideImage, "signer_socket": &c.SignerSocket, "machine": &c.Machine, "base_url": &c.BaseURL, "fetch_url": &c.FetchURL} {
+		"tmux_socket": &c.TmuxSocket, "pins_file": &c.PinsFile, "seccomp_profile": &c.SeccompFile, "service_user": &c.ServiceUser, "kubectl": &c.Kubectl, "kubeconfig": &c.Kubeconfig, "k8s_conn": &c.K8sConn, "launch_user": &c.LaunchUser, "k8s_namespace": &c.K8sNamespace, "k8s_machine": &c.K8sMachine, "k8s_hub_url": &c.K8sHubURL, "hub_url": &c.HubURL, "hub_secret": &c.HubSecret, "hub_user": &c.HubUser, "term_user": &c.TermUser, "signer_user": &c.SignerUser, "k8s_side_image": &c.K8sSideImage, "signer_socket": &c.SignerSocket, "machine": &c.Machine, "base_url": &c.BaseURL, "fetch_url": &c.FetchURL,
+		"docker_fwd_image": &c.DockerFwdImage, "docker_doors_net": &c.DockerDoorsNet, "docker_doors_subnet": &c.DockerDoorsSubnet, "docker_signer_socket": &c.DockerSignerSocket} {
 		if err := str(k, dst); err != nil {
 			return nil, err
 		}
@@ -177,7 +190,7 @@ func LoadConfig(path string, trustedUID int) (*Config, error) {
 		}
 		c.MinUID = int(n)
 	}
-	for k, dst := range map[string]*int{"k8s_ready_seconds": &c.K8sReadySeconds, "k8s_cpu": &c.K8sCPU, "k8s_ephemeral_mb": &c.K8sEphemeralMB, "k8s_worktree_mb": &c.K8sWorktreeMB, "k8s_token_hours": &c.K8sTokenHours} {
+	for k, dst := range map[string]*int{"k8s_ready_seconds": &c.K8sReadySeconds, "k8s_cpu": &c.K8sCPU, "k8s_ephemeral_mb": &c.K8sEphemeralMB, "k8s_worktree_mb": &c.K8sWorktreeMB, "k8s_token_hours": &c.K8sTokenHours, "docker_token_hours": &c.DockerTokenHours} {
 		if v, ok := top[k]; ok {
 			n, isInt := v.(int64)
 			if !isInt {
@@ -205,6 +218,16 @@ func LoadConfig(path string, trustedUID int) (*Config, error) {
 		return nil, err
 	} else if ok {
 		c.K8sDoors = ds
+	}
+	if ds, ok, err := list("docker_doors"); err != nil {
+		return nil, err
+	} else if ok {
+		c.DockerDoors = ds
+	}
+	if as, ok, err := list("docker_audiences"); err != nil {
+		return nil, err
+	} else if ok {
+		c.DockerAudiences = as
 	}
 	if as, ok, err := list("k8s_audiences"); err != nil {
 		return nil, err
@@ -305,6 +328,9 @@ func (c *Config) validate(roots []string) error {
 	if c.Machine == "" {
 		return fmt.Errorf("machine is empty (set machine = \"...\")")
 	}
+	if err := c.validateDocker(); err != nil {
+		return err
+	}
 	sort.Strings(c.Verbs)
 	return nil
 }
@@ -383,4 +409,57 @@ func checkHubURL(raw string) error {
 		return bad
 	}
 	return nil
+}
+
+// validateDocker checks the docker fence's forwarder settings (FD1) with the same checks the backend
+// makes at run, so a bad file fails when it is loaded, not at the first session.
+func (c *Config) validateDocker() error {
+	if c.DockerTokenHours < 1 || c.DockerTokenHours > 12 {
+		return fmt.Errorf("docker_token_hours %d must be 1..12", c.DockerTokenHours)
+	}
+	if len(c.DockerDoors) == 0 {
+		return nil
+	}
+	if !sideImageRe.MatchString(c.DockerFwdImage) {
+		return fmt.Errorf("docker_fwd_image %q must be ghcr.io/landovsky/ccsbx@sha256:<64 hex> (docker_doors is set)", c.DockerFwdImage)
+	}
+	if len(c.DockerAudiences) == 0 {
+		return fmt.Errorf("docker_audiences is empty")
+	}
+	if !filepath.IsAbs(c.DockerSignerSocket) {
+		return fmt.Errorf("docker_signer_socket %q must be an absolute path", c.DockerSignerSocket)
+	}
+	f := c.dockerFwd(nil)
+	f.Secrets = []byte("x") // checked at run; here only the shape
+	if err := f.Check(); err != nil {
+		return fmt.Errorf("docker_doors / docker_doors_net / docker_doors_subnet: %v", err)
+	}
+	if fu := c.fetchURL(); fu != "" && !f.Web {
+		return fmt.Errorf("fetch_url %q needs an egress door in docker_doors", fu)
+	}
+	return nil
+}
+
+// dockerFwd is the forwarder of a docker session as the config describes it; the web route is on
+// when an egress door is configured.
+func (c *Config) dockerFwd(secrets []byte) *backend.Fwd {
+	web := false
+	for _, d := range c.DockerDoors {
+		web = web || strings.HasPrefix(d, "egress=")
+	}
+	return &backend.Fwd{Image: c.DockerFwdImage, Doors: c.DockerDoors, DoorsNet: c.DockerDoorsNet, DoorsSubnet: c.DockerDoorsSubnet, Web: web, Secrets: secrets}
+}
+
+// fetchURL is the fence's HTTPS_PROXY: fetch_url when set, else fwd's web route when docker_doors has
+// an egress door, else none (no HTTPS_PROXY rather than a dead one).
+func (c *Config) fetchURL() string {
+	if c.FetchURL != "" {
+		return c.FetchURL
+	}
+	for _, d := range c.DockerDoors {
+		if strings.HasPrefix(d, "egress=") {
+			return fmt.Sprintf("http://fwd:%d", backend.FwdWebPort)
+		}
+	}
+	return ""
 }

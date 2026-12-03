@@ -23,8 +23,9 @@
 //     remote.*.push / mirror setting applies;
 //   - the PR title and body are untrusted text: one line and length-capped title, length-capped body,
 //     control characters dropped, passed to gh as argv words and stdin (never a shell), with a
-//     host-written footer naming the session; @mentions and closing keywords ("Closes #12") are put in
-//     code spans, so the owner's token never pings a person or closes an issue on the agent's say-so;
+//     host-written footer naming the session; @mentions, closing keywords ("Closes #12") and issue
+//     references are broken with a zero-width space, so the owner's token never pings a person or closes
+//     an issue on the agent's say-so;
 //   - no credential enters the fence: the token is read per use and given only to git and gh as
 //     environment; replies carry fixed codes, ids and URLs, never git's or gh's output;
 //   - one git operation per session at a time, and per-session rate caps per verb.
@@ -166,19 +167,28 @@ func ParsePR(body []byte, maxTitle, maxBody int) (title, text string, draft bool
 	return inertOnGitHub(title), inertOnGitHub(text), b.Draft, ""
 }
 
+// zwsp (U+200B) breaks a GitHub reference without changing how the text reads. Not backticks: the
+// agent's own unbalanced backticks would pair with them and leave the reference live outside a span.
+const zwsp = "\u200b"
+
 var (
-	// a user or team mention; not an e-mail address (a@b.org) and not one already in a code span
-	mentionRe = regexp.MustCompile("(^|[^A-Za-z0-9_`/.-])(@[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:/[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)?)")
-	// a closing keyword and the issue it would close on merge: #N, owner/repo#N or an issue/PR URL
-	closesRe = regexp.MustCompile(`(?i)\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(:?[ \t]+)((?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+|https://github\.com/[^\s/]+/[^\s/]+/(?:issues|pull)/[0-9]+)`)
+	// "@name" or "@org/team" not glued to a word character on the left (so a@b.org stays an address)
+	mentionRe = regexp.MustCompile(`(^|[^A-Za-z0-9_])@([A-Za-z0-9])`)
+	// a closing keyword before an issue URL (GitHub closes it on merge); before #N or GH-N the reference
+	// itself is broken below, so plain prose ("fix the bug") is left alone
+	closesRe = regexp.MustCompile(`(?i)\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(:?[ \t]+https?://)`)
+	// an issue reference: #N, owner/repo#N or GH-N
+	issueRe = regexp.MustCompile(`(?i)(#|\bGH-)([0-9])`)
 )
 
-// inertOnGitHub puts @mentions and closing-keyword references in code spans. The PR is opened with the
-// owner's token, so GitHub would act on them as the owner: notify the people named, close the issues
-// named when the PR merges. In a code span it does neither, and the text still reads the same.
+// inertOnGitHub breaks @mentions, closing keywords and issue references with a zero-width space. The PR
+// is opened with the owner's token, so GitHub would act on them as the owner: notify the people named,
+// close the issues named when the PR merges. Broken, it does neither, and the text reads the same
+// (inside a code block a copied "@scope/pkg" carries the invisible character; that is the price).
 func inertOnGitHub(s string) string {
-	s = mentionRe.ReplaceAllString(s, "${1}`${2}`")
-	return closesRe.ReplaceAllString(s, "${1}${2}`${3}`")
+	s = mentionRe.ReplaceAllString(s, "${1}@"+zwsp+"${2}")
+	s = closesRe.ReplaceAllString(s, "${1}"+zwsp+"${2}")
+	return issueRe.ReplaceAllString(s, "${1}"+zwsp+"${2}")
 }
 
 // Root runs the git work in ccsbx-root as the session's owner (helper mode): verb is git-commit,

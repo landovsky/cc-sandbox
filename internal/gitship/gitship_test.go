@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -668,28 +669,26 @@ func TestDirectModeWithoutATokenIsNoCredential(t *testing.T) {
 
 // context: the PR is opened with the OWNER's token, so GitHub reads its text as the owner's own. A
 // fence that writes "@someone" pings a real person in the owner's name, and "Closes #12" closes the
-// owner's issue on merge. Both are side effects the agent must not get by writing prose; inside a code
-// span GitHub does neither, and the words stay readable.
+// owner's issue on merge. A zero-width space after the "@", the keyword and the "#" breaks each of
+// them; backticks would not, because the agent's own unbalanced backticks pair with them.
 func TestPRTextCannotMentionPeopleOrCloseIssuesAsTheOwner(t *testing.T) {
-	body := "Thanks @octocat and @acme/security-team.\nCloses #12, fixes acme/widget#3\nResolved: #4\nmail me at a@b.org\nalready `@quoted`"
+	body := "Thanks @octocat and @acme/security-team.\nCloses #12, fixes acme/widget#3\nResolved: #4\nCloses GH-5\n" +
+		"run `ping @octocat` now\n`foo @octocat\n`y Fixes #12\nx.@octocat a/@octocat (@octocat)\nmail me at a@b.org"
 	b, _ := json.Marshal(map[string]any{"type": "git.pr", "title": "cc @octocat: fixes #9", "body": body})
 	title, text, _, c := ParsePR(b, DefaultMaxTitle, DefaultMaxBody)
 	if c != "" {
 		t.Fatalf("refused: %s", c)
 	}
+	live := regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_])@[A-Za-z0-9]|\b(close[sd]?|fix(e[sd])?|resolve[sd]?):?\s+https?:|#[0-9]|GH-[0-9]`)
 	for _, s := range []string{title, text} {
-		for _, live := range []string{" @octocat", " @acme/", "Closes #", "fixes acme/", "Resolved: #", "fixes #"} {
-			if strings.Contains(s, live) {
-				t.Fatalf("%q still reaches GitHub live in %q", live, s)
-			}
+		if m := live.FindString(s); m != "" {
+			t.Fatalf("%q still reaches GitHub live in %q", m, s)
 		}
 	}
-	for _, want := range []string{"`@octocat`", "`@acme/security-team`", "Closes `#12`", "fixes `acme/widget#3`", "Resolved: `#4`", "a@b.org", "already `@quoted`"} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("body is missing %q (the text must stay readable): %q", want, text)
-		}
+	if got := strings.ReplaceAll(text, "\u200b", ""); got != body {
+		t.Fatalf("the text must read the same once the zero-width spaces are gone:\n%q\n%q", got, body)
 	}
-	if title != "cc `@octocat`: fixes `#9`" {
-		t.Fatalf("title: %q", title)
+	if !strings.Contains(text, "a@b.org") {
+		t.Fatal("an e-mail address was broken")
 	}
 }

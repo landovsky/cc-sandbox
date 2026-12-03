@@ -59,15 +59,17 @@ flowchart LR
     POD["fence pods + sidecar (M8)"]
     KD["doors as pods (M1)"]:::missing
   end
-  CT -- "start" --> HD -- "sudo -n" --> RT --> FENCE
-  RT -. "mint token" .-> SG
+  CT -->|start| HD
+  HD -->|sudo -n| RT
+  RT --> FENCE
+  RT -.->|mint token| SG
   AG --> FWD --> MD --> ANT
   FWD --> ED --> WEB
   AG --> OB --> HD
   HD --> GIT --> GH
   HD <--> HUB
-  HD -- "events" --> CT
-  RT -. "pod-create (later)" .-> POD
+  HD -->|events| CT
+  RT -.->|pod-create, later| POD
   classDef missing stroke-dasharray: 5 5
 ```
 
@@ -231,7 +233,7 @@ sequenceDiagram
   participant W as forwarder
   participant D as doors (hp)
   participant GH as GitHub
-  T->>CT: cc-tree start <task>
+  T->>CT: cc-tree start (task)
   CT->>HD: /v1/start (workdir.path)
   HD->>RT: sudo -n ccsbx-root run sid
   RT->>RT: checks pins, profile, seccomp

@@ -16,6 +16,36 @@ Phases 1–3 are `docs/gate-m.md`, which already has the exact commands, the out
 
 Written by cc-sandbox:#45xw on 2026-12-03 from main `a3f6961` (9b checked at `e241b5c`). **Nothing here has been run as root.** Expected outputs come from the code and the scripts' own `--help`/dry runs. Where a line is a guess, it says so.
 
+## Rehearsed 2026-12-03 (cc-sandbox:#5s26, main `cb4ecc2`, as tomas, no sudo)
+
+How each step was checked: **ran** = run tonight without root and the output compared with the doc. **help** = every flag found in the tool's `--help`. **source** = the expected text grepped in the code. Not checked = root-only, or needs the morning's state.
+
+| Step | How checked | Result |
+|---|---|---|
+| 0 push, `gh run list` | ran `gh run list`/`gh run view --json headSha` (read-only); workflow `on:`/artifact read | ok. Main is **45** commits ahead of `origin/main` (not 12), and `image/` changed (FD5), so `fence-image` will start. The last fence build (`00c8e27`) took 4 min |
+| 1 step 5 `make dist-linux` | ran | ok: four sums + the `dist-linux:` note |
+| 1 step 6 private fetch | ran `ls-remote` on `landovsky/kopernici-web` | ok: a hash, no prompt. The repo is private and its default branch is `main`. **Use it:** `REPO=github.com/landovsky/kopernici-web`, `BASE=main` |
+| 1 step 9 plan | ran `plan` (dummy digests) | ok: exactly one `UNMET` line, the three P15 `G-*` rows; `signer scope: ... pairs=dev-default:api\|subscription\|stub,e2e-default:stub` |
+| 2 step 9b | ran `units/hp-host/install` (dry run), `units/p15 check` | ok: `DRY RUN`, sections `== 1.`–`== 4.`; p15 lists the three rows, exit 1 |
+| 4a digests | help (`gh`), workflows (`name: digest`, `digest.txt`) | ok |
+| 4b plan/install | help + source (`all met`, `DONE. NOW: reboot`) | ok. Install not run (root) |
+| 4c hostd restart | source (unit template, `enable --now`, signer `try-restart`) | **fixed**: the `--image` grep also matched the unit's comment line; now greps `ExecStart=` only (same fix in gate-m.md step 14) |
+| 5a doors network | source (`DoorsNetArgs`, `docker_doors_subnet` default) | ok: same args, `172.31.250.0/24` |
+| 5b keyring | source (scope line format, pairs) | ok |
+| 5c/5d door installers | ran both dry runs | ok: the listed user, env file, unit and ufw line (the network is missing tonight, so placeholders, as the script says) |
+| 5c `egress --check` | ran | ok: `allowed: example.com -> [...]`, `refused: refused-private: 10.0.0.1 ...` |
+| 5d model probe | help + source (`probe %s: ok: 200`, `… len %d`) | ok |
+| 5e–5f root config | source (`docker_doors`, `docker_fwd_image` keys, hostd `--revoke-door` list) | ok. Root-only, not run |
+| 5g-1 rule table | help (`selftest`, `CCSBX_TEST_IMAGE`, `CCSBX_BIN`), JSON keys | **fixed**: the preferred path set `FENCE` to the new digest **before** Gate M step 10, so step 10 would have installed the new image. It now uses `NEWFENCE` |
+| 5g-3 pin | ran `pin-check` + `pin-promote --pins <scratch copy>` with a dummy digest | ok: `candidate`; dev-default `refused ... exit=2`; `pinned ... in <file>`; then `production`, and the diff is the blank line + `[[pin]] ref/cc/promoted = "hp-ubuntu"` |
+| 5g-6 spec | ran the `sed` | ok: prints `1` |
+| 6 nightly | ran both `--dry-run`s; read `tschedule` source | **fixed**: (a) the legs run `bin/ccsbx`, which on hp is a stale `00c8e27` build, so the phase now starts with `make build`; (b) `tschedule register` only links the file ("Run `tschedule reload` to apply"), so `reload` was added. Undo also removes the link |
+| 7a dotfiles | ran the `git log`/`merge-base` lines | **will stop as written:** dotfiles `main` is now `bf1f544` (5 new commits, cc-tree-root-keeper and notify lines), not an ancestor of `837ac79`, so no `FF-OK`. The dev manager must merge main into the branch and re-run the suites before the sitting |
+| 7b–7e hub | not checked | this session cannot read `~/.dotfiles` contents (denied); `cc-tree`, `ccq`, `ccmsg`, `jq`, `gh` exist |
+| 7f–7h hostd on hub | help (`hub-probe`, `ccsbx-hostd run`), source (log lines, check lines) | ok, plus **fixed**: 7h's `--since "-2 min"` could miss the one `tracking` line if 7g took longer; it now reads since hostd's start |
+| 8 C25 | ran the merge check; help (`07-workday`, `workday-installed`, `cc-tree add`) | ok: `2a3e 1`, `33cf 1`, `6q45 2` |
+| Undo | help (`hp-host/install uninstall`, `install-linux.sh uninstall`) | ok |
+
 ## Not merged when this was written (check before you start)
 
 | Piece | State on 2026-12-03 evening | What it means for you |
@@ -24,7 +54,8 @@ Written by cc-sandbox:#45xw on 2026-12-03 from main `a3f6961` (9b checked at `e2
 | C25 run block (#2ttf) | **written** (Phase 8): installed mode, a real agent, no docker for you; never run yet | 55b2 = A (Tomas, 2026-12-04), so Phase 8 runs after 5g (F2 #6q45 is merged). A9 (manager reply) needs Phase 7f–7h (F5 #22rq, merged: hostd on the hub). |
 | Dotfiles `n1-c`, `n1-f`, `n1-g-cc` (#2xq4) | merged onto dotfiles main in branch `n1-deploy-5xs3` (`837ac79`, pushed), **not** in dotfiles main | Phase 7: you fast-forward main to it and deploy, with the dev manager reading along. |
 | FD5 Ruby image (#5s5a), FD2 model door (#4fgv), FD3 | **merged** to local main | they get into the install by building from main. The new fence image exists only after you push (Phase 0). |
-| New image digests | **not built**: local main is 12 commits ahead of `origin/main` | They are the FILL-AFTER-PUSH slot in Phase 4. |
+| New image digests | **not built**: local main is 45 commits ahead of `origin/main` (rehearsal, `cb4ecc2`) | They are the FILL-AFTER-PUSH slot in Phase 4. |
+| Dotfiles `main` | moved to `bf1f544` after the branch was made (rehearsal) | 7a's `FF-OK` fails until the dev manager merges main into `n1-deploy-5xs3` and re-runs the suites. Ask before the sitting. |
 
 ## Where you are (tick as you go)
 
@@ -59,11 +90,11 @@ Gate M itself still uses the **old** digests that gate-m.md lists (`dd26a78`). T
 
 ## 1. Gate M steps 1–9 · ~40 min
 
-Follow `docs/gate-m.md` steps 1 to 9, in order. Two differences from its text:
+Follow `docs/gate-m.md` steps 1 to 9, in order. Three differences from its text:
 
 - **Step 1:** the commit is now `a3f6961` or later (it contains FD2, FD3 and FD5). That is fine.
 - **Step 5:** the four SHA256 sums in gate-m.md are from the `bee3c71` build. **Yours will differ** because the tree changed. Compare them with the same `make dist-linux` run on the Mac, at the same commit, instead. The sums match only with the same Go version. If they differ, check `git log -1` and the Go version on both machines. If both match, the difference is not a reason to stop.
-- **Step 6 (the private-repo fetch):** pick the repo now. The check `GIT_TERMINAL_PROMPT=0 git ls-remote https://github.com/<owner>/<repo>.git HEAD` must print a hash. That is the "one real fetch of a private repo" you asked for.
+- **Step 6 (the private-repo fetch):** use `REPO=github.com/landovsky/kopernici-web` and `BASE=main` (private; rehearsed). The check `GIT_TERMINAL_PROMPT=0 git ls-remote https://github.com/landovsky/kopernici-web.git HEAD` must print a hash. That is the "one real fetch of a private repo" you asked for.
 
 Checkpoint: step 7 PASSED, the step 8 root shell is open, and the step 9 plan shows no `UNMET` line other than the three P15 `G-*` rows. Phase 2 closes those.
 
@@ -107,7 +138,7 @@ FENCE=ghcr.io/landovsky/ccsbx-fence@sha256:_____________________________________
 SIDE=ghcr.io/landovsky/ccsbx@sha256:________________________________________________________________
 ```
 
-Then set them in the shell (`FENCE=...`, `SIDE=...`) and check the form:
+Then set them in the shell (`FENCE=...`, `SIDE=...`; if you already ran 5g-1 before Gate M step 10, `FENCE="$NEWFENCE"`) and check the form:
 
 ```
 [[ "$FENCE" =~ ^ghcr\.io/landovsky/ccsbx-fence@sha256:[0-9a-f]{64}$ && "$SIDE" =~ ^ghcr\.io/landovsky/ccsbx@sha256:[0-9a-f]{64}$ ]] && echo "digests ok"
@@ -131,7 +162,7 @@ Expect: four sums, then `all met`, then the install ends with `DONE. NOW: reboot
 
 ```
 sudo systemctl restart ccsbx-hostd.service
-systemctl cat ccsbx-hostd | grep -o -- '--image [^ ]*'
+systemctl cat ccsbx-hostd | grep '^ExecStart=' | grep -o -- '--image [^ ]*'
 ps -o lstart= -p "$(systemctl show -p MainPID --value ccsbx-hostd)"
 units/install-linux.sh check; echo "exit=$?"
 ```
@@ -244,14 +275,16 @@ What this does: it promotes the new fence digest from *candidate* (which runs on
 
 **5g-1. Run the rule table on the new digest.** Docker runs as you only before Gate M step 10, and after it only through `sudo`. Pick the case that applies:
 
-- **Preferred: the new `FENCE` digest is ready before Gate M step 10** (the Phase 0 runs finished during steps 1–9). Run it as you, at that point, before step 10. Then no repo code runs as root:
+- **Preferred: the new fence digest is ready before Gate M step 10** (the Phase 0 runs finished during steps 1–9). Run it as you, at that point, before step 10. Then no repo code runs as root. **Do not touch `FENCE` here:** Gate M steps 10, 11 and 14 still need the OLD digest in `FENCE`. The new one goes in `NEWFENCE` until Phase 4a:
   ```
-  FENCE=<the new fence digest, 4a>
-  docker pull "$FENCE"
-  docker run --rm "$FENCE" python3 -c 'import json' && echo "image has python3"
-  CCSBX_BIN=$PWD/dist/ccsbx CCSBX_TEST_IMAGE="$FENCE" dist/ccsbx selftest --backend docker --root direct --json > /tmp/st-docker.json; echo "exit=$?"
+  NEWFENCE=<the new fence digest, read as in 4a>
+  docker pull "$NEWFENCE"
+  docker run --rm "$NEWFENCE" python3 -c 'import json' && echo "image has python3"
+  CCSBX_BIN=$PWD/dist/ccsbx CCSBX_TEST_IMAGE="$NEWFENCE" dist/ccsbx selftest --backend docker --root direct --json > /tmp/st-docker.json; echo "exit=$?"
   dist/ccsbx selftest --backend unit --root direct --json > /tmp/st-unit.json; echo "exit=$?"
+  echo "$FENCE"    # must still be the OLD digest (gate-m.md step 2) before you go on to step 10
   ```
+  In 4a, set `FENCE="$NEWFENCE"`.
 - **Otherwise (after Gate M): through `sudo`.** This runs the repo's test scripts as root, the same kind of risk as Gate M step 7. Run it only on the tree you reviewed in step 1, with no agents running:
   ```
   sudo docker run --rm "$FENCE" python3 -c 'import json' && echo "image has python3"
@@ -321,9 +354,10 @@ Checkpoint: the pin is committed and in `/etc/ccsbx/pins.toml`, and one fenced s
 
 The jobs are in `etc/nightly-selftest.jobs.yaml`. `tschedule register` takes a **directory that contains a `jobs.yaml`**, so copy the hp jobs into a directory of their own. Leave out the Mac job: it belongs in the Mac's own jobs file.
 
-**First, one run by hand.** Its result decides whether you register.
+**First, one run by hand.** Its result decides whether you register. The legs run `bin/ccsbx`, which `make dist-linux` does not build. On hp it was still a `00c8e27` build at the rehearsal, so build it from this tree first (no docker or root needed). The registered jobs keep using `bin/ccsbx`, so after any later pull, re-run `make build`.
 
 ```
+make build GO=$HOME/.local/go/bin/go && bin/ccsbx --version
 bin/ccsbx-nightly-selftest --set hp --dry-run
 bin/ccsbx-nightly-selftest --set hp; echo "exit=$?"
 bin/ccsbx-nightly-e2e --dry-run
@@ -344,10 +378,11 @@ src['jobs'].pop('nightly-selftest-mac', None)
 pathlib.Path.home().joinpath('.config/ccsbx-nightly/jobs.yaml').write_text(yaml.safe_dump(src, sort_keys=False))
 EOF
 tschedule register ~/.config/ccsbx-nightly
+tschedule reload
 tschedule status | grep cc-sandbox-nightly
 ```
 
-Expect: three jobs under the project `cc-sandbox-nightly` (`nightly-selftest-hp` 02:30, `nightly-selftest-k8s` 02:45, `nightly-e2e-hp` 03:15), each with a next run. The k8s leg is a `skip` until future-two is wired, so it shows as skip, not as red. Undo: remove `~/.config/ccsbx-nightly` and run `tschedule reload`.
+Expect: `bin/ccsbx --version` prints `ccsbx <this commit>`. `register` prints `Registered:` and the link `~/.config/tschedule/projects.d/ccsbx-nightly.yaml`. It does not apply anything (it says "Run `tschedule reload` to apply"), which is why `reload` follows. Then three jobs under the project `cc-sandbox-nightly` (`nightly-selftest-hp` 02:30, `nightly-selftest-k8s` 02:45, `nightly-e2e-hp` 03:15), each with a next run. The k8s leg is a `skip` until future-two is wired, so it shows as skip, not as red. Undo: `rm -r ~/.config/ccsbx-nightly ~/.config/tschedule/projects.d/ccsbx-nightly.yaml && tschedule reload` (reload removes the orphaned units).
 
 Checkpoint: registered with a green hand run, OR not registered and the table sent to the manager.
 
@@ -452,7 +487,7 @@ Expect `HOOK-OK`.
    sudo units/hub-probe --owner "$USER" --hub http://100.101.219.96:4011
    units/install-linux.sh check; echo "exit=$?"
    ```
-   Expect: the install passes the B9 gate and the token gate (no `UNMET`). `hub-probe` prints `POST 201`, `DELETE 200` and `hub secret OK`. `check` exits 0, its note "no hub_url" is gone, and it prints both of these:
+   Expect: the install passes the B9 gate and the token gate (no `UNMET`). `hub-probe` prints `POST 201`, `DELETE 200` and `hub secret OK`. `check` exits 0, its two notes `ccsbx-root.toml has no hub_url` and `hostd's unit has no --hub-url` are gone, and it prints both of these:
    - `ok    hostd's unit has --hub-url and --hub-token-file (it joins the hub)`
    - `ok    /etc/ccsbx/hostd-hub.token is root:ccsbx 640`
 
@@ -464,7 +499,7 @@ Expect `HOOK-OK`.
 **7h. Check that hostd is on the hub:**
    ```
    systemctl cat ccsbx-hostd | grep '^ExecStart=' | grep -o -- '--hub-[a-z-]* [^ ]*'
-   sleep 30; sudo journalctl -u ccsbx-hostd --since "-2 min" --no-pager | grep -E 'hub[: ]|hub-url'
+   sleep 30; sudo journalctl -u ccsbx-hostd --since "$(systemctl show -p ActiveEnterTimestamp --value ccsbx-hostd)" --no-pager | grep -E 'hub[: ]|hub-url'
    ```
    Expect two lines first: `--hub-url http://100.101.219.96:4011` and `--hub-token-file /etc/ccsbx/hostd-hub.token`. Then exactly one journal line: `hub: tracking fenced sessions on http://100.101.219.96:4011 as spoke:hp-ubuntu/ccsbx`. hostd tracks every 20 s and logs each new hub error once, as a `hub: ...` line. So after 30 s, **any second `hub:` line is a failure**:
    - A 401, or a message that the token was refused: the token is wrong, or it is the owner's `spoke:hp-ubuntu` and not `spoke:hp-ubuntu/ccsbx`. Redo 7f, then 7g.
@@ -534,4 +569,4 @@ While it runs, the agent messages its manager `cc-sandbox:2f3e` ("C25 workday <s
 - The model credential: revoke it at claude.ai → Settings → Claude Code. The door then answers 503 until a new token is installed.
 - The whole install: `sudo units/install-linux.sh uninstall --yes`. It restores the first backup. The docker and lxd groups are not given back.
 - Root timers (9b): `units/hp-host/install uninstall --apply`.
-- Nightlies: `rm -r ~/.config/ccsbx-nightly && tschedule reload`.
+- Nightlies: `rm -r ~/.config/ccsbx-nightly ~/.config/tschedule/projects.d/ccsbx-nightly.yaml && tschedule reload`.

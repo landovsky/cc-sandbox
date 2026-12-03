@@ -32,6 +32,8 @@ Usage:
   ccsbx mcp serve --listen-local 127.0.0.1:PORT [flags]
   ccsbx mcp ls  [--registry DIR]
   ccsbx mcp add NAME --url URL [--registry DIR] [--force]
+  ccsbx mcp add NAME [--key-file FILE --key-env VAR] [--registry DIR] [--force] -- /abs/cmd ARG...
+  ccsbx mcp wrap NAME --allow-uid UID [flags]
   ccsbx mcp <subcommand> --help
 
 serve: a streamable-HTTP reverse proxy at /mcp/<name> for each registered server. A POST body must be
@@ -64,10 +66,30 @@ Flags: (serve; each also CCSBX_MCP_<NAME>, e.g. CCSBX_MCP_LISTEN_LOCAL; not --de
 ls: one line per registry file: NAME, SHAPE, TARGET, or NAME invalid: WHY. Never prints a key.
   --registry DIR          (default /etc/ccsbx/mcp, or CCSBX_MCP_REGISTRY)
 
+  --wrap-run-dir DIR       run servers are reached on DIR/ccsbx-mcp-wrap-<name>/mcp.sock   (default /run)
+
 add: write <DIR>/NAME.json (0644, atomically). Refuses to replace an existing file without --force.
-  --url URL               upstream: https://..., or http:// to a loopback IP literal       (required)
+  --url URL               a url server: https://..., or http:// to a loopback IP literal
+  -- CMD ARG...           a run server (stdio, shape B): CMD an absolute path; give --url or this
+  --key-file FILE         run servers: the key file the wrapper reads (0600, owned by its uid)
+  --key-env VAR           run servers: the env var the child gets the key in (not PATH, HOME, LD_*, ...)
   --registry DIR          (default /etc/ccsbx/mcp, or CCSBX_MCP_REGISTRY)
   --force                 replace an existing entry
+
+wrap: run server NAME as a stdio child under this process's uid (on hp: ccsbx-mcp-wrap@NAME.service,
+User=ccsbx-mcp-NAME) and serve it as streamable HTTP (POST /mcp) on a unix socket that answers only
+--allow-uid (SO_PEERCRED), so the only way to the server is through the endpoint's policy check. The
+key file is read once at start (0600, owned by this uid) and given to the child as $KEY_ENV; the child
+gets no other variable of ours (PATH, HOME, LANG=C.UTF-8 only). One child serves every caller: ids are
+renumbered, the first initialize is kept and replayed, requests from the child are refused, a child
+that exits is restarted with backoff (1 s .. 30 s) and its pending calls get an error.
+  --allow-uid LIST        uids that may connect (the endpoint's; comma-separated)         (required)
+  --registry DIR          (default /etc/ccsbx/mcp)
+  --socket PATH           (default /run/ccsbx-mcp-wrap-NAME/mcp.sock, the unit's RuntimeDirectory)
+  --path P                the child's PATH                          (default /usr/local/bin:/usr/bin:/bin)
+  --home DIR              the child's HOME              (default $STATE_DIRECTORY, else /nonexistent)
+  --call-timeout D        a call the child doesn't answer in time is an error              (default 5m)
+  (each also CCSBX_MCP_WRAP_<NAME>, e.g. CCSBX_MCP_WRAP_ALLOW_UID)
 
 Recipes:
   try it locally:   ccsbx mcp add demo --url http://127.0.0.1:9000/mcp --registry /tmp/reg
@@ -76,6 +98,8 @@ Recipes:
   what's registered: ccsbx mcp ls
   who called what:   journalctl -u ccsbx-mcp | grep '"event":"done"'
   what was denied:   journalctl -u ccsbx-mcp | grep '"result":"denied"'
+  wrap a stdio server: ccsbx mcp add k8s-ops --key-file /etc/ccsbx/mcp/k8s-ops.key --key-env KUBE_TOKEN -- /usr/local/bin/k8s-ops
+                    units/mcp-install.sh --wrap k8s-ops   (user, key dir, ccsbx-mcp-wrap@k8s-ops.service)
   install on hp:     units/mcp-install.sh --help (dry run by default)
 `
 
@@ -115,6 +139,8 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return ls(args[1:], stdout, stderr)
 	case "add":
 		return add(args[1:], stdout, stderr)
+	case "wrap":
+		return wrap(args[1:], stderr)
 	}
 	fmt.Fprintf(stderr, "mcp: unknown subcommand %q (see ccsbx mcp --help)\n", args[0])
 	return 2
@@ -143,6 +169,7 @@ type ServeConfig struct {
 	DevAllowAll     bool
 	UpstreamTimeout time.Duration
 	LogPath         string
+	WrapRunDir      string
 }
 
 // ParseServe reads serve's flags and environment.
@@ -159,6 +186,7 @@ func ParseServe(args []string, stderr io.Writer) (*ServeConfig, error) {
 	fs.BoolVar(&c.DevAllowAll, "dev-allow-all", false, "") // deliberately no env var
 	fs.DurationVar(&c.UpstreamTimeout, "upstream-timeout", envDur("UPSTREAM_TIMEOUT", 5*time.Minute, &bad), "")
 	fs.StringVar(&c.LogPath, "log", env("LOG", ""), "")
+	fs.StringVar(&c.WrapRunDir, "wrap-run-dir", env("WRAP_RUN_DIR", DefaultWrapRunDir), "")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
@@ -269,7 +297,7 @@ func serve(args []string, stderr io.Writer) int {
 	}
 	tr := DefaultTransport()
 	tr.ResponseHeaderTimeout = c.UpstreamTimeout
-	ep := &Endpoint{Reg: Registry{Dir: c.Registry}, Decider: dec, Log: lg, Auth: LocalAuth(c.LocalUIDs), Transport: tr, Logf: logf}
+	ep := &Endpoint{Reg: Registry{Dir: c.Registry}, Decider: dec, Log: lg, Auth: LocalAuth(c.LocalUIDs), Transport: tr, Logf: logf, WrapRunDir: c.WrapRunDir}
 	ln, err := net.Listen("tcp", c.ListenLocal)
 	if err != nil {
 		fmt.Fprintln(stderr, "mcp:", err)
@@ -329,15 +357,25 @@ func add(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	dir := fs.String("registry", env("REGISTRY", DefaultDir), "")
 	u := fs.String("url", "", "")
+	keyFile := fs.String("key-file", "", "")
+	keyEnv := fs.String("key-env", "", "")
 	force := fs.Bool("force", false, "")
-	if err := fs.Parse(args[1:]); err != nil {
+	rest := args[1:]
+	var run []string
+	for i, a := range rest {
+		if a == "--" {
+			rest, run = rest[:i], rest[i+1:]
+			break
+		}
+	}
+	if err := fs.Parse(rest); err != nil {
 		return 2
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintln(stderr, "mcp add: unexpected arguments:", strings.Join(fs.Args(), " "))
+		fmt.Fprintln(stderr, "mcp add: unexpected arguments:", strings.Join(fs.Args(), " "), "(a command goes after --)")
 		return 2
 	}
-	s := &Server{Name: name, URL: *u}
+	s := &Server{Name: name, URL: *u, Run: run, KeyFile: *keyFile, KeyEnv: *keyEnv}
 	if err := s.Validate(); err != nil {
 		fmt.Fprintln(stderr, "mcp add:", err)
 		return 2

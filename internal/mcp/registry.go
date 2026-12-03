@@ -31,8 +31,21 @@ const DefaultDir = "/etc/ccsbx/mcp"
 type Server struct {
 	Name string `json:"name"`
 	// URL is the upstream streamable-HTTP endpoint (shape A, or a local server on loopback).
-	URL string `json:"url"`
+	URL string `json:"url,omitempty"`
+	// Run is a stdio server's command (shape B, and our own servers): argv, argv[0] an absolute path.
+	// `ccsbx mcp wrap NAME` runs it under its own uid; the endpoint reaches it on WrapSocket(NAME).
+	Run []string `json:"run,omitempty"`
+	// KeyFile and KeyEnv: the wrapper reads KeyFile (0600, owned by the wrapper's uid) and gives the
+	// child its content in env var KeyEnv. Run servers only (step 2); the agent never sees it.
+	KeyFile string `json:"key_file,omitempty"`
+	KeyEnv  string `json:"key_env,omitempty"`
 }
+
+var envRe = regexp.MustCompile(`^[A-Z_][A-Z0-9_]{0,63}$`)
+
+// childEnvBlocked are names a registry may not use for the key: they would change what runs.
+var childEnvBlocked = map[string]bool{"PATH": true, "HOME": true, "LD_PRELOAD": true, "LD_LIBRARY_PATH": true,
+	"NODE_OPTIONS": true, "PYTHONPATH": true, "PYTHONSTARTUP": true, "BASH_ENV": true, "ENV": true}
 
 var nameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,40}$`)
 
@@ -54,8 +67,33 @@ func (s *Server) Validate() error {
 	if !ValidName(s.Name) {
 		return fmt.Errorf("server name %q must match %s and not be reserved", s.Name, nameRe)
 	}
-	if s.URL == "" {
-		return fmt.Errorf("server %s: url is required", s.Name)
+	if (s.URL == "") == (len(s.Run) == 0) {
+		return fmt.Errorf("server %s: give exactly one of url and run", s.Name)
+	}
+	if (s.KeyFile == "") != (s.KeyEnv == "") {
+		return fmt.Errorf("server %s: key_file and key_env go together", s.Name)
+	}
+	if len(s.Run) > 0 {
+		if !filepath.IsAbs(s.Run[0]) || filepath.Clean(s.Run[0]) != s.Run[0] {
+			return fmt.Errorf("server %s: run[0] must be a clean absolute path, got %q", s.Name, s.Run[0])
+		}
+		for _, a := range s.Run {
+			if strings.ContainsRune(a, 0) {
+				return fmt.Errorf("server %s: run holds a NUL byte", s.Name)
+			}
+		}
+		if s.KeyFile != "" {
+			if !filepath.IsAbs(s.KeyFile) || filepath.Clean(s.KeyFile) != s.KeyFile {
+				return fmt.Errorf("server %s: key_file must be a clean absolute path", s.Name)
+			}
+			if !envRe.MatchString(s.KeyEnv) || childEnvBlocked[s.KeyEnv] {
+				return fmt.Errorf("server %s: key_env %q is not an allowed variable name", s.Name, s.KeyEnv)
+			}
+		}
+		return nil
+	}
+	if s.KeyFile != "" {
+		return fmt.Errorf("server %s: key_file on a url server needs key injection (step 5), not built", s.Name)
 	}
 	u, err := url.Parse(s.URL)
 	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" {
@@ -150,11 +188,24 @@ func (r Registry) Names() ([]string, error) {
 	return out, nil
 }
 
-// Shape names how the endpoint reaches the server (docs/mcp-layer-path.md §2): "url" for now.
-func (s *Server) Shape() string { return "url" }
+// Shape names how the endpoint reaches the server (docs/mcp-layer-path.md §2): "url" or "run".
+func (s *Server) Shape() string {
+	if len(s.Run) > 0 {
+		return "run"
+	}
+	return "url"
+}
 
-// Target is where calls go, without path or query (never a key).
+// Target is where calls go, without path or query (never a key): the URL's origin, or the
+// wrapped command.
 func (s *Server) Target() string {
+	if len(s.Run) > 0 {
+		t := s.Run[0]
+		if s.KeyEnv != "" {
+			t += " (key in $" + s.KeyEnv + ")"
+		}
+		return t
+	}
 	u, err := url.Parse(s.URL)
 	if err != nil {
 		return "?"

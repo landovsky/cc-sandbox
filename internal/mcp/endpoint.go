@@ -26,8 +26,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/landovsky/cc-sandbox/internal/door"
@@ -49,7 +51,12 @@ type Endpoint struct {
 	Decider   Decider
 	Log       *door.Logger
 	Auth      AuthFunc
-	Transport http.RoundTripper // upstream; nil = DefaultTransport()
+	Transport http.RoundTripper // upstream for url servers; nil = DefaultTransport()
+	// WrapRunDir is where run servers' sockets are (WrapSocket); "" = DefaultWrapRunDir.
+	WrapRunDir string
+
+	wrapMu sync.Mutex
+	wrapTr map[string]*http.Transport
 	Logf      func(string, ...any)
 	Now       func() time.Time
 }
@@ -253,7 +260,14 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 5. Forward.
-	up, err := http.NewRequestWithContext(r.Context(), r.Method, srv.URL, bytes.NewReader(body))
+	target, tr := srv.URL, e.Transport
+	if tr == nil {
+		tr = DefaultTransport()
+	}
+	if len(srv.Run) > 0 {
+		target, tr = "http://wrap/mcp", e.wrapTransport(name)
+	}
+	up, err := http.NewRequestWithContext(r.Context(), r.Method, target, bytes.NewReader(body))
 	if err != nil {
 		e.fail(w, msg, &rec, write, "refused-upstream", err.Error())
 		return
@@ -262,10 +276,6 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if v := r.Header.Values(h); len(v) > 0 {
 			up.Header[h] = append([]string(nil), v...)
 		}
-	}
-	tr := e.Transport
-	if tr == nil {
-		tr = DefaultTransport()
 	}
 	resp, err := tr.RoundTrip(up)
 	if err != nil {
@@ -315,6 +325,32 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.Logf("mcp: report %s: %v", rep.RequestID, err)
 		}
 	}(Report{V: 1, RequestID: rec.ID, Principal: p, BytesIn: n})
+}
+
+// wrapTransport dials the wrapped server's unix socket (one transport per server, kept).
+func (e *Endpoint) wrapTransport(name string) *http.Transport {
+	e.wrapMu.Lock()
+	defer e.wrapMu.Unlock()
+	if t, ok := e.wrapTr[name]; ok {
+		return t
+	}
+	dir := e.WrapRunDir
+	if dir == "" {
+		dir = DefaultWrapRunDir
+	}
+	sock := WrapSocket(dir, name)
+	t := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", sock)
+		},
+		MaxIdleConns: 8, IdleConnTimeout: 60 * time.Second, ResponseHeaderTimeout: 10 * time.Minute,
+	}
+	if e.wrapTr == nil {
+		e.wrapTr = map[string]*http.Transport{}
+	}
+	e.wrapTr[name] = t
+	return t
 }
 
 // fail answers a request that was allowed (or needed no decision) but could not be served.

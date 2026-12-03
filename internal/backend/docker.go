@@ -47,6 +47,15 @@ type Spec struct {
 	StateDir     string // daemon state dir; per-generation dirs live under it
 	Workdir      string // host worktree, mounted rw at the same absolute path (resume is keyed by cwd)
 	GitDir       string // gitdir from the daemon record (ResolveGitDir at first start), mounted ro; "" if none
+	// CommonDir is, for a linked worktree (GitDir = <repo>/.git/worktrees/<name>), the main repository's
+	// gitdir <repo>/.git, mounted ro at its own path INSTEAD of GitDir, which sits inside it (RunArgs says
+	// why it is not mounted twice): git reads HEAD from GitDir but refs, objects and
+	// config from here, so without it every git command in the fence fails ("not a git repository").
+	// "" for a plain repository or no git. Callers set it with CommonDirOf; Prepare refuses a value that
+	// is not exactly what the gitdir's own `commondir` file names. Read-only, so the fence cannot write
+	// refs, objects, hooks or config; the cost is that it can READ the whole repository's metadata
+	// (other worktrees' branches and HEADs, every object, and .git/config: see docs, "commondir").
+	CommonDir    string
 	WorktreeRoot string // the operator-set root every worktree must be inside
 	MemoryMB     int
 	Pids         int
@@ -71,6 +80,8 @@ type Spec struct {
 	// GitDir (the container still sees the original paths). ccsbx-root sets them to staging mounts of
 	// directories it opened and checked itself, so a path swapped after the check is never mounted.
 	MountWorkdir, MountGitDir string
+	// MountCommonDir is the same for CommonDir (ccsbx-root's staging of the pinned commondir).
+	MountCommonDir string
 	// Fwd is the generation's forwarder (fwd.go); nil: none. FwdIP is its address on the generation's
 	// network, set by Runner.Run once it serves: the fence reaches it as "fwd" through --add-host.
 	Fwd   *Fwd
@@ -129,7 +140,14 @@ func (s Spec) RunArgs() []string {
 		"--workdir", s.Workdir,
 		"--mount", bind(s.mountSrc(s.Workdir, s.MountWorkdir), s.Workdir, false),
 	)
-	if s.GitDir != "" {
+	// A linked worktree's gitdir is <commondir>/worktrees/<name>: the commondir mount carries it, and it
+	// is NOT mounted again on its own. A second mount's target would be resolved through the commondir,
+	// which is the owner's: a symlink swapped in at worktrees/<name> would land it elsewhere in the
+	// container (over /etc/claude-code, say). Otherwise the gitdir is mounted at its own path.
+	switch {
+	case s.CommonDir != "":
+		a = append(a, "--mount", bind(s.mountSrc(s.CommonDir, s.MountCommonDir), s.CommonDir, true))
+	case s.GitDir != "":
 		a = append(a, "--mount", bind(s.mountSrc(s.GitDir, s.MountGitDir), s.GitDir, true))
 	}
 	g := s.GenDir()
@@ -163,7 +181,8 @@ func (s Spec) RunArgs() []string {
 // them, with or without the read-only mount), and nothing is world-writable. Every directory is
 // created fresh with Mkdir (never followed through a symlink) before it is chowned.
 func (s Spec) Prepare() error {
-	if _, err := CheckWorkdir(s.Workdir, s.WorktreeRoot, s.StateDir); err != nil {
+	rw, err := CheckWorkdir(s.Workdir, s.WorktreeRoot, s.StateDir)
+	if err != nil {
 		return err
 	}
 	if s.GitDir != "" {
@@ -174,6 +193,9 @@ func (s Spec) Prepare() error {
 		if err := hostOwnedGitDir(s.GitDir, s.Uid); err != nil {
 			return err
 		}
+	}
+	if err := s.checkCommonDir(rw); err != nil {
+		return err
 	}
 	helper := !s.NotEvid
 	g := s.GenDir()
@@ -294,6 +316,80 @@ func (s Spec) Prepare() error {
 		return err
 	}
 	return os.Chmod(h, 0o777)
+}
+
+// checkCommonDir holds CommonDir to what the gitdir names (a caller cannot mount some other directory
+// read-only under that name, and a linked worktree cannot run without its commondir, where git in the
+// fence would fail) and keeps it apart from the workdir: the workdir is mounted rw, so a workdir inside
+// the commondir would make part of it writable, and a commondir inside the workdir is writable already.
+// rw is the workdir as CheckWorkdir resolved it (through symlinks: what docker really mounts rw).
+func (s Spec) checkCommonDir(rw string) error {
+	want, err := CommonDirOf(s.GitDir)
+	if err != nil {
+		return err
+	}
+	if s.CommonDir != want {
+		return fmt.Errorf("commondir %q is not the one the gitdir %s names (%q)", s.CommonDir, s.GitDir, want)
+	}
+	if want == "" {
+		return nil
+	}
+	if within(rw, want) || within(want, rw) || within(s.Workdir, want) || within(want, s.Workdir) {
+		return fmt.Errorf("workdir %s and the repository's commondir %s overlap: the fence would get write access to git metadata", s.Workdir, want)
+	}
+	return nil
+}
+
+// within: p is d or below it.
+func within(p, d string) bool {
+	return p == d || strings.HasPrefix(p, d+string(filepath.Separator))
+}
+
+// CommonDirOf returns the commondir to mount for a gitdir: "" when there is no gitdir or it is not a
+// linked worktree's (no `commondir` file). For a linked worktree the gitdir must have the shape
+// <repo>/.git/worktrees/<name> (CheckGitDirLexical) and its `commondir` file must resolve to exactly
+// <repo>/.git; anything else is refused rather than mounted. The file is read without following a
+// symlink, bounded (readSmall).
+func CommonDirOf(gd string) (string, error) {
+	if gd == "" {
+		return "", nil
+	}
+	b, err := readSmall(filepath.Join(gd, "commondir"), maxGitFile)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("commondir of %s: %w", gd, err)
+	}
+	want := filepath.Dir(filepath.Dir(gd))
+	if filepath.Base(filepath.Dir(gd)) != "worktrees" || filepath.Base(want) != ".git" {
+		return "", fmt.Errorf("gitdir %s has a commondir but is not <repo>/.git/worktrees/<name>", gd)
+	}
+	c, err := ResolveCommonDirFile(gd, string(b))
+	if err != nil {
+		return "", err
+	}
+	if c != want {
+		return "", fmt.Errorf("commondir of %s names %s, not %s", gd, c, want)
+	}
+	if !isGitDir(c) {
+		return "", fmt.Errorf("commondir of %s (%s) is not a git directory", gd, c)
+	}
+	return c, nil
+}
+
+// ResolveCommonDirFile turns the content of a gitdir's `commondir` file (git writes "../..") into a
+// clean absolute path, lexically: no symlink is followed, so a link in it makes the result differ from
+// the lexical <repo>/.git and the caller refuses.
+func ResolveCommonDirFile(gd, content string) (string, error) {
+	c := strings.TrimSpace(content)
+	if c == "" || strings.ContainsAny(c, "\x00\n\r") {
+		return "", fmt.Errorf("commondir of %s names no usable directory", gd)
+	}
+	if !filepath.IsAbs(c) {
+		c = filepath.Join(gd, c)
+	}
+	return filepath.Clean(c), nil
 }
 
 func (s Spec) mountSrc(orig, staged string) string {
@@ -469,24 +565,33 @@ func hostOwnedGitDir(gd string, uid int) error {
 		return fmt.Errorf("commondir of %s: %w", gd, err)
 	}
 	for _, d := range roots {
-		for _, p := range []string{d, filepath.Join(d, "HEAD"), filepath.Join(d, "config"), filepath.Join(d, "config.worktree"), filepath.Join(d, "commondir"), filepath.Join(d, "gitdir")} {
-			if err := o.checkOne(p); err != nil {
-				return err
-			}
+		if err := o.checkRoot(d); err != nil {
+			return err
 		}
-		for _, sub := range []string{"hooks", "info"} {
-			err := filepath.WalkDir(filepath.Join(d, sub), func(p string, _ fs.DirEntry, err error) error {
-				if err != nil {
-					if os.IsNotExist(err) && p == filepath.Join(d, sub) {
-						return nil
-					}
-					return err
-				}
-				return o.checkOne(p)
-			})
+	}
+	return nil
+}
+
+// checkRoot is the walk of one git directory: itself, HEAD, config, config.worktree, commondir,
+// gitdir, and everything under hooks/ and info/.
+func (o owner) checkRoot(d string) error {
+	for _, p := range []string{d, filepath.Join(d, "HEAD"), filepath.Join(d, "config"), filepath.Join(d, "config.worktree"), filepath.Join(d, "commondir"), filepath.Join(d, "gitdir")} {
+		if err := o.checkOne(p); err != nil {
+			return err
+		}
+	}
+	for _, sub := range []string{"hooks", "info"} {
+		err := filepath.WalkDir(filepath.Join(d, sub), func(p string, _ fs.DirEntry, err error) error {
 			if err != nil {
+				if os.IsNotExist(err) && p == filepath.Join(d, sub) {
+					return nil
+				}
 				return err
 			}
+			return o.checkOne(p)
+		})
+		if err != nil {
+			return err
 		}
 	}
 	return nil
@@ -552,9 +657,25 @@ func (o owner) checkMode(p string, perm fs.FileMode, uid, gid int) error {
 	return nil
 }
 
-// CheckGitDirOwned is the ownership and mode walk of a gitdir for a caller outside this package
-// (ccsbx-root runs it on the staged mount it is about to hand to docker).
-func CheckGitDirOwned(gd string, uid int) error { return hostOwnedGitDir(gd, uid) }
+// CheckStagedGitDirOwned is the ownership and mode walk for ccsbx-root, run on the staged mounts it is
+// about to hand to docker: the gitdir and, for a linked worktree, the commondir ("" for none). Each is
+// walked as it is; the staged gitdir's `commondir` file is NOT followed, because relative to the
+// staging mountpoint it names nothing (git writes "../.."): the commondir root pinned is the one walked.
+func CheckStagedGitDirOwned(gd, cd string, uid int) error {
+	o, err := ownerOf(uid)
+	if err != nil {
+		return err
+	}
+	for _, d := range []string{gd, cd} {
+		if d == "" {
+			continue
+		}
+		if err := o.checkRoot(d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func isGitDir(d string) bool {
 	st, err := os.Lstat(filepath.Join(d, "HEAD"))

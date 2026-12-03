@@ -6,6 +6,8 @@
 package rootcmd
 
 import (
+	"errors"
+	"io/fs"
 	"path/filepath"
 	"strings"
 
@@ -73,9 +75,9 @@ func (e *env) gitdirOf(uid int, wd string, wpin *pinned, home string) (string, *
 	if !filepath.IsAbs(target) {
 		target = filepath.Join(wd, target)
 	}
-	// (a linked worktree's gitdir also has a `commondir` file naming the main repository's directory; it is
-	// deliberately NOT followed or mounted: only this worktree's own gitdir is, read-only, so it cannot widen
-	// the fence. Do not "fix" that into a second mount.)
+	// (a linked worktree's gitdir also has a `commondir` file naming the main repository's directory: git
+	// cannot work without it, so it is mounted too, read-only; commonDirOf derives it from this gitdir's path,
+	// not from the file, and refuses a file that names anything else.)
 	derived, err := e.cfg.gitdir(filepath.Clean(target), uid, home)
 	if err != nil {
 		return "", nil, err
@@ -108,4 +110,49 @@ func (e *env) gitdirOf(uid int, wd string, wpin *pinned, home string) (string, *
 		return "", nil, refuse("gitdir %s belongs to another worktree (it names %q)", derived, bp)
 	}
 	return derived, gp, nil
+}
+
+// commonDirOf returns, for a linked worktree's pinned gitdir (<repo>/.git/worktrees/<name>), the
+// commondir to mount read-only and its pinned descriptor: <repo>/.git, derived from the gitdir's path.
+// The gitdir's own `commondir` file, read through the pinned descriptor, must name exactly that (git
+// writes "../.."); one that names anything else is refused, not followed. No `commondir` file: "" and
+// nil (a plain repository). Without the commondir, git in the fence finds no repository.
+func (e *env) commonDirOf(uid int, gd string, gp *pinned) (string, *pinned, error) {
+	if gp == nil {
+		return "", nil, nil
+	}
+	b, err := readChild(gp.f, "commondir")
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil, nil
+	}
+	if err != nil {
+		return "", nil, refuse("gitdir %s: %v", gd, err)
+	}
+	want := filepath.Dir(filepath.Dir(gd))
+	if filepath.Base(filepath.Dir(gd)) != "worktrees" || filepath.Base(want) != ".git" {
+		return "", nil, refuse("gitdir %s has a commondir but is not <repo>/.git/worktrees/<name>", gd)
+	}
+	c, err := backend.ResolveCommonDirFile(gd, string(b))
+	if err != nil {
+		return "", nil, refuse("%v", err)
+	}
+	if c != want {
+		return "", nil, refuse("the commondir of %s names %s, not %s", gd, c, want)
+	}
+	cp, err := pin(e.d.OpenDir, c, uid)
+	if err != nil {
+		return "", nil, err
+	}
+	if !hasRegularChild(cp.f, "HEAD") {
+		cp.close()
+		return "", nil, refuse("commondir %s is not a git directory (no HEAD)", c)
+	}
+	// The two pins are one tree: the gitdir pinned is worktrees/<name> of the commondir pinned (each
+	// component opened without following a link). Only the commondir is mounted, so this is what makes the
+	// gitdir that was checked the one the fence sees.
+	if !sameChildDir(cp.f, []string{"worktrees", filepath.Base(gd)}, gp.f) {
+		cp.close()
+		return "", nil, refuse("the gitdir %s is not worktrees/%s of the commondir %s that was opened", gd, filepath.Base(gd), c)
+	}
+	return c, cp, nil
 }

@@ -28,7 +28,8 @@ R-WT therefore builds the docker half and exports the rules both halves must fol
   `<state>/clones/<owner>/<repo>.git` (0700, owner-owned, outside every root), fetched not re-cloned. A cache under a root would be mountable by a
   start naming it as `workdir.path` (a root that is not `$HOME` does not refuse hidden names): the fence would get refs, objects, config and hooks that
   the daemon later fetches into and every other session checks out from (cross-session poisoning). Each session gets `git worktree add` at
-  `<worktree-root>/<label-slug>` on `refs/heads/<branch>` from the resolved base; only that worktree's own gitdir is ever mounted, read-only. If helper mode's
+  `<worktree-root>/<label-slug>` on `refs/heads/<branch>` from the resolved base; that worktree's own gitdir is mounted read-only, and so is its commondir
+  (git cannot work without it, #6q45), so the fence would READ every branch of a shared clone: one more reason it is not under a root. If helper mode's
   gitdir rule (`CheckGitDirLexical`: the gitdir under a root) ever forces the cache under a root, the name is RESERVED: CheckWorkdir and ccsbx-root refuse it
   at any depth under any root. The location is pinned now because moving it later means re-pointing every worktree's `.git` file.
 - **argv rules (contract C5):** every value is one argv element, after `--end-of-options`; `git check-ref-format --branch` on top of the charset; branch always `refs/heads/<branch>`;

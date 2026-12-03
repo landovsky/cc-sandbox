@@ -15,6 +15,7 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/landovsky/cc-sandbox/internal/profile"
@@ -60,7 +61,7 @@ func Load(path string) ([]Pin, error) {
 			return nil, fmt.Errorf("pin #%d: ref %q is not repo@sha256:<64 hex>", i+1, ref)
 		}
 		for k := range row {
-			if k != "ref" && k != "cc" && k != "promoted" && k != "evidence" {
+			if k != "ref" && k != "cc" && k != "promoted" && k != "evidence" && k != "accepted_red" {
 				return nil, fmt.Errorf("pin #%d: unknown key %q", i+1, k)
 			}
 		}
@@ -104,6 +105,9 @@ type Result struct {
 	Suite string            `json:"suite"`
 	Ref   string            `json:"ref"`
 	Hosts map[string]string `json:"hosts"`
+	// AcceptedRed lists the red-by-design rules (T:<id>) the promotion is made over. They are
+	// written into the pin, so the reviewed pins.toml diff names every red that was accepted.
+	AcceptedRed []string `json:"accepted_red,omitempty"`
 }
 
 // Promote appends ref to pins.toml if the full suite is green on every required host and was run
@@ -145,7 +149,16 @@ func Promote(path, ref, cc string, res Result, required []string) error {
 		return err
 	}
 	defer f.Close()
-	_, err = fmt.Fprintf(f, "\n[[pin]]\nref = %q\ncc = %q\npromoted = %q\n", ref, cc, strings.Join(required, ","))
+	if _, err = fmt.Fprintf(f, "\n[[pin]]\nref = %q\ncc = %q\npromoted = %q\n", ref, cc, strings.Join(required, ",")); err != nil {
+		return err
+	}
+	if len(res.AcceptedRed) > 0 {
+		q := make([]string, len(res.AcceptedRed))
+		for i, id := range res.AcceptedRed {
+			q[i] = strconv.Quote(id)
+		}
+		_, err = fmt.Fprintf(f, "accepted_red = [%s]\n", strings.Join(q, ", "))
+	}
 	return err
 }
 

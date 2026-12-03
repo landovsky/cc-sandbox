@@ -140,3 +140,19 @@ func TestPromote(t *testing.T) {
 		}
 	})
 }
+
+// A pin promoted over an accepted red keeps the list in pins.toml, and pins.toml still loads.
+func TestAnAcceptedRedIsWrittenIntoThePin(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "pins.toml")
+	res := Result{Suite: "full", Ref: dcand, Hosts: map[string]string{"hp-ubuntu": "green"}, AcceptedRed: []string{"T:outbox-host-write-refused"}}
+	if err := Promote(p, dcand, "2.1.0", res, []string{"hp-ubuntu"}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(p)
+	if !strings.Contains(string(b), `accepted_red = ["T:outbox-host-write-refused"]`) {
+		t.Fatalf("%s", b)
+	}
+	if ps, err := Load(p); err != nil || len(ps) != 1 {
+		t.Fatalf("%v %v", ps, err)
+	}
+}

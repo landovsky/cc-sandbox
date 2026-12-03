@@ -297,7 +297,7 @@ What this does: it promotes the new fence digest from *candidate* (which runs on
 ```
 python3 -c 'import json,sys; [print(f, json.load(open(f))["counts"]) for f in sys.argv[1:]]' /tmp/st-docker.json /tmp/st-unit.json
 ```
-Expect `fail` and `skipped` to be 0 or missing in both, and `"green": true` (`python3 -c 'import json,sys; [print(f, json.load(open(f))["green"], json.load(open(f)).get("skips")) for f in sys.argv[1:]]' /tmp/st-docker.json /tmp/st-unit.json`). A skip exits 0 but tested nothing; `skips` names each one and why. Any `fail` > 0 or any skip: **stop, do not pin**, and send the red twins' names to the manager (`python3 -c 'import json; [print(r["id"], r["twin"]) for r in json.load(open("/tmp/st-docker.json"))["results"] if r["status"]!="pass" and r["status"]!="pending"]'`; the status words are those of `internal/rules`).
+Expect `skipped` to be 0 or missing in both. Expect `fail` to be 0 in the unit report, and exactly **1** in the docker report: `T:outbox-host-write-refused (block)`. That rule is red in direct mode by design (`red_in = "direct"` in `tests/rules.toml`: you can write the outbox until the privilege split). So the docker report has `"green": false` and the unit report `"green": true` (`python3 -c 'import json,sys; [print(f, json.load(open(f))["green"], json.load(open(f)).get("skips")) for f in sys.argv[1:]]' /tmp/st-docker.json /tmp/st-unit.json`). A skip exits 0 but tested nothing; `skips` names each one and why. Any other `fail`, or any skip: **stop, do not pin**, and send the red twins' names to the manager (`python3 -c 'import json; [print(r["id"], r["twin"]) for r in json.load(open("/tmp/st-docker.json"))["results"] if r["status"]!="pass" and r["status"]!="pending"]'`; the status words are those of `internal/rules`).
 
 **5g-2. The Claude Code version inside the image:**
 ```
@@ -308,18 +308,18 @@ Expect a version like `2.1.329`. If the output is something else, stop and send 
 **5g-3. Build `result.json` and promote:**
 ```
 dist/ccsbx pin-check --image "$FENCE" --profile e2e-default --root helper   # must print candidate: the ref is one of OUR repos (promote does not check that)
-printf '{"suite":"full","ref":"%s","hosts":{"hp-ubuntu":"green"}}\n' "$FENCE" > /tmp/pin-result.json
+printf '{"suite":"full","ref":"%s","hosts":{"hp-ubuntu":"green"},"accepted_red":["T:outbox-host-write-refused"]}\n' "$FENCE" > /tmp/pin-result.json
 dist/ccsbx pin-check --image "$FENCE" --profile dev-default --root helper; echo "exit=$?"
-dist/ccsbx pin-promote --ref "$FENCE" --cc "$CC" --result /tmp/pin-result.json --selftest /tmp/st-docker.json,/tmp/st-unit.json --hosts hp-ubuntu
+dist/ccsbx pin-promote --ref "$FENCE" --cc "$CC" --result /tmp/pin-result.json --selftest /tmp/st-docker.json,/tmp/st-unit.json --accept-red T:outbox-host-write-refused --hosts hp-ubuntu
 dist/ccsbx pin-check --image "$FENCE" --profile dev-default --root helper; echo "exit=$?"
 git diff pins.toml
 ```
-Expect: the e2e `pin-check` prints `candidate` (anything else: wrong ref, stop). The first dev-default `pin-check` prints `ccsbx pin-check: refused: ... a candidate digest (not in pins.toml): only e2e-* profiles may run it` and `exit=2`. `pin-promote` prints `note: ... green but not evidence (root=direct)` twice (to stderr: this pin is attested, see 5g's first paragraph) and then `pinned <ref> in pins.toml`. It refuses (`is not green`) a report with a failed or skipped twin, and one from a ccsbx older than #455y (`no green field`). The second `pin-check` prints `production` and `exit=0`. The diff is a blank line and one new block `[[pin]] ref = ... cc = ... promoted = "hp-ubuntu"`. If `pin-promote` says `already pinned`, `not green on` or `is not green`, read the message and stop.
+Expect: the e2e `pin-check` prints `candidate` (anything else: wrong ref, stop). The first dev-default `pin-check` prints `ccsbx pin-check: refused: ... a candidate digest (not in pins.toml): only e2e-* profiles may run it` and `exit=2`. `pin-promote` prints, to stderr, `note: ... red by design and accepted (--accept-red): T:outbox-host-write-refused (block)` once and `note: ... green but not evidence (root=direct)` twice (this pin is attested, see 5g's first paragraph). Then it prints `pinned <ref> in pins.toml` and `accepted red (name it in the commit message): T:outbox-host-write-refused (red in direct: ...)`. `--accept-red` takes only a rule that `tests/rules.toml` marks `red_in` for the report's mode, and only when `result.json` names the same ids under `accepted_red`. Any other red, or any skip, is refused (`is not green`), and so is a report from a ccsbx older than #455y (`no green field`). The second `pin-check` prints `production` and `exit=0`. The diff is a blank line and one new block `[[pin]] ref = ... cc = ... promoted = "hp-ubuntu"` plus `accepted_red = ["T:outbox-host-write-refused"]`. If `pin-promote` says `already pinned`, `not green on` or `is not green`, read the message and stop.
 
 **5g-4. Commit `pins.toml`.** It is a reviewed file. You are the reviewer here, and the counts go in the message:
 ```
 git add pins.toml
-git commit -m "pins: promote $FENCE on hp-ubuntu only (❓ 55b2): rule table direct-mode docker+unit fail=0 (pending: <N docker>, <N unit>), root path 4d+5f passed; future-two not yet (H2 full gate open)"
+git commit -m "pins: promote $FENCE on hp-ubuntu only (❓ 55b2): rule table direct-mode docker+unit fail=0 except the accepted red T:outbox-host-write-refused (red in direct by design, needs gate M's split), skipped=0 (pending: <N docker>, <N unit>), root path 4d+5f passed; future-two not yet (H2 full gate open)"
 ```
 
 **5g-5. Re-install, so that root reads the new pins.** `/etc/ccsbx/pins.toml` is root's copy, and it is never read from the repo. `ccsbx-root` and hostd re-read it on every start. The command is the same as in 5e, so you add the two door lines again. The hostd restart isn't needed for the pin, but it does no harm.

@@ -265,3 +265,95 @@ func TestGoTwinWrappersReportSkippedTests(t *testing.T) {
 		})
 	}
 }
+
+// --accept-red (#455y, manager's decision a): a pin may be promoted over a red twin only when
+// rules.toml marks that rule red by design for the report's mode, and the attestation names it.
+// Anything wider would let an ordinary red slip into production under a flag.
+func TestPinPromoteAcceptsOnlyARedTheTableMarksRedByDesign(t *testing.T) {
+	ref := "ghcr.io/landovsky/ccsbx-fence@sha256:" + strings.Repeat("b", 64)
+	d := t.TempDir()
+	os.MkdirAll(filepath.Join(d, "tests"), 0o755)
+	rulesPath := filepath.Join(d, "tests", "rules.toml")
+	row := func(id, extra string) string {
+		return "[[rule]]\nid = \"" + id + "\"\ntitle = \"t\"\nsuite = \"outbox\"\nallow = \"true\"\nblock = \"exit 1\"\ninvariants = [10]\nbackends = [\"docker\"]\nwhere = \"hp\"\n" + extra
+	}
+	os.WriteFile(rulesPath, []byte(row("by-design", "red_in = \"direct\"\nred_why = \"the split needs gate M\"\n")+row("plain", "")), 0o644)
+	pinsPath := filepath.Join(d, "pins.toml")
+	resultPath := filepath.Join(d, "result.json")
+	result := func(accepted string) {
+		os.WriteFile(resultPath, []byte(`{"suite":"full","ref":"`+ref+`","hosts":{"hp-ubuntu":"green"}`+accepted+`}`), 0o644)
+	}
+	report := func(name, root string, fail ...string) string {
+		var rs []map[string]string
+		for _, id := range []string{"by-design", "plain"} {
+			st := "pass"
+			for _, f := range fail {
+				if f == id {
+					st = "fail"
+				}
+			}
+			rs = append(rs, map[string]string{"id": id, "twin": "allow", "status": "pass"}, map[string]string{"id": id, "twin": "block", "status": st})
+		}
+		b, _ := json.Marshal(map[string]any{"green": len(fail) == 0, "evidence": false, "root": root, "results": rs})
+		p := filepath.Join(d, name)
+		os.WriteFile(p, b, 0o644)
+		return p
+	}
+	promote := func(st, accept string) (int, string, string) {
+		os.WriteFile(pinsPath, []byte("# pins\n"), 0o644)
+		var out, errb bytes.Buffer
+		args := []string{"pin-promote", "--ref", ref, "--cc", "2.1.0", "--result", resultPath, "--hosts", "hp-ubuntu", "--pins", pinsPath, "--rules", rulesPath, "--selftest", st}
+		if accept != "" {
+			args = append(args, "--accept-red", accept)
+		}
+		code := app().Main(args, &out, &errb)
+		return code, out.String(), errb.String()
+	}
+	pinned := func() string { b, _ := os.ReadFile(pinsPath); return string(b) }
+	withRed := `,"accepted_red":["T:by-design"]`
+
+	t.Run("a red-by-design twin still refuses the promote unless it is named", func(t *testing.T) {
+		result("")
+		if code, _, errs := promote(report("r1.json", "direct", "by-design"), ""); code != 2 || !strings.Contains(errs, "T:by-design (block) fail") {
+			t.Fatalf("exit %d %s", code, errs)
+		}
+	})
+	t.Run("an ordinary red cannot be accepted: the table does not mark it red by design", func(t *testing.T) {
+		result(`,"accepted_red":["T:plain"]`)
+		code, _, errs := promote(report("r2.json", "direct", "plain"), "T:plain")
+		if code != 2 || !strings.Contains(errs, "does not mark it red by design") || strings.Contains(pinned(), ref) {
+			t.Fatalf("exit %d %s", code, errs)
+		}
+	})
+	t.Run("accepting one red does not let another red through", func(t *testing.T) {
+		result(withRed)
+		if code, _, errs := promote(report("r3.json", "direct", "by-design", "plain"), "T:by-design"); code != 2 || !strings.Contains(errs, "T:plain (block) fail") {
+			t.Fatalf("exit %d %s", code, errs)
+		}
+	})
+	t.Run("a rule red by design in direct mode is not accepted from a helper-mode report", func(t *testing.T) {
+		result(withRed)
+		if code, _, errs := promote(report("r4.json", "helper", "by-design"), "T:by-design"); code != 2 {
+			t.Fatalf("exit %d %s", code, errs)
+		}
+	})
+	t.Run("the attestation (result.json) must name the accepted red too", func(t *testing.T) {
+		result("")
+		if code, _, errs := promote(report("r5.json", "direct", "by-design"), "T:by-design"); code != 2 || !strings.Contains(errs, "accepted_red") {
+			t.Fatalf("exit %d %s", code, errs)
+		}
+	})
+	t.Run("a stale accept (the rule is no longer red) is refused, so the list cannot rot", func(t *testing.T) {
+		result(withRed)
+		if code, _, errs := promote(report("r6.json", "direct"), "T:by-design"); code != 2 || !strings.Contains(errs, "not red in any") {
+			t.Fatalf("exit %d %s", code, errs)
+		}
+	})
+	t.Run("a named, marked, attested red is promoted over and written into the pin and the output", func(t *testing.T) {
+		result(withRed)
+		code, out, errs := promote(report("r7.json", "direct", "by-design"), "T:by-design")
+		if code != 0 || !strings.Contains(pinned(), `accepted_red = ["T:by-design"]`) || !strings.Contains(out, "accepted red (name it in the commit message): T:by-design") || !strings.Contains(errs, "red by design and accepted") {
+			t.Fatalf("exit %d out %s err %s pins %s", code, out, errs, pinned())
+		}
+	})
+}

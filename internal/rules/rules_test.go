@@ -196,6 +196,7 @@ func TestEvidenceNeedsEveryImageTwinThroughTheHelper(t *testing.T) {
 		{"an image twin that reported no path cannot be counted", "helper", []Result{img(Pass, "")}, false},
 		{"a skipped image twin tested nothing, so the run proves nothing about it", "helper", []Result{img(Skipped, "")}, false},
 		{"a pending image twin is a declared gap, reported apart", "helper", []Result{img(Pend, ""), img(Pass, "helper")}, true},
+		{"a run with no image twin (unit) went through nothing, so helper mode proves nothing", "helper", []Result{unit}, false},
 		{"a run in which nothing ran is no evidence of anything", "helper", nil, false},
 	}
 	for _, c := range cases {

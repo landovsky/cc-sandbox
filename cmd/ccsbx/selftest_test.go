@@ -226,6 +226,10 @@ func TestPinPromoteRefusesARunWithSkips(t *testing.T) {
 	if code, _ := promote(report("lie.json", lie)); code != 2 {
 		t.Fatalf("a report's own green field was trusted over its results: exit %d", code)
 	}
+	allPending := runSelftestReport(t, table(t, [4]string{"a", "pending", "pending", ""}))
+	if code, errs := promote(report("pending.json", allPending)); code != 2 || !strings.Contains(errs, "tested nothing") {
+		t.Fatalf("a report where every twin is pending was promoted: exit %d %s", code, errs)
+	}
 	if b, _ := os.ReadFile(pins); strings.Contains(string(b), ref) {
 		t.Fatal("pins.toml changed by a refused promote")
 	}

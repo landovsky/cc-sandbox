@@ -80,6 +80,7 @@ def run_leg(cmd, timeout):
     skipped = [f"T:{r['id']} ({r['twin']}) {r.get('skip', '')}".strip() for r in results if r.get("status") == "skipped"]
     return {"status": "red" if red else ("skips" if skipped else "ok"), "ms": ms, "red": red,
             "skipped": skipped, "evidence": bool(rep.get("evidence")),
+            "image": any(r.get("image") for r in results),
             "pass": sum(r.get("status") == "pass" for r in results),
             "fail": len(red), "skip": len(skipped),
             "pend": sum(r.get("status") == "pending" for r in results),
@@ -174,9 +175,10 @@ def main(argv=None):
            "machine": os.uname().nodename, "root": args.root, "legs": {}, "evidence": True}
     for k, v in legs.items():
         run["legs"][k] = run_leg(v, args.timeout)
-        if run["legs"][k]["status"] in ("ok", "red", "skips") and not run["legs"][k].get("evidence"):
+        # only a leg with image twins can be root-path evidence; a unit leg says nothing either way
+        if run["legs"][k].get("image") and not run["legs"][k].get("evidence"):
             run["evidence"] = False
-    if all(r["status"] == "skip" for r in run["legs"].values()):
+    if not any(r.get("image") for r in run["legs"].values()):
         run["evidence"] = False
     out.mkdir(parents=True, exist_ok=True)
     (out / f"{run['date']}-{args.set}.json").write_text(json.dumps(run, indent=1))

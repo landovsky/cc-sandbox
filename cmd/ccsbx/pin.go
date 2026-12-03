@@ -134,8 +134,8 @@ func selftestGreen(path string) (note string, err error) {
 	if rep.Green == nil {
 		return "", fmt.Errorf("selftest report %s has no green field: it is from a ccsbx that counted skips as passes; re-run selftest", path)
 	}
-	if len(rep.Results) == 0 {
-		return "", fmt.Errorf("selftest report %s ran no twin", path)
+	if rules.Counts(rep.Results)[rules.Pass] == 0 {
+		return "", fmt.Errorf("selftest report %s has no passing twin: it tested nothing", path)
 	}
 	if !rules.Green(rep.Problems, rep.Results) || !*rep.Green {
 		var bad []string

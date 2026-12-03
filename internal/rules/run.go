@@ -195,8 +195,9 @@ func Counts(rs []Result) map[string]int {
 }
 
 // Evidence says whether a run is root-path evidence (invariant 14) and, when it is not, why. It is
-// evidence only in helper mode and only when every image twin that was built (not pending) ran and
-// reported the helper path: a skipped image twin, or one that drove docker some other way, is not.
+// evidence only in helper mode, only when at least one image twin ran, and only when every image
+// twin that was built (not pending) ran and reported the helper path: a skipped image twin, one that
+// drove docker some other way, or a run with no image twin at all (unit) is not.
 func Evidence(root string, rs []Result) (bool, []string) {
 	if root != "helper" {
 		return false, []string{"root=" + root + ": direct mode, invariant 14 waived"}
@@ -205,10 +206,12 @@ func Evidence(root string, rs []Result) (bool, []string) {
 		return false, []string{"no twin ran"}
 	}
 	var why []string
+	ran := 0
 	for _, r := range rs {
 		if !r.Image || r.Status == Pend {
 			continue
 		}
+		ran++
 		who := "T:" + r.ID + " (" + r.Twin + ")"
 		switch {
 		case r.Status == Skipped:
@@ -220,6 +223,9 @@ func Evidence(root string, rs []Result) (bool, []string) {
 			}
 			why = append(why, who+" did not run through the helper (path: "+p+")")
 		}
+	}
+	if ran == 0 {
+		why = append(why, "no image twin ran: nothing in this run went through the helper")
 	}
 	return len(why) == 0, why
 }

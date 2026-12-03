@@ -89,6 +89,7 @@ and immutable records. Superseded notes and raw evidence stay in the repo but ar
 | Doc | Description |
 |---|---|
 | [`docs/gate-m.md`](docs/gate-m.md) | Gate M (#4x65) in one sitting on hp: copy-paste steps, the output to expect and what to do when it differs. |
+| [`docs/install-sitting.md`](docs/install-sitting.md) | One ordered checklist for one morning sitting on hp (~2.5 h): Gate M, the re-install with new digests, both doors with the second setup-token, the nightly registration, the dotfiles deploy, C25. |
 
 ### hitl — what waits on Tomas right now (decisions and actions), dropped when answered
 

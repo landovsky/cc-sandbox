@@ -70,13 +70,18 @@ agent ─► ccsbx mcp serve ─decide─► ccsbx-policy (--entities db-ops=Db:
 4. It sends `BEGIN READ ONLY; SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = N; SET LOCAL lock_timeout = 1000`.
 5. **The role check**, the transaction's first query: it reads the role from `pg_roles` and the
    privilege functions. The call is refused with `role_not_read_only` if the role is superuser,
-   createrole, createdb, replication or bypassrls; is a member of any role not in
-   `allow_member_of`; may INSERT/UPDATE/DELETE/TRUNCATE/TRIGGER/REFERENCES any table; may CREATE in a
-   schema or the database; owns anything; or if `transaction_read_only` is not `on`. This query also
+   createrole, createdb, replication or bypassrls; is a member, directly or through other roles, of any
+   role not in `allow_member_of`; may INSERT/UPDATE/DELETE/TRUNCATE/TRIGGER/REFERENCES any table, or
+   INSERT/UPDATE/REFERENCES any column, or UPDATE any sequence; may CREATE in a schema or the database;
+   owns anything; or if `transaction_read_only` is not `on`. It is also refused if the server has
+   `max_prepared_transactions > 0`, because a `PREPARE TRANSACTION` would outlive the call and hold its
+   locks. This query also
    takes the snapshot, after which Postgres refuses `SET TRANSACTION READ WRITE`.
 6. It runs the caller's SQL as **one** extended-protocol statement (Parse/Bind/Execute), so Postgres
    refuses `COMMIT; DELETE …` as two commands. Values come back in Postgres's text format.
-7. It reads rows until `max_rows` or `max_bytes` would be passed. Then it stops, drops the connection
+7. It reads rows until `max_rows` or `max_bytes` would be passed. A row is measured before it is
+   copied. pgconn's own limit on one wire message is set to the byte cap plus 64 KiB (at least 1 MiB),
+   so a single huge row is refused before it is buffered. Then it stops, drops the connection
    (which rolls back) and returns what it has, with `truncated: "rows"|"bytes"`.
 8. It sends `ROLLBACK` and closes the connection. Nothing is ever committed.
 
@@ -224,13 +229,16 @@ then for each task `ccsbx-policy bind --sid S --gen N --template db-readonly --r
 **Example: every database but prod.** The `forbid` names the entity, so it holds whatever any permit says:
 
 ```cedar
-permit (principal, action in [Action::"mcp__db-ops__query_readonly", Action::"mcp__db-ops__can"], resource);
+permit (principal, action in [Action::"mcp__db-ops__query_readonly", Action::"mcp__db-ops__can"], resource is Db);
 forbid (principal, action, resource == Db::"prod");
 ```
 
-A call whose entity the policy can't see (`{"NAME":"prod"}`, or no `name`) has the resource
-`Tool::"db-ops/query_readonly"`, so it gets past the forbid. db-ops then refuses it as an unknown or
-missing argument, and the chain test checks that.
+**Write permits as `resource is Db` (or `== Db::"…"`), never as a bare `resource`.** A call whose
+entity the policy can't see has the resource `Tool::"db-ops/query_readonly"`, so it would get past a
+forbid on `Db::"prod"`. That happens when the call has `{"NAME":"prod"}` or no `name`, or when the
+policy server runs without `--entities db-ops=Db:name`. With `is Db`, no permit matches such a call
+and the policy denies it. db-ops would refuse it anyway (unknown or missing argument), but the policy
+shouldn't rely on that. The chain test checks both.
 
 ## 9. Irreversible, known limitations
 
@@ -252,7 +260,14 @@ Everything else (config format, key format, caps, the module split) changes with
 - The TEMPORARY privilege (PUBLIC by default) is not revoked. The read-only transaction blocks
   `CREATE TEMP` anyway.
 - A query that hits a cap has still made the server do the work up to `statement_timeout`.
-- Only Postgres. SQLite apps are out of scope.
+- Only Postgres. SQLite apps are out of scope. Only Postgres 16 is tested. On 14 and older, PUBLIC
+  holds CREATE on schema `public`, so the role check refuses every query (`create_in_schema:public`)
+  until someone runs `REVOKE CREATE ON SCHEMA public FROM PUBLIC`. That also affects the apps. It
+  fails closed.
+- The log's `sql_sha256` is 48 bits of an unsalted hash. Anyone who reads the journal can confirm a
+  guessed short query (for example, one with a single email literal). The journal is root/adm.
+- `os.Unsetenv` doesn't remove the password from `/proc/<pid>/environ`. Only the same uid and root
+  can read that.
 - Until Gate M, `tomas` can read `/etc/ccsbx/mcp/db-ops.key` with sudo, as with every key on hp.
 - db-ops has no JSON parser of its own. Duplicate keys and case variants are refused twice: by the
   endpoint (E2) and by mcpserve's strict parser (`internal/jsonstrict`). The unit tests check the

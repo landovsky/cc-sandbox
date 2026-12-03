@@ -39,6 +39,7 @@ type RoleFacts struct {
 	CreateSchemas  []string `json:"create_schemas"`  // schemas it may CREATE in
 	CreateOnDB     bool     `json:"create_on_database"`
 	OwnsObjects    int      `json:"owns_objects"`
+	PreparedXacts  int      `json:"max_prepared_transactions"` // must be 0: a PREPARE TRANSACTION would outlive the call
 	TxReadOnly     string   `json:"transaction_read_only"` // current_setting('transaction_read_only'): must be "on"
 	Readable       []string `json:"readable,omitempty"`    // schema.table it may SELECT (can only), capped
 	ReadableMore   bool     `json:"readable_more,omitempty"`
@@ -68,6 +69,7 @@ func (f *RoleFacts) Problems(allowMemberOf []string) []string {
 	}
 	add(f.CreateOnDB, "create_on_database")
 	add(f.OwnsObjects > 0, fmt.Sprintf("owns_objects:%d", f.OwnsObjects))
+	add(f.PreparedXacts > 0, fmt.Sprintf("max_prepared_transactions:%d", f.PreparedXacts))
 	add(f.TxReadOnly != "on", "transaction_not_read_only")
 	return p
 }
@@ -123,8 +125,17 @@ func (c *collector) add(vals [][]byte) bool {
 		c.out.Truncated = "rows"
 		return false
 	}
-	row := make([]*string, len(vals))
 	size := 0
+	for _, v := range vals {
+		size += len(v) + 4 // a cell's JSON overhead, so a million NULLs still count
+	}
+	// measured before anything is copied, so a wide row is never held twice
+	if c.out.Bytes+size > c.caps.MaxBytes {
+		c.out.Truncated = "bytes"
+		return false
+	}
+	row := make([]*string, len(vals))
+	size = 0
 	for i, v := range vals {
 		if v != nil {
 			x := string(v)

@@ -58,9 +58,12 @@ EOF
 "$dbops" role-sql --role ccsbx_ro_app --dbname appdb --owner app | psql_as -U postgres -d appdb || { echo "not ok - role-sql applies"; exit 1; }
 # a wrong role: same SQL, then a write grant; db-ops must refuse to run anything on it
 "$dbops" role-sql --role ccsbx_ro_bad --dbname appdb | psql_as -U postgres -d appdb || { echo "not ok - bad role"; exit 1; }
+"$dbops" role-sql --role ccsbx_ro_col --dbname appdb | psql_as -U postgres -d appdb || { echo "not ok - column-writer role"; exit 1; }
 psql_as -U postgres -d appdb <<'EOF' || { echo "not ok - passwords"; exit 1; }
 ALTER ROLE ccsbx_ro_app PASSWORD 'ro-app-pw';
 ALTER ROLE ccsbx_ro_bad PASSWORD 'ro-bad-pw';
+ALTER ROLE ccsbx_ro_col PASSWORD 'ro-col-pw';
+GRANT UPDATE (email) ON users TO ccsbx_ro_col;
 GRANT INSERT ON users TO ccsbx_ro_bad;
 REVOKE SELECT ON secrets FROM ccsbx_ro_app;
 EOF

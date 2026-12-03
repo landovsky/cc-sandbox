@@ -331,8 +331,11 @@ func readSecret(in io.Reader, errw io.Writer, prompt string) (string, error) {
 				return "", err
 			}
 			defer tty.Close()
-			stty := func(arg string) { c := exec.Command("stty", arg); c.Stdin = tty; c.Run() }
-			stty("-echo")
+			stty := func(arg string) error { c := exec.Command("stty", arg); c.Stdin = tty; return c.Run() }
+			if err := stty("-echo"); err != nil {
+				// never read a password that would be shown as it is typed (review NIT)
+				return "", fmt.Errorf("cannot turn terminal echo off (%v); pipe the password in instead", err)
+			}
 			defer stty("echo")
 			fmt.Fprint(errw, prompt)
 			line, err := bufio.NewReader(tty).ReadString('\n')

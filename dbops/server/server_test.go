@@ -226,6 +226,7 @@ func TestRoleCheckGatesEveryQuery(t *testing.T) {
 		"owns tables (app's role)": func(f *RoleFacts) { f.OwnsObjects = 3 },
 		"transaction not read-only (a proxy rewrote BEGIN)": func(f *RoleFacts) { f.TxReadOnly = "off" },
 		"bypassrls":  func(f *RoleFacts) { f.BypassRLS = true },
+		"prepared transactions enabled (one would outlive the call)": func(f *RoleFacts) { f.PreparedXacts = 10 },
 		"createrole": func(f *RoleFacts) { f.CreateRole = true },
 	}
 	for what, mut := range cases {

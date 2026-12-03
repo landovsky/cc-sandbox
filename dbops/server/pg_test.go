@@ -28,12 +28,13 @@ func pgServer(t *testing.T, caps Caps) *Server {
 	cfg := `{"defaults":{"max_rows":` + itoa(caps.MaxRows) + `,"max_bytes":` + itoa(caps.MaxBytes) + `,"statement_timeout_ms":` + itoa(caps.StmtTimeoutMS) + `},
 	 "dbs":{"app":{"host":"127.0.0.1","port":` + port + `,"dbname":"appdb","user":"ccsbx_ro_app","sslmode":"disable"},
 	        "bad":{"host":"127.0.0.1","port":` + port + `,"dbname":"appdb","user":"ccsbx_ro_bad","sslmode":"disable"},
+	        "col":{"host":"127.0.0.1","port":` + port + `,"dbname":"appdb","user":"ccsbx_ro_col","sslmode":"disable"},
 	        "owner":{"host":"127.0.0.1","port":` + port + `,"dbname":"appdb","user":"app","sslmode":"disable"}}}`
 	c, err := ParseConfig([]byte(cfg))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Server{Cfg: c, Passwords: map[string]string{"app": "ro-app-pw", "bad": "ro-bad-pw", "owner": "apppw"}, Backend: PG{}}
+	return &Server{Cfg: c, Passwords: map[string]string{"app": "ro-app-pw", "bad": "ro-bad-pw", "col": "ro-col-pw", "owner": "apppw"}, Backend: PG{}}
 }
 
 func itoa(n int) string { b, _ := json.Marshal(n); return string(b) }
@@ -128,6 +129,14 @@ func TestPGReadOnlyBlock(t *testing.T) {
 	// byte cap
 	if r := callTool(t, s, "query_readonly", map[string]string{"name": "app", "sql": "SELECT repeat('x', 1000) FROM users"}); r.isErr || r.res.Bytes > 4096 || r.res.Truncated != "bytes" {
 		t.Errorf("wide rows under a 4 KiB cap: want truncated=bytes: %+v", r.res)
+	}
+	// one row far wider than the cap: refused by pgconn before it is buffered (review S1)
+	if r := callTool(t, s, "query_readonly", map[string]string{"name": "app", "sql": "SELECT repeat('x', 3000000)"}); r.isErr || r.res.RowCount != 0 || r.res.Truncated != "bytes" {
+		t.Errorf("a 3 MB row under a 4 KiB cap: want 0 rows, truncated=bytes: %+v", r)
+	}
+	// a column-level write grant is a write right too (review S3)
+	if r := callTool(t, s, "query_readonly", map[string]string{"name": "col", "sql": "SELECT 1"}); r.err == nil || r.err.Code != "role_not_read_only" {
+		t.Errorf("a role with UPDATE (email) must be refused: %+v", r)
 	}
 	// a role that may write is refused before the statement runs, even a SELECT
 	r = callTool(t, s, "query_readonly", map[string]string{"name": "bad", "sql": "INSERT INTO users (email) VALUES ('via-bad') RETURNING id"})

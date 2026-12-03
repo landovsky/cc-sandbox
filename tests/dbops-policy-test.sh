@@ -112,10 +112,10 @@ check "example: app is allowed" 'connect_failed' "$r"
 r="$(call query_readonly '{"name":"prod","sql":"SELECT 1"}')"
 check "example: the forbid on Db::\"prod\" denies prod" "denied by policy" "$r"
 r="$(call query_readonly '{"NAME":"prod","sql":"SELECT 1"}')"
-case "$r" in *'"isError":true'*) ok "example: {\"NAME\":\"prod\"} slips past the forbid (no entity) but db-ops refuses it: exact keys only";;
+case "$r" in *"denied by policy"*) ok "example: {\"NAME\":\"prod\"} has no entity to the policy, so no permit (resource is Db) matches: denied";;
   *) bad "a case-variant entity key must be refused by db-ops" "$r";; esac
 r="$(call query_readonly '{"sql":"SELECT 1"}')"
-check "example: no entity at all is refused by db-ops" 'is required' "$r"
+check "example: no entity at all is denied by the policy (resource is Db)" "denied by policy" "$r"
 
 # logs: no SQL text, no value
 grep -q '"tool":"query_readonly"' "$tmp/wrap.log" && ! grep -q 'SELECT' "$tmp/wrap.log" && ok "db-ops logged its calls (via the wrapper's stderr) without the SQL" || bad "db-ops log" "$(tail -3 "$tmp/wrap.log")"

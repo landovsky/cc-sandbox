@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 )
 
 // PG is the real backend.
@@ -54,6 +55,9 @@ func connConfig(c Conn) (*pgconn.Config, error) {
 	}
 	cfg.OnNotice = nil
 	cfg.OnNotification = nil
+	// One wire message (one row) may be at most the byte cap plus room: otherwise pgconn would buffer
+	// a ~1 GiB row before the cap is checked, in the one child that serves every session (review S1).
+	cfg.MaxProtocolMessageBodyLen = max(c.Caps.MaxBytes, 1<<20) + 64<<10
 	return cfg, nil
 }
 
@@ -91,16 +95,21 @@ func closeConn(conn *pgconn.PgConn) {
 // snapshot after which SET TRANSACTION READ WRITE is refused by the server.
 const factsSQL = `SELECT current_user::text, current_database()::text, current_setting('server_version'),
   r.rolsuper, r.rolcreaterole, r.rolcreatedb, r.rolreplication, r.rolbypassrls,
-  coalesce((SELECT string_agg(g.rolname::text, E'\n' ORDER BY g.rolname) FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid WHERE m.member = r.oid), ''),
+  coalesce((WITH RECURSIVE m(oid) AS (SELECT roleid FROM pg_auth_members WHERE member = r.oid
+       UNION SELECT a.roleid FROM pg_auth_members a JOIN m ON a.member = m.oid)
+     SELECT string_agg(g.rolname::text, E'\n' ORDER BY g.rolname) FROM m JOIN pg_roles g ON g.oid = m.oid), ''),
   (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-     WHERE c.relkind IN ('r','p','v','m','f') AND n.nspname NOT IN ('pg_catalog','information_schema')
+     WHERE n.nspname NOT IN ('pg_catalog','information_schema')
        AND n.nspname NOT LIKE 'pg\_toast%' AND n.nspname NOT LIKE 'pg\_temp\_%'
-       AND has_table_privilege(c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER, REFERENCES')),
+       AND ((c.relkind IN ('r','p','v','m','f') AND (has_table_privilege(c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER, REFERENCES')
+              OR has_any_column_privilege(c.oid, 'INSERT, UPDATE, REFERENCES')))
+         OR (c.relkind = 'S' AND has_sequence_privilege(c.oid, 'UPDATE')))),
   coalesce((SELECT string_agg(n.nspname::text, E'\n' ORDER BY n.nspname) FROM pg_namespace n
      WHERE has_schema_privilege(n.oid, 'CREATE') AND n.nspname NOT LIKE 'pg\_temp\_%' AND n.nspname NOT LIKE 'pg\_toast\_temp\_%'), ''),
   has_database_privilege(current_database(), 'CREATE'),
   current_setting('transaction_read_only'),
-  (SELECT count(*) FROM pg_class c WHERE c.relowner = r.oid) + (SELECT count(*) FROM pg_namespace n WHERE n.nspowner = r.oid)
+  (SELECT count(*) FROM pg_class c WHERE c.relowner = r.oid) + (SELECT count(*) FROM pg_namespace n WHERE n.nspowner = r.oid),
+  current_setting('max_prepared_transactions')
 FROM pg_roles r WHERE r.rolname = current_user`
 
 const readableSQL = `SELECT n.nspname || '.' || c.relname || CASE WHEN has_table_privilege(c.oid, 'SELECT') THEN '' ELSE ' (some columns)' END
@@ -112,25 +121,37 @@ ORDER BY 1 LIMIT ` + "501"
 
 func readFacts(ctx context.Context, conn *pgconn.PgConn) (*RoleFacts, error) {
 	res := conn.ExecParams(ctx, factsSQL, nil, nil, nil, nil).Read()
-	if res.Err != nil || len(res.Rows) != 1 || len(res.Rows[0]) != 14 {
+	if res.Err != nil || len(res.Rows) != 1 || len(res.Rows[0]) != 15 {
 		return nil, &DBError{Code: "role_check_failed", Message: "could not read the role's rights"}
 	}
 	v := res.Rows[0]
 	s := func(i int) string { return string(v[i]) }
 	b := func(i int) bool { return s(i) == "t" }
-	n := func(i int) int { x, _ := strconv.Atoi(s(i)); return x }
-	lines := func(i int) []string {
-		if s(i) == "" {
-			return nil
+	bad := false
+	n := func(i int) int {
+		x, err := strconv.Atoi(s(i))
+		if err != nil {
+			bad = true // a count that doesn't parse must not read as 0 (review NIT)
 		}
-		return strings.Split(s(i), "\n")
+		return x
 	}
-	return &RoleFacts{
+	f := &RoleFacts{
 		Role: s(0), Database: s(1), ServerVersion: s(2),
 		Superuser: b(3), CreateRole: b(4), CreateDB: b(5), Replication: b(6), BypassRLS: b(7),
-		MemberOf: lines(8), WritableTables: n(9), CreateSchemas: lines(10), CreateOnDB: b(11),
-		TxReadOnly: s(12), OwnsObjects: n(13),
-	}, nil
+		MemberOf: lines(v, 8), WritableTables: n(9), CreateSchemas: lines(v, 10), CreateOnDB: b(11),
+		TxReadOnly: s(12), OwnsObjects: n(13), PreparedXacts: n(14),
+	}
+	if bad {
+		return nil, &DBError{Code: "role_check_failed", Message: "could not read the role's rights"}
+	}
+	return f, nil
+}
+
+func lines(v [][]byte, i int) []string {
+	if len(v[i]) == 0 {
+		return nil
+	}
+	return strings.Split(string(v[i]), "\n")
 }
 
 // Facts implements Backend.
@@ -195,6 +216,12 @@ func (PG) Query(ctx context.Context, c Conn, gate Gate, sql string) (*Result, er
 		return out, nil
 	}
 	tag, err := rr.Close()
+	var big *pgproto3.ExceededMaxBodyLenErr
+	if errors.As(err, &big) {
+		// one row larger than the byte cap: refused by pgconn before it was buffered
+		out.Truncated = "bytes"
+		return out, nil
+	}
 	if err != nil {
 		return nil, sqlError(err)
 	}

@@ -58,8 +58,8 @@ type Endpoint struct {
 
 	wrapMu sync.Mutex
 	wrapTr map[string]*http.Transport
-	Logf      func(string, ...any)
-	Now       func() time.Time
+	Logf   func(string, ...any)
+	Now    func() time.Time
 	// CheckHost, when set, must accept the request's Host header (DNS-rebinding guard).
 	CheckHost func(host string) bool
 

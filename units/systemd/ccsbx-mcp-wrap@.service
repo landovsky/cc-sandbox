@@ -1,0 +1,53 @@
+# ccsbx-mcp-wrap@.service (docs/mcp-layer-path.md step 2). One wrapped stdio MCP server, NAME = %i, under its own uid.
+# Why: a stdio server's key must be readable by that server's uid only (not the endpoint's, not an agent's), and the
+# endpoint holds no capability to start a process as another user, so systemd does. The socket in RuntimeDirectory
+# answers only the endpoint's uid (CCSBX_MCP_WRAP_ALLOW_UID, SO_PEERCRED), so the policy check can't be skipped.
+# Installed by units/mcp-install.sh --wrap NAME (dry run by default); the registry entry is /etc/ccsbx/mcp/NAME.json
+# (`ccsbx mcp add NAME ... -- /abs/cmd ...`), the key /etc/ccsbx/mcp/NAME.key (0600, ccsbx-mcp-NAME).
+[Unit]
+Description=ccsbx wrapped MCP server %i (stdio child, own uid, socket for the endpoint only)
+After=network-online.target
+Wants=network-online.target
+Before=ccsbx-mcp.service
+
+[Service]
+Type=simple
+User=ccsbx-mcp-%i
+Group=ccsbx-mcp-%i
+EnvironmentFile=/etc/ccsbx/mcp-wrap.env
+ExecStart=/usr/local/bin/ccsbx mcp wrap %i
+Restart=on-failure
+RestartSec=2
+# the socket dir must be traversable by the endpoint's uid; the socket itself is gated by SO_PEERCRED
+RuntimeDirectory=ccsbx-mcp-wrap-%i
+RuntimeDirectoryMode=0755
+# the child's HOME (npx/uvx caches)
+StateDirectory=ccsbx-mcp-wrap-%i
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+# MemoryDenyWriteExecute is NOT set: node (npx servers) needs W+X memory for its JIT
+LimitCORE=0
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

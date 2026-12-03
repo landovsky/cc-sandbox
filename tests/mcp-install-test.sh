@@ -31,5 +31,13 @@ t "the unit runs as ccsbx-mcp with the installer's env file" bash -c 'grep -qx "
 t "the unit keeps state and log dirs private (0700) and holds no capabilities" bash -c 'grep -qx "StateDirectoryMode=0700" "$1" && grep -qx "LogsDirectoryMode=0700" "$1" && grep -qx "CapabilityBoundingSet=" "$1" && grep -qx "UMask=0077" "$1"' _ "$unit"
 t "the log path sits in the unit's own Logs directory" bash -c 'grep -q "LOG=/var/log/ccsbx-mcp/" "$1" && grep -qx "LogsDirectory=ccsbx-mcp" "$2"' _ "$tmp/dry" "$unit"
 t "bad --local-uids is refused before anything runs" bash -c '! "$1" --local-uids "1000;rm"' _ "$ins"
+"$ins" --wrap k8s-ops > "$tmp/dry-wrap" 2>&1
+wunit="$here/units/systemd/ccsbx-mcp-wrap@.service"
+t "--wrap makes the server its own user, never the endpoint's" grep -q "useradd .*--user-group ccsbx-mcp-k8s-ops$" "$tmp/dry-wrap"
+t "--wrap lets only the endpoint's uid connect (the variable ccsbx mcp wrap --help names)" bash -c 'grep -q "^  CCSBX_MCP_WRAP_ALLOW_UID=" "$1" && grep -q "CCSBX_MCP_WRAP_ALLOW_UID" "$2" && grep -q -- "--allow-uid " "$2"' _ "$tmp/dry-wrap" "$tmp/help"
+t "the wrap unit runs as ccsbx-mcp-NAME and runs ccsbx mcp wrap NAME" bash -c 'grep -qx "User=ccsbx-mcp-%i" "$1" && grep -qx "ExecStart=/usr/local/bin/ccsbx mcp wrap %i" "$1" && grep -qx "EnvironmentFile=/etc/ccsbx/mcp-wrap.env" "$1"' _ "$wunit"
+t "the socket dir is the one the endpoint dials (/run/ccsbx-mcp-wrap-NAME)" bash -c 'grep -qx "RuntimeDirectory=ccsbx-mcp-wrap-%i" "$1" && grep -q "/run/ccsbx-mcp-wrap-NAME/mcp.sock" "$2"' _ "$wunit" "$tmp/help"
+t "the wrap unit holds no capabilities" bash -c 'grep -qx "CapabilityBoundingSet=" "$1" && grep -qx "NoNewPrivileges=yes" "$1"' _ "$wunit"
+t "a --wrap name that isn't a server name, or too long for a user name, is refused" bash -c '! "$1" --wrap "a;b" && ! "$1" --wrap abcdefghijklmnopqrstuvw' _ "$ins"
 echo "1..$n"
 exit $fail

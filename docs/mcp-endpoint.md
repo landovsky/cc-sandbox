@@ -9,6 +9,9 @@ covers:
   - internal/mcp/endpoint.go
   - internal/mcp/peer.go
   - internal/mcp/main.go
+  - internal/mcp/wrap.go
+  - internal/mcp/peercred_linux.go
+  - units/systemd/ccsbx-mcp-wrap@.service
   - units/mcp-install.sh
   - units/systemd/ccsbx-mcp.service
 last_verified: 2026-12-03
@@ -28,7 +31,7 @@ was built, the decisions made while building it, and why.
 | Step (plan §3) | State |
 |---|---|
 | 1. Endpoint core, checker, `ls`/`add`, unit + installer | **built, not installed** (installer is a dry run by default; nothing on hp changed) |
-| 2. Wrapped stdio servers | not built |
+| 2. Wrapped stdio servers (`ccsbx mcp wrap`, `ccsbx-mcp-wrap@.service`, `mcp-install.sh --wrap`) | **built, not installed** |
 | 5. Key injection, shape A | not built |
 | 7. Fenced path | not built |
 | 8. Rule twins | not built |
@@ -65,6 +68,25 @@ The full order is in the header of `internal/mcp/endpoint.go`. In short:
 bytes_in, status, ms) and `refused` (route, auth, server, parse, method). Every line carries
 request_id, principal, uid (or sid/gen/profile, from step 7), server and tool. **Argument and
 result values are never logged.** A test checks this.
+
+## Wrapped stdio servers (step 2)
+
+A registry entry with `run` (argv, `argv[0]` an absolute path) instead of `url` is a stdio
+server. It can also have `key_file` and `key_env`. Everything about it is in the header of
+`internal/mcp/wrap.go`; in short:
+
+- `ccsbx mcp wrap NAME` runs under the server's own uid `ccsbx-mcp-NAME`, through
+  `ccsbx-mcp-wrap@NAME.service`. It reads the key file once (0600, owned by that uid; the
+  checks are `model.ReadCredential`'s) and starts the child. The child gets only `PATH`, `HOME`
+  (the unit's state dir), `LANG` and `$KEY_ENV`. The key never passes the endpoint or the agent.
+- It serves the child on `/run/ccsbx-mcp-wrap-NAME/mcp.sock`. Each connection's uid is checked
+  with SO_PEERCRED against `--allow-uid` (the endpoint's), and any other uid is closed before
+  HTTP is read. The endpoint reaches a `run` entry only there (`--wrap-run-dir`).
+- One child serves every caller. Ids are renumbered so two callers' `"id":1` never meet. The
+  first `initialize` is passed on and its result kept for the later ones. Requests from the
+  child (sampling, roots, elicitation) are refused at once. Its notifications are dropped. A
+  dead child fails its pending calls and is restarted (1 s, doubling to 30 s). `GET` is 405:
+  there is no server-initiated stream.
 
 ## The decide API (agreed with the policy server, #2g3s, 2026-12-03)
 
@@ -116,6 +138,10 @@ POST /v1/report   (after the reply, fire and forget, 1 s)
 | E10 | **Only UTF-8 JSON.** A POST's `Content-Type` must be `application/json`, optionally with `charset=utf-8`, and upstream always gets a fixed `application/json` | Review of ae3748d, MUST. body-parser (Express, the MCP SDK's own example setup) decodes `charset=utf-7`. In UTF-7, `+ACI-` is a `"`, so bytes the checker reads as `tools/list` an Express server reads as `tools/call`, with no decision and no log line |
 | E11 | Requests with an `Origin` header, or with a `Host` that isn't a loopback IP or `localhost`, are refused | Review, SHOULD. A browser page on hp (cross-site POST, DNS rebinding) would otherwise be a loopback caller with Tomas's uid. MCP clients that aren't browsers send no `Origin` |
 | E12 | Parse refusals log a fixed reason, never the parser's message | Parser errors can quote a key from `arguments`, and a key can be data, such as an email address used as a map key |
+| E13 | A wrapped server is its own systemd unit (`ccsbx-mcp-wrap@NAME`), not a child of the endpoint | The endpoint holds no capability, so it can't start a process as another uid. Giving it `CAP_SETUID` would let a bug in the proxy become any user. With its own unit, each server also restarts and logs on its own |
+| E14 | The endpoint reaches a wrapped server on a unix socket gated by SO_PEERCRED, not on a loopback port | Any local user (`tomas`'s agents included) can connect to 127.0.0.1, which would skip the policy check. The kernel says who connected, so the caller can't fake it |
+| E15 | The child's environment is built from nothing: `PATH`, `HOME`, `LANG`, the key. `key_env` may not be `PATH`, `HOME`, `LD_*`, `NODE_OPTIONS`, `PYTHONPATH` and similar | Nothing of the wrapper's environment leaks into a third-party package, and the key variable can't choose what runs |
+| E16 | One child per server, shared, with ids renumbered and `initialize` replayed | A stdio server expects one client and one handshake per process. One child per caller would mean a process per agent session for every server |
 | E9 | Ports: local 127.0.0.1:8094; fenced listener 8083 and owner (revoke) 127.0.0.1:8093 are reserved for step 7 | The doors use 8081/8091 (egress) and 8082/8092 (model) |
 
 ## Known limitations
@@ -126,6 +152,11 @@ POST /v1/report   (after the reply, fire and forget, 1 s)
   (400). This fails closed, but it may break a tool that needs such keys.
 - `unknown` result: a JSON reply over 4 MiB, or an SSE stream that ends before the matching
   response.
+- A wrapped server's child writes its stderr to the wrapper's journal. A package that prints its
+  own key would put it there, where `adm`/`systemd-journal` members can read it.
+- Wrapped servers are shared: a stateful stdio server (one that keeps per-client state) sees all
+  callers as one client. Our own servers (steps 3, 4) must be stateless per call.
+- A wrapped server name is at most 22 characters (`ccsbx-mcp-NAME` must fit a 32-character user name).
 - No per-session cut of open SSE streams yet. That comes with the session pass in step 7.
 - A wrapped or remote server that ignores `Mcp-Session-Id` scoping could mix sessions of
   different callers. Upstream sessions are not an auth boundary here: the principal is checked

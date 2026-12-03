@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -39,7 +40,19 @@ type Server struct {
 	// child its content in env var KeyEnv. Run servers only (step 2); the agent never sees it.
 	KeyFile string `json:"key_file,omitempty"`
 	KeyEnv  string `json:"key_env,omitempty"`
+	// Header and KeyPrefix (url servers, shape A, step 5): the endpoint reads KeyFile (0600, owned by
+	// the endpoint's uid) on every request and sends Header: KeyPrefix+key upstream.
+	Header    string `json:"header,omitempty"`
+	KeyPrefix string `json:"key_prefix,omitempty"`
 }
+
+var headerRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,63}$`)
+
+// keyHeaderBlocked: headers that carry the protocol, not a credential. A key there would break the
+// transport or let the registry steer it.
+var keyHeaderBlocked = map[string]bool{"Host": true, "Content-Length": true, "Content-Type": true,
+	"Transfer-Encoding": true, "Connection": true, "Upgrade": true, "Te": true, "Trailer": true,
+	"Accept": true, "Mcp-Session-Id": true, "Mcp-Protocol-Version": true, "Last-Event-Id": true}
 
 var envRe = regexp.MustCompile(`^[A-Z_][A-Z0-9_]{0,63}$`)
 
@@ -70,10 +83,16 @@ func (s *Server) Validate() error {
 	if (s.URL == "") == (len(s.Run) == 0) {
 		return fmt.Errorf("server %s: give exactly one of url and run", s.Name)
 	}
-	if (s.KeyFile == "") != (s.KeyEnv == "") {
-		return fmt.Errorf("server %s: key_file and key_env go together", s.Name)
+	if s.KeyFile != "" && (!filepath.IsAbs(s.KeyFile) || filepath.Clean(s.KeyFile) != s.KeyFile) {
+		return fmt.Errorf("server %s: key_file must be a clean absolute path", s.Name)
 	}
 	if len(s.Run) > 0 {
+		if (s.KeyFile == "") != (s.KeyEnv == "") {
+			return fmt.Errorf("server %s: key_file and key_env go together", s.Name)
+		}
+		if s.Header != "" || s.KeyPrefix != "" {
+			return fmt.Errorf("server %s: header/key_prefix are for url servers; a run server gets its key in key_env", s.Name)
+		}
 		if !filepath.IsAbs(s.Run[0]) || filepath.Clean(s.Run[0]) != s.Run[0] {
 			return fmt.Errorf("server %s: run[0] must be a clean absolute path, got %q", s.Name, s.Run[0])
 		}
@@ -83,17 +102,33 @@ func (s *Server) Validate() error {
 			}
 		}
 		if s.KeyFile != "" {
-			if !filepath.IsAbs(s.KeyFile) || filepath.Clean(s.KeyFile) != s.KeyFile {
-				return fmt.Errorf("server %s: key_file must be a clean absolute path", s.Name)
-			}
 			if !envRe.MatchString(s.KeyEnv) || childEnvBlocked[s.KeyEnv] {
 				return fmt.Errorf("server %s: key_env %q is not an allowed variable name", s.Name, s.KeyEnv)
 			}
 		}
 		return nil
 	}
-	if s.KeyFile != "" {
-		return fmt.Errorf("server %s: key_file on a url server needs key injection (step 5), not built", s.Name)
+	if s.KeyEnv != "" {
+		return fmt.Errorf("server %s: key_env is for run servers; a url server sends its key in header", s.Name)
+	}
+	if (s.KeyFile == "") != (s.Header == "") {
+		return fmt.Errorf("server %s: key_file and header go together", s.Name)
+	}
+	if s.KeyPrefix != "" && s.Header == "" {
+		return fmt.Errorf("server %s: key_prefix needs header", s.Name)
+	}
+	if s.Header != "" {
+		if !headerRe.MatchString(s.Header) || keyHeaderBlocked[http.CanonicalHeaderKey(s.Header)] || strings.HasPrefix(http.CanonicalHeaderKey(s.Header), "X-Ccsbx-") {
+			return fmt.Errorf("server %s: header %q can't carry a key", s.Name, s.Header)
+		}
+		if len(s.KeyPrefix) > 32 {
+			return fmt.Errorf("server %s: key_prefix longer than 32", s.Name)
+		}
+		for i := 0; i < len(s.KeyPrefix); i++ {
+			if c := s.KeyPrefix[i]; c < 0x20 || c > 0x7e {
+				return fmt.Errorf("server %s: key_prefix must be printable ASCII", s.Name)
+			}
+		}
 	}
 	u, err := url.Parse(s.URL)
 	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" {
@@ -193,6 +228,9 @@ func (s *Server) Shape() string {
 	if len(s.Run) > 0 {
 		return "run"
 	}
+	if s.Header != "" {
+		return "url+key"
+	}
 	return "url"
 }
 
@@ -209,6 +247,9 @@ func (s *Server) Target() string {
 	u, err := url.Parse(s.URL)
 	if err != nil {
 		return "?"
+	}
+	if s.Header != "" {
+		return u.Scheme + "://" + u.Host + " (key in " + http.CanonicalHeaderKey(s.Header) + ")"
 	}
 	return u.Scheme + "://" + u.Host
 }

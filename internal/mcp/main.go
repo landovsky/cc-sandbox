@@ -31,7 +31,7 @@ const Usage = `ccsbx mcp — the MCP endpoint: one address for every MCP server,
 Usage:
   ccsbx mcp serve --listen-local 127.0.0.1:PORT [flags]
   ccsbx mcp ls  [--registry DIR]
-  ccsbx mcp add NAME --url URL [--registry DIR] [--force]
+  ccsbx mcp add NAME --url URL [--key-file FILE --header NAME [--key-prefix P]] [--registry DIR] [--force]
   ccsbx mcp add NAME [--key-file FILE --key-env VAR] [--registry DIR] [--force] -- /abs/cmd ARG...
   ccsbx mcp wrap NAME --allow-uid UID [flags]
   ccsbx mcp <subcommand> --help
@@ -43,8 +43,10 @@ one JSON-RPC message with no duplicate key (a batch or an ambiguous body is refu
 tools/call, the list/initialize/ping methods and notifications go upstream; any other method is
 refused. Every tools/call is first sent to the decider; anything but an explicit allow becomes a
 JSON-RPC error (-32001 "denied by policy: <reason>") and nothing goes upstream. The body is never
-changed. Upstream 401/403 become 502 (no auth challenge reaches the agent). Each call logs a
-"decision" line (it must be written, or the call is refused) and a "done" line: request_id, principal,
+changed. A url server with a key gets it in its header, read from the key file on every request (a
+file that isn't 0600 and owned by this uid: 503, nothing sent). Upstream 401/403 become 502 (no auth
+challenge reaches the agent). Each call logs a "decision" line (it must be written, or the call is
+refused) and a "done" line: request_id, principal,
 uid, server, tool, result (ok, tool-error, rpc-error, unknown, cut, upstream-*), bytes_out, bytes_in,
 ms. Argument and result values are never logged.
 
@@ -73,7 +75,12 @@ ls: one line per registry file: NAME, SHAPE, TARGET, or NAME invalid: WHY. Never
 add: write <DIR>/NAME.json (0644, atomically). Refuses to replace an existing file without --force.
   --url URL               a url server: https://..., or http:// to a loopback IP literal
   -- CMD ARG...           a run server (stdio, shape B): CMD an absolute path; give --url or this
-  --key-file FILE         run servers: the key file the wrapper reads (0600, owned by its uid)
+  --key-file FILE         run servers: the key file the wrapper reads (0600, owned by its uid).
+                          url servers: the key file the endpoint reads on every request (0600, owned
+                          by the endpoint's uid, ccsbx-mcp) and sends in --header (shape A)
+  --header NAME           url servers: the header that carries the key, e.g. Authorization or
+                          X-Api-Key (not Host, Content-*, Accept, Mcp-*, X-Ccsbx-*, hop-by-hop)
+  --key-prefix P          url servers: text before the key, e.g. "Bearer " (printable ASCII, <= 32)
   --key-env VAR           run servers: the env var the child gets the key in (not PATH, HOME, LD_*, ...)
   --registry DIR          (default /etc/ccsbx/mcp, or CCSBX_MCP_REGISTRY)
   --force                 replace an existing entry
@@ -100,6 +107,8 @@ Recipes:
   what's registered: ccsbx mcp ls
   who called what:   journalctl -u ccsbx-mcp | grep '"event":"done"'
   what was denied:   journalctl -u ccsbx-mcp | grep '"result":"denied"'
+  a vendor with a key: ccsbx mcp add vend --url https://mcp.vendor.example/mcp --key-file /etc/ccsbx/mcp/vend.key --header Authorization --key-prefix "Bearer "
+                    install -o ccsbx-mcp -g ccsbx-mcp -m 0600 /dev/stdin /etc/ccsbx/mcp/vend.key   (type it, ^D)
   wrap a stdio server: ccsbx mcp add k8s-ops --key-file /etc/ccsbx/mcp/k8s-ops.key --key-env KUBE_TOKEN -- /usr/local/bin/k8s-ops
                     units/mcp-install.sh --wrap k8s-ops   (user, key dir, ccsbx-mcp-wrap@k8s-ops.service)
   install on hp:     units/mcp-install.sh --help (dry run by default)
@@ -369,6 +378,8 @@ func add(args []string, stdout, stderr io.Writer) int {
 	u := fs.String("url", "", "")
 	keyFile := fs.String("key-file", "", "")
 	keyEnv := fs.String("key-env", "", "")
+	header := fs.String("header", "", "")
+	keyPrefix := fs.String("key-prefix", "", "")
 	force := fs.Bool("force", false, "")
 	rest := args[1:]
 	var run []string
@@ -385,7 +396,7 @@ func add(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "mcp add: unexpected arguments:", strings.Join(fs.Args(), " "), "(a command goes after --)")
 		return 2
 	}
-	s := &Server{Name: name, URL: *u, Run: run, KeyFile: *keyFile, KeyEnv: *keyEnv}
+	s := &Server{Name: name, URL: *u, Run: run, KeyFile: *keyFile, KeyEnv: *keyEnv, Header: *header, KeyPrefix: *keyPrefix}
 	if err := s.Validate(); err != nil {
 		fmt.Fprintln(stderr, "mcp add:", err)
 		return 2

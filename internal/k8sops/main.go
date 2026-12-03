@@ -103,7 +103,7 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer, version stri
 			fmt.Fprintln(stderr, "ccsbx k8s-ops rbac: bad arguments (see --help)")
 			return 2
 		}
-		a, err := LoadApps(*apps)
+		a, err := LoadAppsUnchecked(*apps)
 		if err != nil {
 			fmt.Fprintln(stderr, "ccsbx k8s-ops rbac:", err)
 			return 2

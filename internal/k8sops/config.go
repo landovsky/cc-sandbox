@@ -40,11 +40,20 @@ var appRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 // dnsLabel is a Kubernetes namespace or deployment name (RFC 1123 label).
 var dnsLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
-// LoadApps reads and checks the apps file.
+// LoadApps reads and checks the apps file, refusing one others could have written (the server).
 func LoadApps(path string) (Apps, error) {
 	if err := checkOwned(path); err != nil {
 		return nil, err
 	}
+	return parseApps(path)
+}
+
+// LoadAppsUnchecked reads the apps file without the owner check: for `rbac`, which only prints YAML
+// and holds no token, so it also works on a checkout's copy (git keeps no write bits; umask 002
+// makes it 0664).
+func LoadAppsUnchecked(path string) (Apps, error) { return parseApps(path) }
+
+func parseApps(path string) (Apps, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err

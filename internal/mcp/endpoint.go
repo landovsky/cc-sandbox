@@ -26,8 +26,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/landovsky/cc-sandbox/internal/door"
@@ -52,6 +54,11 @@ type Endpoint struct {
 	Transport http.RoundTripper // upstream; nil = DefaultTransport()
 	Logf      func(string, ...any)
 	Now       func() time.Time
+	// CheckHost, when set, must accept the request's Host header (DNS-rebinding guard).
+	CheckHost func(host string) bool
+
+	reports    chan struct{} // bounds report goroutines
+	reportOnce sync.Once
 }
 
 // Record is one log line. It never carries argument or result values.
@@ -111,6 +118,24 @@ func writeRPC(w http.ResponseWriter, status int, id json.RawMessage, code int, m
 	w.Write(rpcError(id, code, msg))
 }
 
+// jsonUTF8 accepts exactly one Content-Type: application/json with no parameter but an optional
+// charset=utf-8.
+func jsonUTF8(v []string) bool {
+	if len(v) != 1 {
+		return false
+	}
+	mt, params, err := mime.ParseMediaType(v[0])
+	if err != nil || mt != "application/json" {
+		return false
+	}
+	for k, val := range params {
+		if k != "charset" || !strings.EqualFold(val, "utf-8") {
+			return false
+		}
+	}
+	return true
+}
+
 // passMethods go upstream without a decision: they list or negotiate and act on nothing. Every other
 // method except tools/call is refused (fail closed): resources/read, prompts/get or
 // completion/complete can read or act, and the policy contract covers tools only.
@@ -166,6 +191,22 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse(http.StatusMethodNotAllowed, nil, "refused-method", "method "+rec.Method, "method not allowed")
 		return
 	}
+	if r.Header.Get("Origin") != "" {
+		// A browser page (DNS rebinding, or a cross-site POST) must not become a local caller. MCP clients
+		// that aren't browsers send no Origin.
+		refuse(http.StatusForbidden, nil, "refused-origin", "request carries an Origin header", "browser requests are refused")
+		return
+	}
+	if e.CheckHost != nil && !e.CheckHost(r.Host) {
+		refuse(http.StatusForbidden, nil, "refused-host", "Host is not this endpoint's address", "wrong Host")
+		return
+	}
+	if r.Method == http.MethodPost && !jsonUTF8(r.Header.Values("Content-Type")) {
+		// The checker reads UTF-8. A server that honours charset=utf-7 (body-parser does) would read
+		// different bytes as a different message, so any other charset is refused.
+		refuse(http.StatusUnsupportedMediaType, nil, "refused-content-type", "Content-Type is not application/json in UTF-8", "Content-Type must be application/json (UTF-8)")
+		return
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBody))
 	if err != nil {
 		refuse(http.StatusRequestEntityTooLarge, nil, "refused-size", "body over MaxBody", "request too large")
@@ -204,7 +245,11 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var msg *Msg
 	if r.Method == http.MethodPost {
 		if msg, err = ParseMsg(body); err != nil {
-			refuse(http.StatusBadRequest, nil, "refused-parse", trunc(err.Error(), 200), "request is not one unambiguous JSON-RPC message")
+			why := "not one unambiguous JSON-RPC object" // fixed: parser errors can quote keys or bytes of the body
+			if errors.Is(err, ErrBatch) {
+				why = "batch"
+			}
+			refuse(http.StatusBadRequest, nil, "refused-parse", why, "request is not one unambiguous JSON-RPC message")
 			return
 		}
 		rec.Method = trunc(msg.Method, 64)
@@ -263,6 +308,9 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			up.Header[h] = append([]string(nil), v...)
 		}
 	}
+	if r.Method == http.MethodPost {
+		up.Header.Set("Content-Type", "application/json") // the bytes we read are the bytes it reads
+	}
 	tr := e.Transport
 	if tr == nil {
 		tr = DefaultTransport()
@@ -308,7 +356,17 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := write("done", result); err != nil && e.Logf != nil {
 		e.Logf("mcp: cannot write done line for %s: %v", rec.ID, err)
 	}
+	e.reportOnce.Do(func() { e.reports = make(chan struct{}, 64) })
+	select {
+	case e.reports <- struct{}{}:
+	default:
+		if e.Logf != nil {
+			e.Logf("mcp: report %s dropped (64 in flight)", rec.ID)
+		}
+		return
+	}
 	go func(rep Report) {
+		defer func() { <-e.reports }()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		if err := e.Decider.Report(ctx, &rep); err != nil && e.Logf != nil {

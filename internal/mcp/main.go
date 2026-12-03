@@ -34,7 +34,9 @@ Usage:
   ccsbx mcp add NAME --url URL [--registry DIR] [--force]
   ccsbx mcp <subcommand> --help
 
-serve: a streamable-HTTP reverse proxy at /mcp/<name> for each registered server. A POST body must be
+serve: a streamable-HTTP reverse proxy at /mcp/<name> for each registered server. Browsers are refused
+(an Origin header, or a Host that is not loopback: 403). A POST must be Content-Type application/json,
+UTF-8 (any other charset: 415). A POST body must be
 one JSON-RPC message with no duplicate key (a batch or an ambiguous body is refused, 400). Only
 tools/call, the list/initialize/ping methods and notifications go upstream; any other method is
 refused. Every tools/call is first sent to the decider; anything but an explicit allow becomes a
@@ -215,16 +217,14 @@ func loopbackLiteral(l string) error {
 // shows it. With uids set, any other or unknown uid is refused.
 func LocalAuth(uids []int) AuthFunc {
 	return func(r *http.Request, _ []byte) (Principal, int, error) {
-		uid := -1
 		client, err1 := netip.ParseAddrPort(r.RemoteAddr)
 		la, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
-		if err1 == nil && la != nil {
-			if server, err := netip.ParseAddrPort(la.String()); err == nil {
-				if !client.Addr().Unmap().IsLoopback() {
-					return Principal{}, http.StatusForbidden, errors.New("not a loopback caller")
-				}
-				uid = PeerUID(client, server)
-			}
+		if err1 != nil || la == nil || !client.Addr().Unmap().IsLoopback() {
+			return Principal{}, http.StatusForbidden, errors.New("not a loopback caller")
+		}
+		uid := -1
+		if server, err := netip.ParseAddrPort(la.String()); err == nil {
+			uid = PeerUID(client, server)
 		}
 		if len(uids) > 0 {
 			ok := false
@@ -237,6 +237,16 @@ func LocalAuth(uids []int) AuthFunc {
 		}
 		return Principal{Kind: "hp-host", UID: uid}, 0, nil
 	}
+}
+
+// LoopbackHost accepts a Host header that names this machine's loopback: an IP literal or
+// "localhost", any port. A rebinding attacker's page sends its own name.
+func LoopbackHost(h string) bool {
+	host := h
+	if hh, _, err := net.SplitHostPort(h); err == nil {
+		host = hh
+	}
+	return strings.EqualFold(host, "localhost") || door.IsLoopback(host)
 }
 
 func serve(args []string, stderr io.Writer) int {
@@ -269,7 +279,7 @@ func serve(args []string, stderr io.Writer) int {
 	}
 	tr := DefaultTransport()
 	tr.ResponseHeaderTimeout = c.UpstreamTimeout
-	ep := &Endpoint{Reg: Registry{Dir: c.Registry}, Decider: dec, Log: lg, Auth: LocalAuth(c.LocalUIDs), Transport: tr, Logf: logf}
+	ep := &Endpoint{Reg: Registry{Dir: c.Registry}, Decider: dec, Log: lg, Auth: LocalAuth(c.LocalUIDs), Transport: tr, Logf: logf, CheckHost: LoopbackHost}
 	ln, err := net.Listen("tcp", c.ListenLocal)
 	if err != nil {
 		fmt.Fprintln(stderr, "mcp:", err)

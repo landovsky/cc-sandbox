@@ -604,7 +604,7 @@ func TestStopRemovesExactNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(log)
-	if string(b) != "rm -f ccsbx-s0abcdefgh-g3\nnetwork rm ccsbx-net-s0abcdefgh-g3\n" {
+	if string(b) != "rm -f ccsbx-s0abcdefgh-g3\nrm -f ccsbx-fwd-s0abcdefgh-g3\nnetwork rm ccsbx-net-s0abcdefgh-g3\n" {
 		t.Fatalf("docker was asked: %q", b)
 	}
 }

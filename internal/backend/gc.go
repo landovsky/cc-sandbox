@@ -95,6 +95,9 @@ func (r *Runner) Orphans(stateDir string) ([]Orphan, error) {
 			if k.kind == "network" {
 				want = Spec{Sid: f[1], Gen: gen}.Network()
 			}
+			if k.kind == "container" && f[0] == (Spec{Sid: f[1], Gen: gen}).FwdContainer() {
+				want = f[0] // the generation's forwarder (fwd.go): same labels, its own derived name
+			}
 			if f[0] != want {
 				continue
 			}

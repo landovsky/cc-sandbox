@@ -71,6 +71,10 @@ type Spec struct {
 	// GitDir (the container still sees the original paths). ccsbx-root sets them to staging mounts of
 	// directories it opened and checked itself, so a path swapped after the check is never mounted.
 	MountWorkdir, MountGitDir string
+	// Fwd is the generation's forwarder (fwd.go); nil: none. FwdIP is its address on the generation's
+	// network, set by Runner.Run once it serves: the fence reaches it as "fwd" through --add-host.
+	Fwd   *Fwd
+	FwdIP string
 }
 
 // Names derived from the sid and gen, so cleanup targets exactly what this run created.
@@ -116,10 +120,15 @@ func (s Spec) RunArgs() []string {
 		"--memory", fmt.Sprintf("%dm", s.MemoryMB), "--memory-swap", fmt.Sprintf("%dm", s.MemoryMB),
 		"--network", s.Network(),
 		"--dns", "127.0.0.1", // no resolver: names never leave the container (T:no-dns-exfil)
+	}
+	if s.FwdIP != "" {
+		a = append(a, "--add-host", "fwd:"+s.FwdIP) // the forwarder, by a name the fence can't resolve otherwise
+	}
+	a = append(a,
 		"--tmpfs", "/tmp:rw,nosuid,nodev,size=512m",
 		"--workdir", s.Workdir,
 		"--mount", bind(s.mountSrc(s.Workdir, s.MountWorkdir), s.Workdir, false),
-	}
+	)
 	if s.GitDir != "" {
 		a = append(a, "--mount", bind(s.mountSrc(s.GitDir, s.MountGitDir), s.GitDir, true))
 	}

@@ -85,11 +85,22 @@ func (r *Runner) Run(s Spec) (int, error) {
 		return -1, fmt.Errorf("docker network create: %v: %s", err, out)
 	}
 	// Cleanup is by the exact names derived from sid and gen, nothing else is ever touched.
+	var stopFwd func()
 	cleanup := func() {
 		_ = exec.Command(r.docker(), "rm", "-f", s.Container()).Run()
+		if stopFwd != nil {
+			stopFwd() // the token dies with its container
+		}
 		_ = exec.Command(r.docker(), "network", "rm", s.Network()).Run()
 	}
 	defer cleanup()
+	if s.Fwd != nil {
+		ip, stop, err := r.startFwd(s)
+		if err != nil {
+			return -1, fmt.Errorf("forwarder: %w", err)
+		}
+		stopFwd, s.FwdIP = stop, ip
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
@@ -105,14 +116,14 @@ func (r *Runner) Run(s Spec) (int, error) {
 	return 0, nil
 }
 
-// Stop removes one generation's container and network by the exact names derived from its sid and
+// Stop removes one generation's container, forwarder and network by the exact names derived from its sid and
 // gen, and nothing else. A missing container or network is not an error: stop is idempotent.
 func (r *Runner) Stop(s Spec) error {
 	if r.Unstage != nil {
 		defer r.Unstage(s)
 	}
 	var errs []string
-	for _, a := range [][]string{{"rm", "-f", s.Container()}, {"network", "rm", s.Network()}} {
+	for _, a := range [][]string{{"rm", "-f", s.Container()}, {"rm", "-f", s.FwdContainer()}, {"network", "rm", s.Network()}} {
 		if out, err := exec.Command(r.docker(), a...).CombinedOutput(); err != nil && !strings.Contains(string(out), "No such") {
 			errs = append(errs, fmt.Sprintf("docker %s: %v: %s", a[0], err, strings.TrimSpace(string(out))))
 		}

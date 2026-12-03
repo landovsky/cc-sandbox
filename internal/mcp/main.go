@@ -130,7 +130,7 @@ Recipes:
   what was denied:   journalctl -u ccsbx-mcp | grep '"result":"denied"'
   a vendor with a key: ccsbx mcp add vend --url https://mcp.vendor.example/mcp --key-file /etc/ccsbx/mcp/vend.key --header Authorization --key-prefix "Bearer "
                     install -o ccsbx-mcp -g ccsbx-mcp -m 0600 /dev/stdin /etc/ccsbx/mcp/vend.key   (type it, ^D)
-  wrap a stdio server: ccsbx mcp add k8s-ops --key-file /etc/ccsbx/mcp/k8s-ops.key --key-env KUBE_TOKEN -- /usr/local/bin/k8s-ops
+  wrap a stdio server: ccsbx mcp add k8s-ops --key-file /etc/ccsbx/mcp/k8s-ops.key --key-env KUBE_TOKEN -- /usr/local/bin/ccsbx k8s-ops serve --api-server API
                     units/mcp-install.sh --wrap k8s-ops   (user, key dir, ccsbx-mcp-wrap@k8s-ops.service)
   install on hp:     units/mcp-install.sh --help (dry run by default)
 `

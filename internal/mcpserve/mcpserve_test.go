@@ -6,6 +6,7 @@ package mcpserve
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"strings"
 	"sync/atomic"
@@ -98,6 +99,9 @@ func TestEveryServerListsCanOverItsOwnActions(t *testing.T) {
 		t.Fatal("no can tool: the planning skill can't check what this server may do")
 	}
 	enum := can["inputSchema"].(map[string]any)["properties"].(map[string]any)["action"].(map[string]any)["enum"].([]any)
+	if len(can["inputSchema"].(map[string]any)["required"].([]any)) != 1 {
+		t.Fatal("can's input is flat: action plus the entity arguments")
+	}
 	if len(enum) != 3 || can["annotations"].(map[string]any)["readOnlyHint"] != true {
 		t.Fatalf("can lists actions %v and must be read-only", enum)
 	}
@@ -106,10 +110,10 @@ func TestEveryServerListsCanOverItsOwnActions(t *testing.T) {
 func TestCanAnswersWithoutActing(t *testing.T) {
 	calls.Store(0)
 	got := run(t, testServer(),
-		call("1", "can", `{"action":"rollout_restart","entity":{"app":"pharmacy"}}`),
-		call("2", "can", `{"action":"rollout_restart","entity":{"app":"hriste"}}`),
-		call("3", "can", `{"action":"logs","entity":{"app":"pharmacy"}}`),
-		call("4", "can", `{"action":"odd","entity":{"app":"x"}}`),
+		call("1", "can", `{"action":"rollout_restart","app":"pharmacy"}`),
+		call("2", "can", `{"action":"rollout_restart","app":"hriste"}`),
+		call("3", "can", `{"action":"logs","app":"pharmacy"}`),
+		call("4", "can", `{"action":"odd","app":"x"}`),
 	)
 	if v := verdictOf(t, got["1"]); v.Verdict != "yes" || v.As != "sa/k8s-ops" {
 		t.Errorf("yes case: %+v", v)
@@ -130,10 +134,10 @@ func TestCanAnswersWithoutActing(t *testing.T) {
 
 func TestCanRefusesWhatIsNotTheActionsEntity(t *testing.T) {
 	got := run(t, testServer(),
-		call("1", "can", `{"action":"logs","entity":{"app":"pharmacy","lines":5}}`), // lines is not an entity arg
-		call("2", "can", `{"action":"delete_everything","entity":{}}`),
-		call("3", "can", `{"action":"rollout_restart","entity":{"app":"prod-db"}}`), // outside the enum
-		call("4", "can", `{"action":"rollout_restart"}`),
+		call("1", "can", `{"action":"logs","app":"pharmacy","lines":5}`), // lines is not an entity arg
+		call("2", "can", `{"action":"delete_everything"}`),
+		call("3", "can", `{"action":"rollout_restart","app":"prod-db"}`), // outside the enum
+		call("4", "can", `{"app":"pharmacy"}`),                           // no action
 	)
 	for id, m := range got {
 		if !isErr(m) {
@@ -183,7 +187,7 @@ func TestOneBadRequestDoesNotEndTheServer(t *testing.T) {
 		Call: func(context.Context, map[string]any) (string, error) { panic("call") },
 		Can:  func(context.Context, map[string]any) Verdict { panic("can") }})
 	got := run(t, s,
-		call("1", "can", `{"action":"boom","entity":{"app":"a"}}`),
+		call("1", "can", `{"action":"boom","app":"a"}`),
 		call("2", "boom", `{"app":"a"}`),
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"logs","arguments":{"app":"`+strings.Repeat("x", 9<<20)+`"}}}`,
 		``,
@@ -214,5 +218,50 @@ func TestCancellingTheContextStopsAServerWaitingOnStdin(t *testing.T) {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("ServeStdio ignored the cancelled context while stdin was idle")
+	}
+}
+
+// The manager's MUST-class ask (a5bffb, fb1012): a server behind any gateway must read a request
+// exactly as a checker in front of it did. Each case is a body a lax decoder would read differently.
+func TestRequestsAreReadExactlyOrRefused(t *testing.T) {
+	calls.Store(0)
+	got := run(t, testServer(),
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"logs","arguments":{"app":"hriste-prod","app":"pharmacy"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"logs","arguments":{"app":"pharmacy","App":"hriste"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"logs","Name":"rollout_restart","arguments":{"app":"pharmacy"}}}`,
+		`{"jsonrpc":"2.0","id":4,"Method":"tools/call","params":{"name":"logs","arguments":{"app":"pharmacy"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"logs","Arguments":{"app":"pharmacy"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"logs","arguments":{"app":"pharmacy"},"extra":1}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","x":1,"params":{"name":"logs","arguments":{"app":"pharmacy"}}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"logs","arguments":{"app":"pharmacy","\u017fince":"1h"}}}`,
+		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"can","arguments":{"action":"logs","APP":"pharmacy"}}}`,
+		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"logs","arguments":{"app":"pharmacy"}}}`,
+	)
+	for i := 1; i <= 9; i++ {
+		id := fmt.Sprint(i)
+		m := got[id]
+		if m == nil {
+			m = got["null"] // an envelope refused before its id was read
+		}
+		if m == nil || (m["error"] == nil && !isErr(m)) {
+			t.Errorf("case %d was read laxly: %v", i, got[id])
+		}
+	}
+	if isErr(got["10"]) || calls.Load() != 1 {
+		t.Fatalf("only the exact request may run: calls %d, %v", calls.Load(), got["10"])
+	}
+}
+
+func TestAnEnvelopeReadLaxlyIsNeverRun(t *testing.T) {
+	for _, line := range []string{
+		`{"jsonrpc":"2.0","id":4,"Method":"tools/call","params":{"name":"logs","arguments":{"app":"pharmacy"}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","x":1,"params":{"name":"logs","arguments":{"app":"pharmacy"}}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","method":"ping","params":{"name":"logs","arguments":{"app":"pharmacy"}}}`,
+	} {
+		calls.Store(0)
+		got := run(t, testServer(), line)
+		if got["null"]["error"] == nil || calls.Load() != 0 {
+			t.Errorf("%s: %v, calls %d", line, got, calls.Load())
+		}
 	}
 }

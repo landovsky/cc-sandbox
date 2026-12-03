@@ -39,5 +39,26 @@ t "the wrap unit runs as ccsbx-mcp-NAME and runs ccsbx mcp wrap NAME" bash -c 'g
 t "the socket dir is the one the endpoint dials (/run/ccsbx-mcp-wrap-NAME)" bash -c 'grep -qx "RuntimeDirectory=ccsbx-mcp-wrap-%i" "$1" && grep -q "/run/ccsbx-mcp-wrap-NAME/mcp.sock" "$2"' _ "$wunit" "$tmp/help"
 t "the wrap unit holds no capabilities" bash -c 'grep -qx "CapabilityBoundingSet=" "$1" && grep -qx "NoNewPrivileges=yes" "$1"' _ "$wunit"
 t "a --wrap name that isn't a server name, or too long for a user name, is refused" bash -c '! "$1" --wrap "a;b" && ! "$1" --wrap abcdefghijklmnopqrstuvw' _ "$ins"
+mkdir -p "$tmp/bin"
+cat > "$tmp/bin/docker" <<'EOD'
+#!/bin/sh
+case "$*" in
+  *IPAM*) echo "172.31.250.1 fd00::1 ";;
+  *.Id*) echo "0123456789abcdef0123";;
+  *bridge.name*) echo "br-ccsbxdoors";;
+esac
+EOD
+chmod +x "$tmp/bin/docker"
+PATH="$tmp/bin:$PATH" "$ins" --fenced --keyring /dev/null > "$tmp/dry-fenced" 2>&1
+t "--fenced listens on the ccsbx-doors IPv4 gateway, port 8083" grep -qx "  CCSBX_MCP_LISTEN=172.31.250.1:8083" "$tmp/dry-fenced"
+t "--fenced: the only inbound hole is the bridge to the gateway port" grep -qx "ufw allow in on br-ccsbxdoors to 172.31.250.1 port 8083 proto tcp comment ccsbx-doors -> MCP endpoint (step 7)" "$tmp/dry-fenced"
+t "--fenced: revocations come in on loopback 8093, which hostd's revoke_doors must list" bash -c 'grep -qx "  CCSBX_MCP_OWNER_LISTEN=127.0.0.1:8093" "$1" && grep -q "revoke_doors += http://127.0.0.1:8093" "$1"' _ "$tmp/dry-fenced"
+t "--fenced: state sits in the unit's own StateDirectory" bash -c 'grep -q "STATE=/var/lib/ccsbx-mcp/" "$1" && grep -qx "StateDirectory=ccsbx-mcp" "$2"' _ "$tmp/dry-fenced" "$unit"
+t "--fenced: every CCSBX_MCP_* it writes is a flag ccsbx mcp --help lists" bash -c '
+  for v in $(grep -o "CCSBX_MCP_[A-Z_]*=" "$1" | sort -u | sed "s/=\$//; s/^CCSBX_MCP_//"); do
+    f="--$(echo "$v" | tr "A-Z_" "a-z-")"; grep -q -- "$f " "$2" || { echo "missing $f"; exit 1; }
+  done' _ "$tmp/dry-fenced" "$tmp/help"
+t "--fenced says what the root config, signer and hostd need (aud ccsbx-mcp)" grep -q "docker_audiences += ccsbx-mcp" "$tmp/dry-fenced"
+t "--fenced without a key source is refused" bash -c '! "$1" --fenced' _ "$ins"
 echo "1..$n"
 exit $fail

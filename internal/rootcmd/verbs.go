@@ -7,7 +7,10 @@ package rootcmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"github.com/landovsky/cc-sandbox/internal/mcp"
+	"github.com/landovsky/cc-sandbox/internal/profile"
 	"io"
 	"os"
 	"path/filepath"
@@ -138,6 +141,11 @@ func (e *env) run(sid string, tty bool, stdout, stderr io.Writer) (int, error) {
 	if m, b := p.Allows(rec.Spec.Machine, rec.Spec.Billing); !m || !b {
 		return 0, refuse("profile %s is not approved for machine %s with billing %s", p.Name, rec.Spec.Machine, rec.Spec.Billing)
 	}
+	// A granted MCP server must be registered at the endpoint: a managed server that can't be reached
+	// is a silent hole in what the session was approved to do (mcp-layer-path step 7).
+	if err := checkMCPGrants(p, e.cfg.MCPRegistry, e.cfg.mcpURL()); err != nil {
+		return 0, refuse("%v", err)
+	}
 	// the image: a pinned digest, or a candidate digest of ours for an e2e-* profile. Never a tag,
 	// never the dev channel (that is direct mode only).
 	if err := trustedPins(e.cfg.PinsFile, e.cfg.TrustedUID); err != nil {
@@ -197,7 +205,7 @@ func (e *env) run(sid string, tty bool, stdout, stderr io.Writer) (int, error) {
 		e.logf("run %s: image %s carries no client layer (no %s label): no hooks, statusLine or ccf MCP server in this session", sid, image, backend.LayerLabel)
 		fmt.Fprintf(stderr, "ccsbx-root run: image %s carries no client layer: this session has no hooks, statusLine or ccf MCP server\n", image)
 	}
-	res, err := settings.Compile(p, settings.Params{BaseURL: e.cfg.BaseURL, FetchURL: e.cfg.fetchURL(), NoCCF: !hasLayer})
+	res, err := settings.Compile(p, settings.Params{BaseURL: e.cfg.BaseURL, FetchURL: e.cfg.fetchURL(), MCPURL: e.cfg.mcpURL(), NoCCF: !hasLayer})
 	if err != nil {
 		return 0, err
 	}
@@ -697,4 +705,31 @@ func (e *env) chown(path string, uid, gid int) error {
 		return e.d.Chown(path, uid, gid)
 	}
 	return os.Lchown(path, uid, gid)
+}
+
+// checkMCPGrants: every MCP server the profile grants must be registered at the endpoint, and there
+// must be an mcp door to reach it. A managed server that can't be reached is a silent hole in what the
+// session was approved to do (mcp-layer-path step 7).
+func checkMCPGrants(p *profile.Profile, registry, mcpURL string) error {
+	granted := p.MCPServers()
+	if len(granted) > 0 && mcpURL == "" {
+		return fmt.Errorf("profile %s grants MCP servers %v but docker_doors has no mcp door", p.Name, granted)
+	}
+	if len(granted) == 0 {
+		return nil
+	}
+	reg := mcp.Registry{Dir: registry}
+	if err := reg.CheckDir(os.Getuid()); err != nil {
+		return fmt.Errorf("mcp_registry: %v", err)
+	}
+	for _, n := range granted {
+		if _, err := reg.Get(n); err != nil {
+			why := "not registered"
+			if !errors.Is(err, mcp.ErrNotRegistered) {
+				why = "its registry entry is unusable (ccsbx mcp ls says why)" // never quote the file
+			}
+			return fmt.Errorf("profile %s grants MCP server %s, which the endpoint can't serve: %s", p.Name, n, why)
+		}
+	}
+	return nil
 }

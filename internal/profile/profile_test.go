@@ -4,6 +4,7 @@
 package profile
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -83,5 +84,22 @@ func TestShippedE2EProfile(t *testing.T) {
 	}
 	if _, b := p.Allows("hp-ubuntu", "api"); b {
 		t.Fatal("an e2e profile may bill the api")
+	}
+}
+
+// context "the mcp grant list becomes managed-settings keys and endpoint paths"
+func TestMCPGrantNamesAreServerNames(t *testing.T) {
+	base := `{"name":"dev-x","machines":["hp-ubuntu"],"billing":["api"],"memory_mb":1024,"pids":64,"deny":[],"mode":"default","e2e":false,"mcp":%s}`
+	for _, bad := range []string{`["k8s_ops"]`, `["../x"]`, `["k8s-ops","k8s-ops"]`, `[""]`, `["A"]`} {
+		if _, err := Parse([]byte(fmt.Sprintf(base, bad))); err == nil {
+			t.Errorf("mcp %s accepted", bad)
+		}
+	}
+	p, err := Parse([]byte(fmt.Sprintf(base, `["ccf","k8s-ops"]`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.GrantsMCP("k8s-ops") || p.GrantsMCP("ccf") || p.GrantsMCP("other") {
+		t.Fatal("GrantsMCP: ccf is never behind the endpoint; only listed servers are granted")
 	}
 }

@@ -6,8 +6,11 @@
 # CCSBX_MCP_* (see `ccsbx mcp --help`), so changing one never means editing this file.
 [Unit]
 Description=ccsbx MCP endpoint (proxy to registered MCP servers, policy check per tools/call, logged)
-After=network-online.target
+# docker: the fenced listener binds the ccsbx-doors bridge gateway, which exists only once docker is up
+After=network-online.target docker.service
 Wants=network-online.target
+# keep retrying while the doors bridge is missing, never give up for good
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -16,7 +19,7 @@ Group=ccsbx-mcp
 EnvironmentFile=/etc/ccsbx/mcp.env
 ExecStart=/usr/local/bin/ccsbx mcp serve
 Restart=on-failure
-RestartSec=2
+RestartSec=5
 StateDirectory=ccsbx-mcp
 StateDirectoryMode=0700
 LogsDirectory=ccsbx-mcp

@@ -9,7 +9,7 @@
 # images are untagged and stay as dangling images).
 #
 #   tests/image-test.sh <rule> <allow|block>
-#   rules: image-no-secret image-claude-pin image-git-shim image-hardening
+#   rules: image-no-secret image-claude-pin image-git-shim image-hardening image-ruby
 #   tests/image-test.sh --help
 #
 # Environment: CCSBX_TEST_IMAGE (default ccsbx-fence:dev; build it with image/build.sh).
@@ -340,6 +340,63 @@ EOF
 ); must_be_red "no python3 for the client layer" "$id" hardening_check
   hardening_check "$IMG" > "$WORK/h.out" 2>&1 || fail "the real image failed: $(cat "$WORK/h.out")"
   ok "each hardening check went red on its bad image and the real image passes"
+}
+
+# ---- image-ruby ----------------------------------------------------------------------------
+# FD5: the fence must build and test a Rails app (kopernici-web) with the root fs read-only. So ruby is
+# the version pinned in image/ruby.pins (RUBY_IMAGE's tag), gems go to the per-node home (GEM_HOME under
+# /home/agent, the only writable place the backend gives besides the worktree), and a C extension that
+# needs libyaml (psych's case) compiles and loads there. Run as the fence runs: uid 10001, read-only,
+# the home a tmpfs here (exec allowed, as the real bind mount is).
+ruby_pin_version() { sed -n 's/^RUBY_IMAGE=.*ruby:\([0-9][0-9.]*\)-.*/\1/p' "$HERE/image/ruby.pins" | tail -1; }
+ruby_check() {
+  local img=$1 o want
+  want=$(ruby_pin_version); [ -n "$want" ] || { echo "no ruby version in image/ruby.pins RUBY_IMAGE"; return 1; }
+  o=$(docker run --rm --read-only --tmpfs /tmp:rw,nosuid,nodev --tmpfs /home/agent:rw,exec,uid=10001,gid=10001 -e HOME=/home/agent "$img" sh -c '
+    ruby -v; bundle -v; echo "gemdir=$(gem env gemdir)"
+    ruby -ryaml -ropenssl -rzlib -e "puts \"enc=#{Encoding.default_external} libyaml=#{Psych::LIBYAML_VERSION}\""
+    mkdir -p "$HOME/ext" && cd "$HOME/ext" || exit 1
+    printf "require \"mkmf\"\nabort \"no yaml.h\" unless have_header(\"yaml.h\")\ncreate_makefile(\"fd5\")\n" > extconf.rb
+    printf "#include <ruby.h>\nvoid Init_fd5(void) { rb_define_global_const(\"FD5\", INT2FIX(5)); }\n" > fd5.c
+    ruby extconf.rb >ext.log 2>&1 && make >>ext.log 2>&1 && ruby -I. -rfd5 -e "puts \"ext=#{FD5}\"" || tail -3 ext.log' 2>&1) || { echo "ruby check could not run: $(echo "$o" | tail -2)"; return 1; }
+  echo "$o" | grep -q "^ruby $want " || { echo "ruby is not the pinned $want: $(echo "$o" | head -1)"; return 1; }
+  echo "$o" | grep -q '^Bundler version ' || { echo "no bundler"; return 1; }
+  echo "$o" | grep -qx 'gemdir=/home/agent/.gems' || { echo "gems do not go to /home/agent/.gems: $(echo "$o" | grep '^gemdir=')"; return 1; }
+  echo "$o" | grep -q '^enc=UTF-8 libyaml=' || { echo "ruby is not UTF-8 or cannot load yaml/openssl/zlib: $(echo "$o" | grep -m1 -v -e '^ruby ' -e '^Bundler' -e '^gemdir')"; return 1; }
+  echo "$o" | grep -qx 'ext=5' || { echo "a C extension (with yaml.h) does not build and load in the home: $(echo "$o" | tail -2 | tr '\n' ' ')"; return 1; }
+  return 0
+}
+image_ruby_allow() { local o; o=$(ruby_check "$IMG") || fail "$o"; ok "ruby $(ruby_pin_version) + bundler, UTF-8, gems in /home/agent/.gems, a libyaml C extension builds and loads under a read-only root"; }
+image_ruby_block() {
+  local id
+  id=$(build_bad <<'EOF'
+FROM @IMG@
+USER 0
+RUN rm /usr/local/bin/ruby
+USER 10001
+EOF
+); must_be_red "no ruby" "$id" ruby_check
+  id=$(build_bad <<'EOF'
+FROM @IMG@
+ENV GEM_HOME=/usr/local/bundle
+EOF
+); must_be_red "GEM_HOME inside the read-only image" "$id" ruby_check
+  id=$(build_bad <<'EOF'
+FROM @IMG@
+USER 0
+RUN rm /usr/bin/gcc
+USER 10001
+EOF
+); must_be_red "no C compiler" "$id" ruby_check
+  id=$(build_bad <<'EOF'
+FROM @IMG@
+USER 0
+RUN rm /usr/include/yaml.h
+USER 10001
+EOF
+); must_be_red "no libyaml headers" "$id" ruby_check
+  ruby_check "$IMG" > "$WORK/r.out" 2>&1 || fail "the real image failed: $(cat "$WORK/r.out")"
+  ok "each ruby check went red on its bad image and the real image passes"
 }
 
 fn=$(echo "${RULE}_${TWIN}" | tr '-' '_')

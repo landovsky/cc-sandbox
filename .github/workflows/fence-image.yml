@@ -1,5 +1,5 @@
 # fence-image.yml: builds the fence image `ccsbx-fence` for linux/amd64 and linux/arm64 from image/
-# (the same pins, the same Dockerfile as image/build.sh), pushes it to ghcr.io/landovsky/ccsbx-fence,
+# (the same pins, image/pins.env + image/ruby.pins, the same Dockerfile as image/build.sh), pushes it to ghcr.io/landovsky/ccsbx-fence,
 # runs the image tests against what was pushed, and only then writes the digest down as a candidate.
 # It exists because Gate M's pins.Check accepts only OUR repo, by digest, and a local build has no such
 # digest (plan §3 U1a, R19). The digest is the artifact: nothing refers to the image by tag.
@@ -45,8 +45,9 @@ jobs:
           set -eu
           {
             echo 'args<<PINS_EOF'
-            # every KEY=VALUE of image/pins.env except BASE_DIFF_ID (a test input, not a build arg)
-            grep -Ev '^(#|$|BASE_DIFF_ID=)' image/pins.env
+            # every KEY=VALUE of image/pins.env and image/ruby.pins except BASE_DIFF_ID (a test input,
+            # not a build arg); -h: no file-name prefix
+            grep -hEv '^(#|$|BASE_DIFF_ID=)' image/pins.env image/ruby.pins
             echo 'PINS_EOF'
           } >> "$GITHUB_OUTPUT"
 
@@ -131,6 +132,13 @@ jobs:
           tests/image-test.sh image-hardening allow
           tests/image-test.sh image-hardening block
 
+      - name: "T:image-ruby"
+        run: |
+          set -eu
+          export CCSBX_TEST_IMAGE=ccsbx-fence:candidate
+          tests/image-test.sh image-ruby allow
+          tests/image-test.sh image-ruby block
+
       # Only reached when every step above passed: this is what makes the digest a candidate.
       - name: Write the candidate digest
         env:
@@ -144,7 +152,7 @@ jobs:
             echo "\`$(cat digest.txt)\`"
             echo
             echo "linux/amd64 and linux/arm64, built from \`${GITHUB_SHA}\`, tests green on amd64"
-            echo "(image-no-secret, image-claude-pin, image-git-shim, image-hardening)."
+            echo "(image-no-secret, image-claude-pin, image-git-shim, image-hardening, image-ruby)."
             echo "arm64 is built but not run by these tests."
           } >> "$GITHUB_STEP_SUMMARY"
 

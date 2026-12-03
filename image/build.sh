@@ -1,6 +1,6 @@
 #!/bin/sh
-# image/build.sh: build the fence image from image/pins.env (plan §3 U1a). It exists so that the pins
-# live in one file and reach the Dockerfile only as build args; run it from anywhere.
+# image/build.sh: build the fence image from image/pins.env + image/ruby.pins (plan §3 U1a). It exists
+# so that the pins live in pins files and reach the Dockerfile only as build args; run it from anywhere.
 #
 #   image/build.sh                       build ccsbx-fence:dev for this machine's architecture
 #   image/build.sh --tag NAME            another tag
@@ -12,7 +12,8 @@
 #                                        and it does not check the BASE digest.
 #   image/build.sh --help
 # Environment: CCSBX_IMAGE_TAG (default ccsbx-fence:dev); CCSBX_PINS_FILE (default image/pins.env;
-# a TEST override: a warning is printed when it is set). Builds only; never pushes.
+# a TEST override: a warning is printed when it is set; image/ruby.pins is always read too).
+# Builds only; never pushes.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 tag=${CCSBX_IMAGE_TAG:-ccsbx-fence:dev}
@@ -22,7 +23,7 @@ platform=""
 check=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     --tag) tag=$2; shift 2;;
     --platform) platform=$2; shift 2;;
     --check-pins) check=1; shift;;
@@ -31,14 +32,16 @@ while [ $# -gt 0 ]; do
 done
 
 # pin NAME: the value of NAME in the pins file (parsed, never sourced: the file is data).
-pin() { sed -n "s/^$1=//p" "$pins" | tail -1; }
+pin() { sed -n "s/^$1=//p" "$pins" "$here/ruby.pins" | tail -1; }
 
 args=""
 # `|| [ -n "$k" ]`: a last line without a trailing newline is still read.
-while IFS='=' read -r k v || [ -n "$k" ]; do
-  case "$k" in ''|\#*|BASE_DIFF_ID) continue;; esac   # BASE_DIFF_ID is for the tests, not a build arg
-  args="$args --build-arg $k=$v"
-done < "$pins"
+for f in "$pins" "$here/ruby.pins"; do
+  while IFS='=' read -r k v || [ -n "$k" ]; do
+    case "$k" in ''|\#*|BASE_DIFF_ID) continue;; esac   # BASE_DIFF_ID is for the tests, not a build arg
+    args="$args --build-arg $k=$v"
+  done < "$f"
+done
 
 if [ "$check" = 1 ]; then
   base=$(pin CLAUDE_URL_BASE); ver=$(pin CLAUDE_VERSION)
@@ -55,6 +58,10 @@ if [ "$check" = 1 ]; then
   else
     echo "DIFF apt snapshot $snap is not reachable"; bad=1
   fi
+  case "$(pin RUBY_IMAGE)" in
+    *:*@sha256:????????????????????????????????????????????????????????????????) echo "ok   RUBY_IMAGE is pinned by digest (not checked against the registry)";;
+    *) echo "DIFF RUBY_IMAGE is not <name>:<tag>@sha256:<64 hex>: '$(pin RUBY_IMAGE)'"; bad=1;;
+  esac
   exit $bad
 fi
 

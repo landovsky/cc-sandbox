@@ -51,6 +51,7 @@ and immutable records. Superseded notes and raw evidence stay in the repo but ar
 | [`docs/cc-unified-model-cc-flow.md`](docs/cc-unified-model-cc-flow.md) | Unified model v2.4, doc 3: CC Flow / cc-tree as a client of the fence. |
 | [`docs/cc-unified-model-tiers.md`](docs/cc-unified-model-tiers.md) | Unified model v2.4, doc 2: the tier profiles (what each tier of session may reach). |
 | [`docs/cc-unified-model.md`](docs/cc-unified-model.md) | Unified model v2.4, doc 1: the threats, the security contract and its invariants for fenced agent sessions. |
+| [`docs/policy-server.md`](docs/policy-server.md) | Design of ccsbx-policy: its own uid and Go module, Cedar (cedar-go) policies an agent proposes through hostd, approved only with a TOTP code from Tomas's phone, stored bound to the session pass (sid, gen), every step audited; the decide API the MCP endpoint asks; templates, escalation, quotas, fail-closed. |
 
 ### reference — how a built piece works or what contract it honours, true of the code today
 
@@ -59,8 +60,8 @@ and immutable records. Superseded notes and raw evidence stay in the repo but ar
 | [`config/machines/README.md`](config/machines/README.md) | The trusted-key list: one <machine>.json per machine that may sign session tokens, and the ccsbx machines recipes. |
 | [`docs/architecture.md`](docs/architecture.md) | One short walkthrough of the whole cc-sandbox system: the picture, each component's role, state, contract and open decisions, the fenced day, what to read next, and the jargon. |
 | [`docs/ccf-layer.md`](docs/ccf-layer.md) | The ccf client layer in the fence (hooks, statusline, MCP tools): what it is and how it reaches the fence image. |
-| [`docs/mcp-endpoint.md`](docs/mcp-endpoint.md) | What `ccsbx mcp` does today (built, not installed): the /mcp/<name> proxy, the policy check on every tools/call, the log, the decide API agreed with the policy server, and the build decisions with their reasons. |
 | [`docs/m2c-remote-start.md`](docs/m2c-remote-start.md) | M2c contract rev 2: POST /v1/sessions on a target machine's daemon, the request and every reply shape. |
+| [`docs/mcp-endpoint.md`](docs/mcp-endpoint.md) | What `ccsbx mcp` does today (built, not installed): the /mcp/<name> proxy, the policy check on every tools/call, the log, the decide API agreed with the policy server, and the build decisions with their reasons. |
 | [`docs/relay-mint-spec.md`](docs/relay-mint-spec.md) | ccsbx-root relay-mint: how root registers a session generation's public key on the hub so hostd never holds the hub admin secret. |
 
 ### runbook — operational how-to (manual procedures, deploy, debug, backups, topology)

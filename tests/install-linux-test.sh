@@ -29,7 +29,7 @@ fx() {                                   # fx NAME → a fresh fake root with su
   for b in ccsbx-root ccsbx-hostd ccsbx-signer ccsbx; do echo "bin $b" > "$d/dist/$b"; done
   (cd "$d/dist" && sha256sum ccsbx-root ccsbx-hostd ccsbx-signer ccsbx > SHA256SUMS)
   printf 'hub-secret-value-not-printed\n' > "$d/hubsecret"
-  mkdir -p "$d/root/etc/ccsbx"; printf 'sbp1.hostd-token-not-printed\n' > "$d/root/etc/ccsbx/hostd-hub.token"   # minted by the hub admin, before
+  mkdir -p "$d/root/etc/ccsbx"; printf 'sbp1.hostd-token-not-printed\n' > "$d/root/etc/ccsbx/hostd-hub.token"; chmod 0600 "$d/root/etc/ccsbx/hostd-hub.token"   # minted by the hub admin, before
   printf 'id\tstate\twhat\taction\nA5\tdone\trunners\tmoved\nB-x\tdropped\tx\tgone\n' > "$d/p15.tsv"
   echo "$d"
 }
@@ -699,13 +699,14 @@ t "F5: …and check notes it instead of failing" bash -c 'grep -q "^note  hostd.
 d="$(fx f5m)"; rm "$d/root$tokf"; ins "$d" install --yes >/dev/null 2>"$d/err"; rc=$?
 t "F5: --hub-url with no minted token is refused (exit 3), nothing changed, and the message says where to mint it" \
   bash -c '[ "$1" -eq 3 ] && [ ! -e "$2/rec/cmds" ] && grep -q "hostd-hub.token is missing" "$2/err" && grep -q "install-sitting.md Phase 7" "$2/err"' _ "$rc" "$d"
-for case in empty not-sbp1 the-hub-secret a-symlink over-4KiB; do
+for case in empty not-sbp1 the-hub-secret a-symlink over-4KiB world-writable; do
   d="$(fx f5b)"; f="$d/root$tokf"
   case "$case" in
     empty) : > "$f" ;;
     not-sbp1) printf 'sbp1x.not-a-principal-token\n' > "$f" ;;
     the-hub-secret) printf 'hub-secret-value-not-printed\n' > "$f" ;;
     a-symlink) rm "$f"; printf 'sbp1.hostd-token-not-printed\n' > "$d/elsewhere"; ln -s "$d/elsewhere" "$f" ;;
+    world-writable) chmod 0666 "$f" ;;
     over-4KiB) { printf 'sbp1.'; head -c 5000 /dev/zero | tr '\0' a; echo; } > "$f" ;;
   esac
   ins "$d" install --yes >/dev/null 2>"$d/err"; rc=$?

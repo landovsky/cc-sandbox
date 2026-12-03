@@ -216,6 +216,7 @@ except OSError as e:
 st = os.fstat(fd)
 if not stat.S_ISREG(st.st_mode): sys.stderr.write("not a regular file\n"); sys.exit(3)
 if st.st_uid != 0 and len(sys.argv) < 3: sys.stderr.write("not owned by root (mint it with sudo install, see --help)\n"); sys.exit(3)
+if st.st_mode & 0o022: sys.stderr.write("writable by its group or others (mint it with sudo install -m 0600)\n"); sys.exit(3)
 if st.st_size > 4096: sys.stderr.write("larger than 4 KiB\n"); sys.exit(3)
 b = os.read(fd, 4097).split(b"\n", 1)[0].rstrip(b"\r")
 if not re.fullmatch(rb"sbp1\.[\x21-\x7e]{11,4091}", b): sys.stderr.write("its first line is not a hub principal token (sbp1.…)\n"); sys.exit(3)'

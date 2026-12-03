@@ -94,6 +94,9 @@ var toolNameRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 // Validate checks the convention: action names, typed args, at least one Entity arg per tool, and
 // no tool named "can".
 func (s *Server) Validate() error {
+	if len(s.Tools) == 0 {
+		return errors.New("a server needs at least one tool")
+	}
 	seen := map[string]bool{}
 	for _, t := range s.Tools {
 		if !toolNameRe.MatchString(t.Name) || t.Name == "can" || seen[t.Name] {
@@ -183,7 +186,7 @@ func (s *Server) toolList() []any {
 }
 
 // checkArgs refuses unknown arguments, wrong types, values outside an enum and missing required ones.
-// only, when set, limits the accepted arguments to the Entity ones (for `can`).
+// entityOnly limits the accepted arguments to the Entity ones (for `can`).
 func checkArgs(args []Arg, got map[string]any, entityOnly bool) error {
 	decl := map[string]Arg{}
 	for _, a := range args {
@@ -312,7 +315,14 @@ func (s *Server) can(ctx context.Context, args map[string]any) any {
 	}
 	v := Unverified("this server can't check " + action)
 	if t.Can != nil {
-		v = t.Can(ctx, entity)
+		func() {
+			defer func() {
+				if recover() != nil {
+					v = Unverified("the check for " + action + " failed")
+				}
+			}()
+			v = t.Can(ctx, entity)
+		}()
 	}
 	if v.Verdict != "yes" && v.Verdict != "no" {
 		v.Verdict = "unverified" // anything else is not a yes
@@ -321,41 +331,134 @@ func (s *Server) can(ctx context.Context, args map[string]any) any {
 	return map[string]any{"content": []any{map[string]any{"type": "text", "text": string(b)}}, "structuredContent": v, "isError": false}
 }
 
-// ServeStdio reads newline-delimited JSON-RPC from in and writes replies to out until in ends or ctx
-// is done. Requests are answered concurrently; writes are serialised.
+// MaxLine bounds one request; a longer line is discarded with a -32600 reply and serving goes on.
+const MaxLine = 8 << 20
+
+// MaxInFlight bounds the requests handled at once; past it, reading waits.
+const MaxInFlight = 32
+
+// ServeStdio reads newline-delimited JSON-RPC from in and writes replies to out until in ends, ctx is
+// done or out fails. Requests are answered concurrently (so Call and Can must be safe for concurrent
+// use), at most MaxInFlight at a time; writes are serialised. A panic in Call or Can is that call's
+// error (Can: "unverified"), never the server's end.
 func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) error {
 	if err := s.Validate(); err != nil {
 		return err
 	}
-	sc := bufio.NewScanner(in)
-	sc.Buffer(make([]byte, 64<<10), 8<<20)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var mu sync.Mutex
 	var wg sync.WaitGroup
+	var werr error
 	enc := json.NewEncoder(out)
 	write := func(v any) {
 		mu.Lock()
 		defer mu.Unlock()
-		enc.Encode(v)
-	}
-	for sc.Scan() && ctx.Err() == nil {
-		var m rpcMsg
-		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
-			write(map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32700, "message": "parse error"}})
-			continue
-		}
-		wg.Add(1)
-		go func(m rpcMsg) {
-			defer wg.Done()
-			if r := s.handle(ctx, &m); r != nil {
-				write(r)
+		if werr == nil {
+			if werr = enc.Encode(v); werr != nil {
+				cancel()
 			}
-		}(m)
+		}
+	}
+	lines := make(chan []byte)
+	rerr := make(chan error, 1)
+	go func() { // the reader: stdin can't be interrupted, so ctx is watched below, not here
+		r := bufio.NewReaderSize(in, 64<<10)
+		for {
+			line, over, err := readLine(r)
+			if over {
+				line = []byte("\x00over")
+			}
+			if len(bytes.TrimSpace(line)) > 0 {
+				select {
+				case lines <- line:
+				case <-ctx.Done():
+					rerr <- nil
+					return
+				}
+			}
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					err = nil
+				}
+				rerr <- err
+				return
+			}
+		}
+	}()
+	sem := make(chan struct{}, MaxInFlight)
+	var result error
+loop:
+	for {
+		select {
+		case <-ctx.Done():
+			break loop
+		case err := <-rerr:
+			result = err
+			break loop
+		case line := <-lines:
+			if string(line) == "\x00over" {
+				write(map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32600, "message": "request too large"}})
+				continue
+			}
+			var m rpcMsg
+			if err := json.Unmarshal(line, &m); err != nil {
+				write(map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32700, "message": "parse error"}})
+				continue
+			}
+			if m.Method == "" {
+				continue // a client's response or junk without a method: nothing to answer
+			}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				break loop
+			}
+			wg.Add(1)
+			go func(m rpcMsg) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if r := s.safeHandle(ctx, &m); r != nil {
+					write(r)
+				}
+			}(m)
+		}
 	}
 	wg.Wait()
-	if err := sc.Err(); err != nil && !errors.Is(err, io.EOF) {
-		return err
+	mu.Lock()
+	defer mu.Unlock()
+	if result == nil {
+		result = werr
 	}
-	return nil
+	return result
+}
+
+// safeHandle turns a panic in a tool into that request's error.
+func (s *Server) safeHandle(ctx context.Context, m *rpcMsg) (out any) {
+	defer func() {
+		if p := recover(); p != nil {
+			out = map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32603, "message": "internal error in the tool"}}
+		}
+	}()
+	return s.handle(ctx, m)
+}
+
+// readLine reads one line of at most MaxLine bytes; over reports a longer one (discarded).
+func readLine(r *bufio.Reader) (line []byte, over bool, err error) {
+	for {
+		frag, e := r.ReadSlice('\n')
+		if !over {
+			if len(line)+len(frag) > MaxLine {
+				over, line = true, nil
+			} else {
+				line = append(line, frag...)
+			}
+		}
+		if e == bufio.ErrBufferFull {
+			continue
+		}
+		return line, over, e
+	}
 }
 
 func bytesReader(b []byte) io.Reader { return bytes.NewReader(b) }

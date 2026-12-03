@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 var calls atomic.Int32
@@ -171,5 +172,47 @@ func TestTheConventionIsEnforcedAtStart(t *testing.T) {
 		if err := (&Server{Name: "s", Tools: []Tool{tl}}).ServeStdio(context.Background(), strings.NewReader(""), io.Discard); err == nil {
 			t.Errorf("accepted: %s", why)
 		}
+	}
+}
+
+// Review of 7a39888 (MUST): one panicking check or tool, or one huge line, must not end the server
+// every caller shares.
+func TestOneBadRequestDoesNotEndTheServer(t *testing.T) {
+	s := testServer()
+	s.Tools = append(s.Tools, Tool{Name: "boom", Args: []Arg{{Name: "app", Type: "string", Entity: true}},
+		Call: func(context.Context, map[string]any) (string, error) { panic("call") },
+		Can:  func(context.Context, map[string]any) Verdict { panic("can") }})
+	got := run(t, s,
+		call("1", "can", `{"action":"boom","entity":{"app":"a"}}`),
+		call("2", "boom", `{"app":"a"}`),
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"logs","arguments":{"app":"`+strings.Repeat("x", 9<<20)+`"}}}`,
+		``,
+		`{"jsonrpc":"2.0","id":4,"method":"ping"}`,
+	)
+	if v := verdictOf(t, got["1"]); v.Verdict != "unverified" {
+		t.Errorf("a check that panics is unverified, not an answer: %+v", v)
+	}
+	if got["2"]["error"] == nil {
+		t.Errorf("a tool that panics: %v", got["2"])
+	}
+	if got["null"]["error"] == nil {
+		t.Errorf("an oversized line gets an error reply: %v", got["null"])
+	}
+	if got["4"]["result"] == nil {
+		t.Fatal("the server stopped serving after a bad request")
+	}
+}
+
+func TestCancellingTheContextStopsAServerWaitingOnStdin(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- testServer().ServeStdio(ctx, pr, io.Discard) }()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("ServeStdio ignored the cancelled context while stdin was idle")
 	}
 }

@@ -21,7 +21,7 @@ Written by cc-sandbox:#45xw on 2026-12-03 from main `a3f6961` (9b checked at `e2
 | Piece | State on 2026-12-03 evening | What it means for you |
 |---|---|---|
 | Gate M step 9b (#2dcd, root timers) | **merged** (`e241b5c`), just before this list | Phase 2 follows gate-m.md step 9b as it is on main. Check: `grep -n '^#* *9b' docs/gate-m.md` prints the heading. |
-| C25 run block (#2ttf) | not written yet; the worktree has no commit | Phase 8 is a slot. The manager pastes the block, or you skip Phase 8. |
+| C25 run block (#2ttf) | **written** (Phase 8): installed mode, a real agent, no docker for you; never run yet | Phase 8 runs only if F2 #6q45 is merged and 55b2 is yes. A9 (manager reply) needs #22rq (F5: hostd on the hub). |
 | Dotfiles `n1-c`, `n1-f`, `n1-g-cc` (#2xq4) | pushed, not merged into dotfiles main (each is 119 commits behind it; `n1-g-cc` is already inside `n1-c`) | Phase 7: the dev manager runs the merge and deploy commands, and you watch. |
 | FD5 Ruby image (#5s5a), FD2 model door (#4fgv), FD3 | **merged** to local main | they get into the install by building from main. The new fence image exists only after you push (Phase 0). |
 | New image digests | **not built**: local main is 12 commits ahead of `origin/main` | They are the FILL-AFTER-PUSH slot in Phase 4. |
@@ -38,7 +38,7 @@ Written by cc-sandbox:#45xw on 2026-12-03 from main `a3f6961` (9b checked at `e2
 - [ ] 7. The dotfiles deploy (#2xq4), with the dev manager
 - [ ] 8. The C25 run (#2ttf)
 
-Time: 0 = 2 min · 1–3 = ~70 min · 4 = 15 min · 5 = 25 min · 6 = 10 min · 7 = 30 min (the dev manager's estimate wins) · 8 = slot. The point of no return is Gate M step 10. If a step fails and its text does not say what to do, stop and send the output to the manager.
+Time: 0 = 2 min · 1–3 = ~70 min · 4 = 15 min · 5 = 25 min · 6 = 10 min · 7 = 30 min (the dev manager's estimate wins) · 8 = 45-60 min. The point of no return is Gate M step 10. If a step fails and its text does not say what to do, stop and send the output to the manager.
 
 Use ONE shell for the whole sitting (steps set `FENCE`, `SIDE`, `GW` and others), in tmux, in `~/git/cc-sandbox` on `main`. After the reboot (Gate M step 12), set the variables again from this page.
 
@@ -287,13 +287,31 @@ If anything in 2–6 breaks a live tool: the dev manager rolls back (runbook §9
 
 Checkpoint: the hub is native, `hub-probe` OK, `check` exits 0, and the live tools work.
 
-## 8. The C25 run (#2ttf) · slot
+## 8. The C25 run (#2ttf) · ~45-60 min, mostly waiting
 
-**C25-BLOCK SLOT:** task #2ttf (session 029098) writes the run block. It is not merged yet. Paste it here, or follow the manager's message.
+**How it gets docker: it doesn't need any.** Tomorrow's run is `e2e/07-workday` in **installed mode** (`e2e/workday-installed`). The fence starts through the real install: `ccsbx start`, then hostd in helper mode, then `ccsbx-root run`, and root drives docker. A **real** Claude Code in the fence, on the real model behind the model door, follows the brief `e2e/workday-brief.txt`. The script only reads evidence you can read: hostd's journal (`ccsbx events`), the door and hostd journals (`journalctl`; you are in `adm`) and GitHub (`gh`). Direct mode (docker as you, the stub as the model) was last night's run. It is not evidence, and after Gate M it does not run for you. Installed mode was written before Gate M and **has never run**: this is its first run.
 
-Two facts to check against the block before you run it:
-- `e2e/07-workday` runs `docker` directly as you (direct mode). After Gate M that fails for you, just like the nightlies in Phase 6. The block must say how it gets docker: helper mode, or `sudo`.
-- A real model under `dev-default` needs the fence digest in `pins.toml` (see 5f). Under `e2e-default` the model is the stub.
+**Before you start, all of these must be true.** If one is not, skip Phase 8 and tell the manager.
+- Phases 4, 5 and 7 are done: the new image, both doors (5f showed a forwarder), the native hub.
+- Main has the fixes for the four bugs C25 found last night: F1+F3 #2a3e and F4 #33cf (merged), and **F2 #6q45**. Without F2 the fence cannot read a linked worktree's git, and the agent's step 2 fails. Check with `git log --oneline main | grep -E '2a3e|33cf|6q45'`: three lines.
+- **55b2 is yes:** the new fence digest is in `pins.toml` (and re-installed to `/etc/ccsbx/pins.toml`). The run uses `dev-default` + `subscription`. Under `e2e-*` the model is the stub, and a stub cannot follow a brief, so **if 55b2 is no, C25 cannot run today.** Do not try the stub instead.
+- **Needs #22rq (F5):** the installer passes `--hub-url` and the hub token file to hostd, and adds the step that mints the token. Without it, the installed hostd is not on the hub: a fenced worker's message to an unfenced manager gets `no_live_session`, and step A9 (message the manager, get the reply) is `not ok`. Check with `git log --oneline main | grep 22rq`, and `systemctl cat ccsbx-hostd | grep -o -- '--hub-url [^ ]*'` must print the hub. If #22rq is not in, you may still run, and A9 is the one expected `not ok`.
+- You decide what the run may change on GitHub: the run pushes a new branch `c25/workday-<stamp>` to `landovsky/kopernici-web` and opens a **draft** PR from it. The branch carries the local-only branch `test/rspec-c25` (the RSpec suite) with it. The run also adds a worktree under `~/wt` and that branch in `~/git/kopernici-web`.
+
+**Run** (one shell, in `~/git/cc-sandbox` on the pushed main):
+
+```
+NODE=$(cc-tree add cc-sandbox:5bb2 --no-derive --title "C25 run $(date +%F)" "C25 e2e run" | awk '/^cc-sandbox:/{print $1;exit}'); echo "$NODE"
+E2E_WORKDAY_MODE=installed E2E_WORKDAY_NODE="$NODE" CCSBX_BIN="$(command -v ccsbx)" e2e/run 07-workday | tee ~/c25-run-$(date +%F).tap
+```
+
+While it runs, the agent messages its manager `cc-sandbox:2f3e` ("C25 workday <stamp>: may I finish?"). **Whoever holds that node must answer**, or the run waits until its timeout (1 h per phase, `E2E_WORKDAY_TIMEOUT`). Watch the agent with `sudo ccsbx-root attach <sid>` (the sid is in the first `ok` line). Leave the pane with tmux's detach, as in gate-m.md step 14.
+
+**PASS looks like:** the last line is `# N passed, 0 skipped …, 0 failed`. Every line is `ok`, and none is a SKIP. The lines go preflight, I1 (start through the install), the restart (A15), then A1–A15, G1 and G2. G1 and G2 are the two known gaps, asserted, not skipped: MCP is ccf only, and a grant gets `not_built`. A `not ok` prints the evidence it saw under it.
+
+**Logs:** the TAP file `~/c25-run-<date>.tap`. The last `#` line names the sid, the branch, the worktree and the log directory (the specs and the stop/prompt output). The rest is in the journals: `journalctl -u ccsbx-egress -u ccsbx-model -u ccsbx-hostd --since -2h | grep <sid>`, and `ccsbx events --after 0` for the agent's verbs.
+
+**Afterwards:** close the draft PR (`gh pr close <url> --delete-branch`), then `git -C ~/git/kopernici-web worktree remove ~/wt/c25-workday-<stamp>`, and `ccsbx stop <sid>` if it still runs. Send the TAP file to the manager.
 
 ## Undo, in one place
 

@@ -56,7 +56,7 @@ KEEP= run_lib 'echo sab3cd9fgh2 >> "$E2E_ROOT/sids"; echo ccsbx-door-77 >> "$E2E
 grep -qx 'rm -f ccsbx-door-77' "$calls"; chk "the egress door container of the run is removed by its exact name" $?
 grep -qx 'network rm ccsbx-e2edoors-77' "$calls" && grep -qx 'network rm ccsbx-e2edoors-77-out' "$calls"; chk "... and its scratch doors and outbound networks after it" $?
 ! grep -q 'network rm bridge\|network rm ccsbx-e2edoors-\*' "$calls"; chk "... and no network that is not of that exact shape (bridge, a glob)" $?
-[ "$(grep -n 'network rm ccsbx-e2edoors-77' "$calls" | cut -d: -f1)" -gt "$(grep -n 'rm -f ccsbx-door-77' "$calls" | cut -d: -f1)" ]; chk "... the network only after its door container is gone" $?
+[ "$(grep -nx 'network rm ccsbx-e2edoors-77' "$calls" | cut -d: -f1)" -gt "$(grep -nx 'rm -f ccsbx-door-77' "$calls" | cut -d: -f1)" ]; chk "... the network only after its door container is gone" $?
 rm -rf "$R"
 
 rm -rf "$bin"

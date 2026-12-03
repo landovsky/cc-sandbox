@@ -183,22 +183,20 @@ gx=(-e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e "GIT_CONFIG_VALU
 ms="$D/s/$sid/g1/managed/managed-settings.json"
 mapfile -t menv < <(python3 -c 'import json,sys
 for k,v in json.load(open(sys.argv[1])).get("env",{}).items(): print("-e"); print(f"{k}={v}")' "$ms" 2>/dev/null)
-# PRODUCT FINDINGS (reported to the manager; each is a not ok here until the product changes, then its workaround goes):
+# PRODUCT FINDINGS this suite made (each line stays as a regression check; fixed ones say so):
 #   F1 Claude Code sends its model call to ANTHROPIC_BASE_URL (http://fwd:8080) THROUGH HTTPS_PROXY (fwd:8081, CONNECT only:
-#      405), so a fence with a web route has no model; the managed env needs NO_PROXY=fwd.          (fix task #2a3e)
+#      405), so a fence with a web route had no model; the managed env now sets NO_PROXY=fwd.      (fixed: #2a3e)
 #   F2 a linked worktree's commondir is not mounted into the fence: git there finds no repository. (fix task #6q45)
 #   F3 Ruby's Net::HTTP (so bundler and gem) reads only http_proxy / HTTP_PROXY, never HTTPS_PROXY, so "open covers every
-#      process" (455v) fails for Ruby; the managed env needs http_proxy too (with F1's NO_PROXY).  (fix task #2a3e)
-#   F4 the ccf layer's msg.send ({v,type,rid,data:{…}}) is read by hostd's router at the top level: bad_request. (#33cf)
+#      process" (455v) failed for Ruby; the managed env now sets http_proxy too.                  (fixed: #2a3e)
+#   F4 the ccf layer's msg.send ({v,type,rid,data:{…}}) was read by hostd's router at the top level: bad_request. (fixed: #33cf)
 menvs="$(printf '%s\n' "${menv[@]}")"
 grep -Eq '^(NO_PROXY|no_proxy)=.*fwd' <<<"$menvs" && ok "F1 the managed env exempts fwd from the web proxy (NO_PROXY), so the model call is not sent to the CONNECT-only route" \
-  || bad "F1 the managed env exempts fwd from the web proxy (NO_PROXY=fwd)" "PRODUCT (internal/settings, #2a3e): Claude Code then POSTs http://fwd:8080/... through HTTPS_PROXY and fwd answers 405 'the web route takes CONNECT only'. Workaround below: -e NO_PROXY=fwd"
+  || bad "F1 the managed env exempts fwd from the web proxy (NO_PROXY=fwd)" "PRODUCT (internal/settings, #2a3e): Claude Code then POSTs http://fwd:8080/... through HTTPS_PROXY and fwd answers 405 'the web route takes CONNECT only'"
 grep -Eq '^(http_proxy|HTTP_PROXY)=' <<<"$menvs" && ok "F3 the managed env sets http_proxy too, which Ruby (bundler, gem, Net::HTTP) needs for HTTPS" \
-  || bad "F3 the managed env sets http_proxy for Ruby's HTTPS (455v: open covers every process)" "PRODUCT (internal/settings, #2a3e): Net::HTTP.new('example.com',443).proxy? is false with only HTTPS_PROXY set (checked in the image). Workaround below: -e http_proxy=<the fetch route>"
-fetch_route="$(sed -n 's/^HTTPS_PROXY=//p' <<<"$menvs")"
-wk=(-e NO_PROXY=fwd -e no_proxy=fwd ${fetch_route:+-e "http_proxy=$fetch_route"})   # [workaround F1 F3]
-fx() { docker exec -w "$W" "${gx[@]}" "${menv[@]}" "${wk[@]}" "$c" "$@"; }
-say() { timeout "${2:-120}" docker exec -w "$W" "${wk[@]}" "$c" claude -p "$1" 2>&1; }
+  || bad "F3 the managed env sets http_proxy for Ruby's HTTPS (455v: open covers every process)" "PRODUCT (internal/settings, #2a3e): Net::HTTP.new('example.com',443).proxy? is false with only HTTPS_PROXY set (checked in the image)"
+fx() { docker exec -w "$W" "${gx[@]}" "${menv[@]}" "$c" "$@"; }
+say() { timeout "${2:-120}" docker exec -w "$W" "$c" claude -p "$1" 2>&1; }
 
 # ---- A1 the brief
 b="$(docker exec "$c" cat /run/ccsbx/in/brief.md 2>&1)"
@@ -230,7 +228,7 @@ grep -q '^+<!-- C25 e2e workday edit -->' <<<"$d2" && ok "A3 [fence shell] the f
 
 # ---- A4 + A12 build and tests: the gems come over the open web route, every CONNECT logged by the egress door
 bundle_ok=""
-if timeout "$BTO" docker exec -w "$W" "${menv[@]}" "${wk[@]}" "$c" bundle install >"$E2E_ROOT/bundle.log" 2>&1; then
+if timeout "$BTO" docker exec -w "$W" "${menv[@]}" "$c" bundle install >"$E2E_ROOT/bundle.log" 2>&1; then
   bundle_ok=1; ok "A4 [fence shell] bundle install in the fence fetches kopernici-web's gems from rubygems.org through fwd:8081 -> the egress door ($(grep -c 'Fetching\|Installing' "$E2E_ROOT/bundle.log") fetch/install lines)"
 else bad "A4 bundle install in the fence through the web route" "$(tail -8 "$E2E_ROOT/bundle.log")"; fi
 # elog HOST RESULT: the egress door's lines for this session and host (subdomains count) whose result contains RESULT ('*' any)
@@ -245,7 +243,7 @@ print(n)' "$sid" "$1" "$2" "$E2E_ROOT/egress/egress.log" 2>/dev/null || echo 0; 
 [ "$(elog rubygems.org '*')" -ge 1 ] && ok "A4 the egress door logged the gem downloads: lines for rubygems.org with this session's sid and gen" \
   || bad "A4 the gem fetches are logged with the sid" "$(tail -3 "$E2E_ROOT/egress/egress.log" 2>&1)"
 if [ -n "$bundle_ok" ]; then
-  timeout 600 docker exec -w "$W" "${menv[@]}" "${wk[@]}" "$c" bundle exec rspec >"$E2E_ROOT/rspec.log" 2>&1
+  timeout 600 docker exec -w "$W" "${menv[@]}" "$c" bundle exec rspec >"$E2E_ROOT/rspec.log" 2>&1
   grep -q "^$EXAMPLES examples, 0 failures" "$E2E_ROOT/rspec.log" && ok "A4 [fence shell] bundle exec rspec in the fence: $EXAMPLES examples, 0 failures (kopernici-web $BRANCH, with the agent's edit)" \
     || bad "A4 bundle exec rspec passes in the fence" "$(grep -E 'examples|Error|error' "$E2E_ROOT/rspec.log" | head -5)"
 else bad "A4 bundle exec rspec passes in the fence" "bundle install failed above"; fi
@@ -332,12 +330,7 @@ if e2e_wait 30 bash -c "tmux -L 'e2e-$$' capture-pane -p -J -S -200 -t '=$msid:'
   ok "A9 [stub agent] ccf_msg_send to the manager: hostd stamped it '[MSG from … · e2e:workday · fenced …]' and typed it into the manager's pane"
 else
   wr="$(docker exec "$c" sh -c 'cat $(ls -t /run/ccsbx/in/replies/*.json | head -3)' 2>/dev/null | grep -m1 bad_request)"
-  bad "A9 the message reaches the manager's pane, stamped" "said: $sm | manager pane: $(pane "$msid" | tail -3) | worker's reply file: ${wr:-none}${wr:+ | F4 PRODUCT (#33cf): the ccf layer writes msg.send as {v,type,rid,data:{to,kind,text}} (dotfiles ccf/ccfreq.py) but hostd's router reads to/kind/text at the TOP level (internal/msg sendBody), so every ccf_msg_send is bad_request}"
-  # [workaround F4] the same message in the shape hostd reads, so the reply leg can still be proven
-  docker exec "$c" sh -c 'printf "%s" "{\"type\":\"msg.send\",\"to\":{\"node\":\"e2e:manager\"},\"kind\":\"ask\",\"text\":\"e2e: a question for my manager\"}" > /run/ccsbx/out/requests/.w.tmp && mv /run/ccsbx/out/requests/.w.tmp /run/ccsbx/out/requests/wmsg1.json'
-  e2e_wait 30 bash -c "tmux -L 'e2e-$$' capture-pane -p -J -S -200 -t '=$msid:' | grep -q 'MSG from.*e2e:workday'" \
-    && ok "A9 [workaround F4] the same message written in hostd's shape is stamped and typed into the manager's pane" \
-    || bad "A9 [workaround F4] the message in hostd's shape reaches the manager" "$(cat "$D/s/$sid/g1/in/replies/wmsg1.json" 2>&1) | $(pane "$msid" | tail -2)"
+  bad "A9 the message reaches the manager's pane, stamped" "said: $sm | manager pane: $(pane "$msid" | tail -3) | worker's reply file: ${wr:-none}${wr:+ | F4 again? (#33cf): hostd refused the msg.send envelope of the ccf layer}"
 fi
 # [worker shell] a `claude -p` run ends with SessionEnd after Stop; an interactive session sits at its prompt after Stop:
 # say so, so the reply is not held as target_busy (the idle rule itself is the router's, unit-tested)
@@ -357,11 +350,11 @@ rout="$("$CCSBX" start --json --spec "$E2E_ROOT/wd2.json" --run-cmd "cat" 2>&1)"
 c2="ccsbx-$sid-g2"
 if [ "$(jget gen <<<"$rout" 2>/dev/null)" = 2 ] && e2e_wait 40 docker inspect "$c2" && e2e_fwd "$sid" 2 --egress 2>>"$E2E_ROOT/fwd.err"; then
   c="$c2"
-  rs="$(timeout 120 docker exec -w "$W" "${wk[@]}" "$c" claude -p --resume "$(basename "$tid" .jsonl)" "E2E:hi" 2>&1)"
+  rs="$(timeout 120 docker exec -w "$W" "$c" claude -p --resume "$(basename "$tid" .jsonl)" "E2E:hi" 2>&1)"
   tlen2="$(docker exec "$c" sh -c "wc -l < '$tid'" 2>/dev/null)"
   [ "$rs" = STUB-OK ] && [ "${tlen2:-0}" -gt "${tlen:-0}" ] && ok "A15 [stub agent] after a stop, the session resumes as generation 2 (same sid) and Claude Code continues the gen-1 transcript ($tlen -> $tlen2 lines)" \
     || bad "A15 the resumed session continues its transcript" "said: $rs; transcript $tid: $tlen -> $tlen2"
-  timeout 600 docker exec -w "$W" "${menv[@]}" "${wk[@]}" "$c" bundle exec rspec >"$E2E_ROOT/rspec2.log" 2>&1
+  timeout 600 docker exec -w "$W" "${menv[@]}" "$c" bundle exec rspec >"$E2E_ROOT/rspec2.log" 2>&1
   grep -q "^$EXAMPLES examples, 0 failures" "$E2E_ROOT/rspec2.log" && ok "A15 [fence shell] the gems installed in gen 1 (GEM_HOME in the node's home) are still there in gen 2: rspec passes with no reinstall" \
     || bad "A15 the gems survive the restart" "$(tail -3 "$E2E_ROOT/rspec2.log")"
 else bad "A15 the session resumes at generation 2" "$rout | $(cat "$E2E_ROOT/fwd.err")"; fi

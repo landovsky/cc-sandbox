@@ -162,6 +162,13 @@ func (e *env) gitVerb(verb, sid string, stderr io.Writer) (hostd.Reply, error) {
 	}
 	var deadline time.Time
 	if verb == "git-commit" {
+		// held to the end of the commit (across the drop: the descriptor stays open): no plain thaw
+		// can unpause the fence under it
+		lf, err := e.commitLock(sid)
+		if err != nil {
+			return hostd.Reply{}, err
+		}
+		defer lf.Close()
 		// the fence must be frozen by `freeze`, for THIS generation, and stay so until the deadline
 		_, gen, until := e.readMarker(sid)
 		if gen != rec.Gen || until.IsZero() {
@@ -178,6 +185,21 @@ func (e *env) gitVerb(verb, sid string, stderr io.Writer) (hostd.Reply, error) {
 		deadline = until.Add(-commitMargin)
 		if !e.now().Before(deadline) {
 			return gitRefused("not_frozen"), nil
+		}
+	}
+	if verb != "git-commit" {
+		// push and PR act for a session that exists: its generation's container is there (running or
+		// frozen). A record alone (hostd writes them) is not enough to publish an owner's branch.
+		docker, err := e.cfg.binary(e.cfg.Docker)
+		if err != nil {
+			return hostd.Reply{}, err
+		}
+		live, err := e.d.NewBackend(docker, e.d.Mounter).Running(backend.Spec{Sid: rec.Sid, Gen: rec.Gen})
+		if err != nil {
+			return hostd.Reply{}, err
+		}
+		if !live {
+			return gitRefused("session_not_running"), nil
 		}
 	}
 	gid, err := e.d.OwnerGid(rec.Uid)
@@ -216,8 +238,8 @@ func (e *env) gitToken() (string, error) {
 	if err != nil {
 		return "", refuse("git_token_file: %v", err)
 	}
-	if st.Mode().Perm()&0o004 != 0 {
-		return "", refuse("git_token_file %s is readable by everyone", p)
+	if st.Mode().Perm()&0o077 != 0 {
+		return "", refuse("git_token_file %s is readable by its group or everyone (want 0400 or 0600)", p)
 	}
 	b, err := os.ReadFile(p)
 	if err != nil {

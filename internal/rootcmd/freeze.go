@@ -46,6 +46,34 @@ var nonceRe = func(s string) bool {
 
 func (e *env) freezeDir() string { return filepath.Join(e.cfg.RunDir, "freeze") }
 
+// commitLock is <run>/freeze/<sid>.lock, held (flock) by git-commit from its freeze check to the end
+// of the commit. A plain thaw is refused while it is held, so no caller can unpause the fence under a
+// commit; only the watchdog's thaw, at a deadline the commit's git has already passed, ignores it.
+func (e *env) commitLock(sid string) (*os.File, error) {
+	if err := e.ensureRunDir(); err != nil {
+		return nil, err
+	}
+	dir := e.freezeDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := trustedFile(dir, e.cfg.TrustedUID, false); err != nil {
+		return nil, refuse("freeze directory: %v", err)
+	}
+	f, err := os.OpenFile(filepath.Join(dir, sid+".lock"), os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if err == syscall.EWOULDBLOCK {
+			return nil, refuse("a commit of session %s is in progress: the fence stays frozen until it ends (or the watchdog's deadline)", sid)
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
 // writeMarker records "<nonce> <gen> <unix time the watchdog thaws>" for sid: root's file in a root-only directory, never a link.
 func (e *env) writeMarker(sid, nonce string, gen int, until time.Time) error {
 	if err := e.ensureRunDir(); err != nil {
@@ -212,6 +240,14 @@ func (e *env) thawCmd() *cli.Command {
 			}
 			if after > 0 {
 				e.sleep(after)
+			}
+			if ifNonce == "" {
+				// a plain thaw (hostd's, or any caller's) never unpauses a fence under a running commit
+				lf, err := e.commitLock(sid)
+				if err != nil {
+					return fail(stderr, "thaw", err)
+				}
+				defer lf.Close()
 			}
 			nonce, gen, _ := e.readMarker(sid)
 			if ifNonce != "" && nonce != ifNonce {

@@ -115,13 +115,55 @@ func TestTheTokenIsRequiredUnlessTheConfigSaysOwner(t *testing.T) {
 		t.Fatal("ran without a credential")
 	}
 	tok := filepath.Join(f.dir, "etc", "github-token")
-	put(t, tok, "github_pat_X\n", 0o644)
 	f = gitFx(t, fmt.Sprintf("git_token_file = %q\n", tok))
-	put(t, tok, "github_pat_X\n", 0o644)
+	put(t, tok, "github_pat_X\n", 0o640) // e.g. root:ccsbx 0440: the service user could read it
 	f.d.Stdin = strings.NewReader(`{"type":"git.push"}`)
-	f.wantRefusedMsg("a token file everyone can read", "readable by everyone", "git-push", "--", sid)
+	f.wantRefusedMsg("a token file its group can read", "readable by its group", "git-push", "--", sid)
 	if _, err := LoadConfigFromString(t, "git_creds = \"both\"\n"); err == nil {
 		t.Fatal("an unknown git_creds was accepted")
+	}
+}
+
+// context (review M1): a hostile caller's plain thaw during git-commit would let the fence race git
+// again; while the commit holds its lock, a plain thaw is refused (only the watchdog, at its deadline,
+// may thaw).
+func TestAPlainThawCannotUnpauseACommit(t *testing.T) {
+	f := gitFx(t, "git_creds = \"owner\"\n")
+	f.call("freeze", "--", sid)
+	held, err := (&env{cfg: f.cfg, d: f.d}).commitLock(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.fb.thaws = nil
+	if c, out := f.call("thaw", "--", sid); c != 2 || !strings.Contains(out, "commit of session") {
+		t.Fatalf("a thaw under a commit: %d %s", c, out)
+	}
+	if len(f.fb.thaws) != 0 || !f.fb.paused[2] {
+		t.Fatal("thawed under a commit")
+	}
+	nonce := f.spawned[0][3]
+	if c, _ := f.call("thaw", "--if-nonce", nonce, "--after", "1s", "--", sid); c != 0 || f.fb.paused[2] {
+		t.Fatal("the watchdog must still thaw at its deadline")
+	}
+	held.Close()
+	// and git-commit itself refuses while another commit holds it
+	f.call("freeze", "--", sid)
+	held, _ = (&env{cfg: f.cfg, d: f.d}).commitLock(sid)
+	f.d.Stdin = strings.NewReader(`{"type":"git.commit","message":"m"}`)
+	if c, out := f.call("git-commit", "--", sid); c != 2 || !strings.Contains(out, "commit of session") || len(f.dropped) != 0 {
+		t.Fatalf("two commits at once: %d %s", c, out)
+	}
+	held.Close()
+}
+
+// context (review M2): a record alone is not a session: push and PR need the generation's container,
+// so a forged record cannot publish an owner's branch.
+func TestPushNeedsTheSessionsContainer(t *testing.T) {
+	f := gitFx(t, "git_creds = \"owner\"\n")
+	f.fb.running = map[int]bool{}
+	c, out := f.gitCall(`{"type":"git.push"}`, "git-push", "--", sid)
+	if r := replyOf(t, out); c != 0 || r["result"].(map[string]any)["code"] != "session_not_running" || len(f.dropped) != 0 {
+		t.Fatalf("%d %s", c, out)
 	}
 }
 

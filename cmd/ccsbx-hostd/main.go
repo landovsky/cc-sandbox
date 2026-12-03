@@ -141,7 +141,7 @@ func app() *cli.App {
 				f.String("image", "ccsbx-fence:dev", "fence image, passed to the pane of a replaced session")
 				f.Bool("git", true, "answer the fence's git.commit / git.push / git.pr requests (FD3, SOLO-ONLY: the host pushes and opens the PR as the OWNER; the company path is the egress door with GitHub App tokens). false: they answer not_built")
 				f.String("git-creds", "token", "direct mode: the credential of git.push / git.pr: token (--git-token-file, the owner's own git/gh config ignored) or owner (hostd's own user's git/gh config; only when written). Helper mode: ccsbx-root's git_creds decides, this flag does not apply")
-				f.String("git-token-file", "", "direct mode, --git-creds token: a scoped GitHub token (fine-grained PAT, Contents RW + Pull requests RW on the session repos; not readable by others), read on every use and given to git/gh only as environment. Unset: push and PR fail no_credential")
+				f.String("git-token-file", "", "direct mode, --git-creds token: a scoped GitHub token (fine-grained PAT, Contents RW + Pull requests RW on the session repos; mode 0400/0600, no group or other access), read on every use and given to git/gh only as environment. Unset: push and PR fail no_credential")
 				f.String("gh", "", "gh binary for git.pr (absolute; default: gh found on PATH once at startup). Not found: git.pr answers not_built")
 				f.Bool("git-pr-draft", false, "open every PR as a draft (the fence may ask for a draft, never for less)")
 				f.String("git-author", "", "commit author/committer name of host commits (default ccsbx)")

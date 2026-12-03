@@ -578,7 +578,7 @@ func (o *Ops) token() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("token file: %v", err)
 	}
-	if st.Mode().Perm()&0o007 != 0 {
+	if st.Mode().Perm()&0o077 != 0 {
 		return "", fmt.Errorf("token file %s is readable by others", o.TokenFile)
 	}
 	b, err := os.ReadFile(o.TokenFile)
@@ -625,16 +625,18 @@ func (o *Ops) repo(ctx context.Context, rec *start.Record) (*repoInfo, string) {
 			return nil, "origin_mismatch"
 		}
 	}
-	ri.branch = rec.Spec.Workdir.Branch
-	if ri.branch == "" {
-		head, err := o.gitHost(ctx, gd, false, "symbolic-ref", "--quiet", "HEAD")
-		if err != nil {
-			return nil, "detached_head"
-		}
-		ri.branch = strings.TrimPrefix(head, "refs/heads/")
-		if ri.branch == head {
-			return nil, "detached_head"
-		}
+	// the branch is the worktree's own HEAD in the host-owned gitdir (the fence cannot move it); a
+	// record that names another branch is refused, never followed (records are written by hostd)
+	head, err := o.gitHost(ctx, gd, false, "symbolic-ref", "--quiet", "HEAD")
+	if err != nil {
+		return nil, "detached_head"
+	}
+	ri.branch = strings.TrimPrefix(head, "refs/heads/")
+	if ri.branch == head {
+		return nil, "detached_head"
+	}
+	if b := rec.Spec.Workdir.Branch; b != "" && b != ri.branch {
+		return nil, "branch_mismatch"
 	}
 	if !branchRe.MatchString(ri.branch) {
 		return nil, "bad_branch"

@@ -333,7 +333,9 @@ func TestPushNeverWritesTheDefaultBranch(t *testing.T) {
 				git(t, f.dir, "--git-dir="+f.remote, "branch", c.def, "main")
 				git(t, f.dir, "--git-dir="+f.remote, "symbolic-ref", "HEAD", "refs/heads/"+c.def)
 			}
-			f.rec.Spec.Workdir.Branch, f.rec.Spec.Workdir.Base = c.branch, c.base
+			// the session's branch is its gitdir's HEAD (the host made the worktree on it)
+			git(t, f.dir, "--git-dir="+f.gitdir, "symbolic-ref", "HEAD", "refs/heads/"+c.branch)
+			f.rec.Spec.Workdir.Base = c.base
 			f.save()
 			before := remoteRef(t, f, "refs/heads/"+c.branch)
 			if r := f.do("p", `{"type":"git.push"}`); code(r) != "protected_branch" {
@@ -432,6 +434,22 @@ func TestTheTokenHelperAnswersOnlyGitHub(t *testing.T) {
 		if out := fill(in); strings.Contains(out, "tok123") {
 			t.Fatalf("%q got the token", in)
 		}
+	}
+}
+
+// context (root review M2): records are hostd's; one naming a branch other than the worktree's own
+// HEAD is refused, so a forged record cannot publish another branch of the owner's.
+func TestPushRefusesARecordNamingAnotherBranch(t *testing.T) {
+	f := setup(t)
+	commitSomething(t, f)
+	git(t, f.repo, "branch", "wip-private", "main")
+	f.rec.Spec.Workdir.Branch = "wip-private"
+	f.save()
+	if r := f.do("p", `{"type":"git.push"}`); code(r) != "branch_mismatch" {
+		t.Fatalf("want branch_mismatch: %+v", r)
+	}
+	if remoteRef(t, f, "refs/heads/wip-private") != "" || remoteRef(t, f, "refs/heads/feature") != "" {
+		t.Fatal("something was pushed")
 	}
 }
 

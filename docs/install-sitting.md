@@ -34,7 +34,7 @@ Written by cc-sandbox:#45xw on 2026-12-03 from main `a3f6961` (9b checked at `e2
 - [ ] 3. Gate M steps 10–14 (the install, the reboot, the ACCEPT), then `Arm!`
 - [ ] 4. Re-install with the new digests (FD2, FD3, FD5): steps 5, 9 and 10 again
 - [ ] 5. The doors: egress (FD4) and model (FD2), with the second setup-token
-- [ ] 5g. Pin the new fence on hp, then one real model answer (only if ❓ 55b2 = yes)
+- [ ] 5g. Pin the new fence on hp, then one real model answer (❓ 55b2 = A)
 - [ ] 6. Nightly self-test registration (C21)
 - [ ] 7. The dotfiles deploy (#2xq4), with the dev manager
 - [ ] 8. The C25 run (#2ttf)
@@ -226,13 +226,13 @@ Expect three lines, with both revoke URLs in `revoke_doors`, and `check` exits 0
 
 **5f. One start with a forwarder:** gate-m.md step 14 once more. What changes: the line `no docker_doors configured: this session has no forwarder` must **not** appear any more. While the pane runs, `sudo docker ps --filter label=ccsbx.role=fwd` shows one `ccsbx-fwd-<sid>-g1`. Stop the session afterwards.
 
-**Known gap, not a failure:** a real model answer inside a fence is not possible yet. `e2e-hello` runs under `e2e-default`, which allows only `billing=stub`, and the model door answers 403 to stub. `dev-default` + `subscription` would get a real answer, but `pins.toml` is empty, so the new fence digest is only a candidate, and a candidate runs only under `e2e-*` profiles. The probe in 5d proves the door-to-Anthropic leg. Step 5g closes this gap if you answer ❓ 55b2 with yes.
+**Known gap, not a failure:** a real model answer inside a fence is not possible yet. `e2e-hello` runs under `e2e-default`, which allows only `billing=stub`, and the model door answers 403 to stub. `dev-default` + `subscription` would get a real answer, but `pins.toml` is empty, so the new fence digest is only a candidate, and a candidate runs only under `e2e-*` profiles. The probe in 5d proves the door-to-Anthropic leg. Step 5g closes this gap (❓ 55b2 = A).
 
 Checkpoint: both door units are active, the probe gave 200, the three root config lines are in place, and a start shows a forwarder.
 
-## 5g. Pin the new fence on hp, then one real model answer · ~25 min · only if ❓ 55b2 = yes
+## 5g. Pin the new fence on hp, then one real model answer · ~25 min · ❓ 55b2 = A (Tomas, 2026-12-04)
 
-If your answer to ❓ cc-sandbox:55b2 is no, skip this step. Then a fenced session gets a real model answer only after the full gate (hp AND future-two green).
+Your answer to ❓ cc-sandbox:55b2 was A: pin on hp only. Both gaps this leaves are in "Known gaps" at the end.
 
 What this does: it promotes the new fence digest from *candidate* (which runs only under `e2e-*` profiles) to *production* (which also runs under `dev-default`). This takes the image gate H2 (invariant 26) one step: H2 asks for a green full suite on hp **and** future-two. future-two has no fence leg yet, so this pin uses `--hosts hp-ubuntu`, and `pins.toml` records that (`promoted = "hp-ubuntu"`).
 
@@ -382,6 +382,11 @@ Checkpoint: the hub is native, `hub-probe` OK, `check` exits 0, and the live too
 Two facts to check against the block before you run it:
 - `e2e/07-workday` runs `docker` directly as you (direct mode). After Gate M that fails for you, just like the nightlies in Phase 6. The block must say how it gets docker: helper mode, or `sudo`.
 - A real model under `dev-default` needs the fence digest in `pins.toml` (5g). Under `e2e-default` the model is the stub.
+
+## Known gaps (accepted by Tomas, ❓ 55b2 = A, 2026-12-04)
+
+- **H2 waiver: future-two is not in the pin.** H2 (invariant 26) asks for a green full suite on hp AND future-two before a digest is production. 5g pins with `--hosts hp-ubuntu` only, because future-two has no fence leg yet. `pins.toml` records it as `promoted = "hp-ubuntu"`. What closes it: a green fence@k8s run on future-two for the same digest. Until then a pod on future-two must not run this pin as if it had passed the full gate.
+- **No root-path run of the rule table.** `ccsbx selftest --root` is only a label (`cmd/ccsbx/selftest.go:70`). The docker twins force `CCSBX_ROOT=direct` and call docker themselves (`tests/fence-test.sh:20`). Only 28 of the 196 rule lines touch the image, and a skipping twin counts as a pass (`internal/rules/run.go:53`). So 5g's evidence is the direct-mode table plus the real root-path starts (4d, 5f), and Tomas attests to it. It is not `evidence=true`. What closes it: a helper-mode twin runner that drives the twins through hostd → `ccsbx-root`. That is new work, not planned yet.
 
 ## Undo, in one place
 

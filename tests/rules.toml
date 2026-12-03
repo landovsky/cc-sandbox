@@ -2115,3 +2115,46 @@ block = "tests/twin-go.sh ./cmd/ccsbx-hostd TestGrantFailsClosedBlock"
 invariants = [14]
 backends = ["unit"]
 where = "any"
+
+# The MCP endpoint (cc-sandbox:#4x62, docs/mcp-endpoint.md, mcp-layer-path steps 7-8). Unit twins: the real
+# forwarder in front of the endpoint's fenced listener in front of a fake MCP server (internal/mcp/fenced_test.go).
+# The same call from a live fence (Claude Code -> fwd -> ccsbx-mcp on hp) needs the install sitting.
+[[rule]]
+id = "mcp-tool-listed"
+title = "a fenced session lists the tools of an MCP server its profile grants, through fwd, with no credential in the fence"
+suite = "doors"
+allow = "tests/twin-go.sh ./internal/mcp TestFencedSessionListsGrantedToolsThroughTheForwarder && tests/twin-go.sh ./internal/settings TestGrantedMCPServersAreManagedAtTheForwardersRoute"
+block = "tests/go-test.sh ./internal/mcp 'TestServerOutsideTheProfileIsRefused$|TestUpstreamAuthChallengeNeverReachesAgent$'"
+invariants = [12, 23]
+backends = ["unit"]
+where = "any"
+
+[[rule]]
+id = "mcp-call-logged"
+title = "every MCP tools/call is decided by the policy check and logged under the session pass's identity (sid, gen, profile), never with argument values; no call runs without its log line"
+suite = "doors"
+allow = "tests/twin-go.sh ./internal/mcp TestFencedCallIsDecidedAndLoggedUnderThePassIdentity"
+block = "tests/go-test.sh ./internal/mcp 'TestNoCallWithoutATrace$|TestCheckerAsksBeforeEveryCall$|TestParserDifferentialsAreRefused$|TestCharsetDifferentialIsRefused$'"
+invariants = [17, 23]
+backends = ["unit"]
+where = "any"
+
+[[rule]]
+id = "mcp-server-outside-profile"
+title = "a fenced session can't reach a registered MCP server its profile doesn't grant, nor reach the endpoint without its pass"
+suite = "doors"
+allow = "tests/twin-go.sh ./internal/mcp TestFencedSessionListsGrantedToolsThroughTheForwarder"
+block = "tests/go-test.sh ./internal/mcp 'TestServerOutsideTheProfileIsRefused$' && tests/twin-go.sh ./internal/rootcmd TestAProfileMayGrantOnlyRegisteredMCPServers"
+invariants = [9, 25]
+backends = ["unit"]
+where = "any"
+
+[[rule]]
+id = "mcp-revoked-session-cut"
+title = "revoking a generation stops its MCP calls: a call whose decision is pending never runs, an open stream is cut within --recheck (5 s), the next call is refused"
+suite = "doors"
+allow = "tests/twin-go.sh ./internal/mcp TestFencedCallIsDecidedAndLoggedUnderThePassIdentity"
+block = "tests/go-test.sh ./internal/mcp 'TestRevokedSessionIsCut$|TestRevokedWhileTheDecisionIsPendingReachesNoServer$'"
+invariants = [9]
+backends = ["unit"]
+where = "any"

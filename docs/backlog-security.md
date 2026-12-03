@@ -24,12 +24,13 @@ public, so no exploit detail here.
 |---|---|---|---|
 | FD3 #2g5r | freeze/thaw: a newer freeze could land between the watchdog's nonce check and its unpause | S | **Fixed** 43e66be, 0adf041 (merge fc0bbd4): one per-sid marker lock around check + (un)pause; the watchdog outwaits a busy lock |
 | FD3 #2g5r | PR title/body: `@mentions` and closing keywords act as the owner (his token) | S | **Fixed** 4b70f0c, 1501c78, 84c60bb: the shared `ParsePR` breaks mentions, issue references and entities with a zero-width space |
-| FD3 #2g5r | Protected branches beyond main/master/base/default (e.g. `release/*`) | S–M | Leave, recommended to the manager: a config list in hostd and root, or GitHub branch protection |
+| FD3 #2g5r | Protected branches beyond main/master/base/default (e.g. `release/*`) | S–M | Backlog (7bab7e): `protect_branches` later; GitHub-side branch protection is Tomas's step |
 | FD3 #2g5r | The owner can read the push token via `/proc` while root pushes as him | S | Leave: accepted for solo (4a3g, his own token); the company tier uses a non-owner uid |
-| FD4 #53ew | No systemd `IPAddressDeny` of private blocks as a second layer for the egress door | S | Leave until after Gate M: needs the doors subnet in an installer drop-in and a live check on hp; it would change what the sitting installs |
-| FD4 #53ew | journald readers (adm) see the hosts and sids the door logs | XS | Leave, recommended: no secret in them; decide file-only logging with the IPAddressDeny change |
+| FD4 #53ew | No systemd `IPAddressDeny` of private blocks as a second layer for the egress door | S | After Gate M (7bab7e adds the task): needs the doors subnet in an installer drop-in and a live check on hp; it would change what the sitting installs |
+| FD4 #53ew | journald readers (adm) see the hosts and sids the door logs | XS | Accepted (7bab7e): no secret in them |
 | FD4 #53ew | Deny list is best effort (IP literal, CDN front) | — | Leave: by design under 455v (open web, every address judged); `--help` says so |
-| fence git #6q45 | A credential in a remote URL in `.git/config` is readable in the fence | M | Leave, recommended to the manager: a design call (refuse the start, or serve a cleaned config) |
+| fence git #6q45 | A credential in a remote URL in `.git/config` is readable in the fence | M | **Fixed** 8a94d00, review fix (7bab7e: build now): start, every generation and ccsbx-root run refuse a config with URL userinfo (ssh user alone passes), an extraheader or a `--file` credential helper. Serving a cleaned copy: backlog |
+| FD3 review | A watchdog that fails to start leaves an earlier freeze's pause with nothing to thaw it | S | **Fixed** 5a685e1, 16a21e5 (merge e0e941b): thawed when no commit holds the lock, else the earlier marker is restored |
 | fence git #6q45 | Direct mode resolves the commondir by path each run, not pinned | — | Leave: accepted, the caller is the owner |
 | FD1 #2y2a | The docker run path builds the token `Sub` without the pod path's owner check | XS | Leave: no impact, `SubParts` refuses a `/`, and `CheckOwner` binds the owner to the caller |
 | N1-R U3b-RC3/RC4 | A delivered message can land in a dialog the human opened at an idle prompt; ready-check and Enter are not atomic | M | Leave: NIT in the review; closes with native-inbox delivery (C0b) |

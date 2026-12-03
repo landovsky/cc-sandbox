@@ -1,0 +1,27 @@
+# ccsbx-memstore-hc-sweep.service — hourly sweep of the healthcheck group (the docker half of tschedule claude-memory-store/healthcheck)
+# Why: Gate M takes tomas out of the docker group; this root unit takes over the docker part of the
+# job and runs the rest as tomas (see /usr/local/libexec/ccsbx-hp-host/memstore --help).
+# Installed by units/hp-host/install; a failure pages devops via ccsbx-hp-notify@.service.
+[Unit]
+Description=ccsbx: claude-memory-store hc-sweep (root, docker)
+After=docker.service
+Wants=docker.service
+OnFailure=ccsbx-hp-notify@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/ccsbx-hp-host/memstore hc-sweep
+TimeoutStartSec=120
+# Root only for docker + setpriv to tomas; the tomas side needs /home and the network (S3, Telegram).
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes

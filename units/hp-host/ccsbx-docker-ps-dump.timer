@@ -1,0 +1,11 @@
+# ccsbx-docker-ps-dump.timer — every 60 s; the HP guardian treats the file as stale after 300 s.
+[Unit]
+Description=ccsbx: docker ps dump every 60 s
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=60s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# memstore-offbox-push — the tomas half of the memory-store nightly backup: push one encrypted dump to
+# MinIO, prove it landed, prune the local cache. Runs AS TOMAS (never root), called by `memstore backup`
+# under `direnv exec <claude-memory-store>` so BACKUP_S3_* come from that repo's .env.enc.
+# Why a copy: scripts/backup-memory-store.sh does docker and the push in one script; root may not run
+# tomas's script, so the docker half moved to `memstore` and this is its push half, same contract
+# (claude-memory-store 5f20ab9: boto3, path-style, ListBucket verify, size must match, keep 3 locally).
+#
+# Usage: memstore-offbox-push FILE.dump.age [--help]
+#   Pushes FILE to s3://$BACKUP_S3_BUCKET/neo4j/<today>.age; exits non-zero on missing creds, failed
+#   upload, missing object or size mismatch (no local-only grace path). Then keeps the newest
+#   MEMSTORE_LOCAL_KEEP (3) neo4j-*.dump.age next to FILE.
+# Env: BACKUP_OFFBOX must be 1 · BACKUP_S3_ENDPOINT BACKUP_S3_ACCESS_KEY BACKUP_S3_SECRET_KEY (required)
+#      BACKUP_S3_BUCKET (default memory-store) · MEMSTORE_LOCAL_KEEP (default 3)
+set -euo pipefail
+case "${1:-}" in ''|-h|--help) sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; [ -n "${1:-}" ]; exit $?;; esac
+log() { printf '%s  %s\n' "$(date -Is)" "$*" >&2; }
+die() { log "FATAL: $*"; exit 1; }
+[ "$(id -u)" != 0 ] || die "refusing to run as root"
+src="$1"
+[ -f "$src" ] || die "no such file: $src"
+[ "${BACKUP_OFFBOX:-0}" = 1 ] || die "BACKUP_OFFBOX is not 1 (the nightly job always pushes)"
+[ -n "${BACKUP_S3_ENDPOINT:-}" ] && [ -n "${BACKUP_S3_ACCESS_KEY:-}" ] && [ -n "${BACKUP_S3_SECRET_KEY:-}" ] \
+  || die "off-box creds/endpoint not set (BACKUP_S3_*)"
+python3 -c "import boto3" 2>/dev/null || die "python3 boto3 not available (needed for off-box push)"
+bucket="${BACKUP_S3_BUCKET:-memory-store}"
+key="neo4j/$(date +%F).age"
+AWS_ACCESS_KEY_ID="$BACKUP_S3_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$BACKUP_S3_SECRET_KEY" \
+BACKUP_ENDPOINT="$BACKUP_S3_ENDPOINT" BACKUP_BUCKET="$bucket" BACKUP_KEY="$key" BACKUP_FILE="$src" \
+python3 - <<'PY_EOF' || die "off-box push failed"
+import os, sys
+import boto3
+from botocore.config import Config
+
+bucket, key, path = os.environ["BACKUP_BUCKET"], os.environ["BACKUP_KEY"], os.environ["BACKUP_FILE"]
+local = os.path.getsize(path)
+s3 = boto3.client(
+    "s3",
+    endpoint_url=os.environ["BACKUP_ENDPOINT"],
+    region_name="us-east-1",
+    config=Config(s3={"addressing_style": "path"}, retries={"max_attempts": 3, "mode": "standard"}),
+)
+try:
+    s3.upload_file(path, bucket, key)
+    objs = s3.list_objects_v2(Bucket=bucket, Prefix=key).get("Contents", [])
+except Exception as e:
+    sys.exit(f"upload/verify of s3://{bucket}/{key} failed: {e}")
+remote = next((o["Size"] for o in objs if o["Key"] == key), None)
+if remote is None:
+    sys.exit(f"s3://{bucket}/{key} not listed after upload")
+if remote == 0 or remote != local:
+    sys.exit(f"s3://{bucket}/{key} size mismatch: remote={remote} local={local}")
+print(f"verified s3://{bucket}/{key} ({remote} bytes)", file=sys.stderr)
+PY_EOF
+log "off-box: s3://$bucket/$key"
+
+keep="${MEMSTORE_LOCAL_KEEP:-3}"
+mapfile -t old < <(ls -1t "$(dirname "$src")"/neo4j-*.dump.age 2>/dev/null | tail -n +$((keep + 1)))
+for f in "${old[@]}"; do [ -n "$f" ] && rm -f "$f" && log "pruned local $(basename "$f")"; done
+exit 0

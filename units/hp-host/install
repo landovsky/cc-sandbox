@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# install — put hp's host prerequisites of the Gate M root install in place: root-owned systemd units for
+# the things that used tomas's docker group and must keep running after Gate M removes it (P15 rows
+# G-guardian-docker, G-memstore-tschedule). Dry run by default; --apply runs it, with sudo for the root parts.
+# Why: without them the HP guardian goes blind (no `docker ps`) and the memory-store backup stops silently.
+#
+# Usage: units/hp-host/install [install|uninstall|tschedule-off|tschedule-on] [ARGS] [--apply] [--help]
+#   install (default)   dry run: print every command, change nothing. With --apply:
+#                       1. /usr/local/libexec/ccsbx-hp-host/{docker-ps-dump,memstore,memstore-offbox-push} root:root 0755
+#                       2. the units below into /etc/systemd/system (root:root 0644), daemon-reload
+#                       3. tschedule-off claude-memory-store/nightly-backup and /daily-report (as you, no sudo)
+#                       4. enable --now the four timers; run the dump once and show /run/ccsbx-docker-ps.json
+#   uninstall           the reverse (timers off, units and libexec removed, tschedule-on for both jobs,
+#                       /run/ccsbx-docker-ps.json removed). Also dry run unless --apply.
+#   tschedule-off PROJECT/JOB...   stop a tschedule job from running WITHOUT editing its jobs.yaml: a drop-in
+#                       ~/.config/systemd/user/tschedule-<project>-<job>.service.d/ccsbx-moved-to-root.conf
+#                       with a never-true ConditionPathExists, so the timer fires and the service is skipped.
+#                       Survives `tschedule reload` (tschedule rewrites only the .service/.timer files).
+#                       `tschedule status` then shows the job's last run getting old; that is expected.
+#   tschedule-on PROJECT/JOB...    remove that drop-in again.
+#   --apply             do it (otherwise dry run)          --help   this text (runs nothing)
+# Units (all in units/hp-host/):
+#   ccsbx-docker-ps-dump.{service,timer}         every 60 s, root, hardened (no network, no home, no caps)
+#   ccsbx-memstore-backup.{service,timer}        03:30 daily  (was tschedule claude-memory-store/nightly-backup)
+#   ccsbx-memstore-daily-report.{service,timer}  20:50 daily  (was .../daily-report)
+#   ccsbx-memstore-hc-sweep.{service,timer}      hourly :15   (the docker cleanup of .../healthcheck; the probe
+#                                                stays in tschedule as tomas)
+#   ccsbx-hp-notify@.service                     OnFailure= page to devops, runs as tomas
+# Not moved (they work without docker): claude-memory-store/healthcheck (only its cleanup used docker,
+# best-effort) and /cleanup-migration-anchors (.migration-cleanup-done exists: exits 0 before any docker).
+# scripts/review-memory-store.sh is not scheduled anywhere: run it by hand with sudo when needed.
+# Recipes:
+#   units/hp-host/install                    # read the plan
+#   units/hp-host/install --apply            # do it (asks for your sudo password)
+#   sudo systemctl start ccsbx-memstore-backup.service && sudo journalctl -u ccsbx-memstore-backup -n 30
+#   units/hp-host/install tschedule-off assistant/restic-hp-backup --apply
+# Env: CCSBX_HP_OWNER (default: you) · CCSBX_HP_LIBEXEC (/usr/local/libexec/ccsbx-hp-host)
+#      CCSBX_HP_UNITDIR (/etc/systemd/system) · CCSBX_HP_USER_UNITDIR (~/.config/systemd/user)
+# Exit: 0 ok, 1 a step failed, 2 usage.
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+usage() { sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; }
+APPLY=0 sub="" args=()
+for a in "$@"; do
+  case "$a" in
+    -h|--help) usage; exit 0;;
+    --apply) APPLY=1;;
+    -*) echo "install: unknown option $a (see --help)" >&2; exit 2;;
+    *) if [ -z "$sub" ]; then sub="$a"; else args+=("$a"); fi;;
+  esac
+done
+sub="${sub:-install}"
+case "$sub" in install|uninstall|tschedule-off|tschedule-on) ;; *) echo "install: unknown subcommand $sub (see --help)" >&2; exit 2;; esac
+[ "$(id -u)" != 0 ] || { echo "install: run as yourself, not root (it calls sudo for the root parts and edits your user units)" >&2; exit 2; }
+
+OWNER="${CCSBX_HP_OWNER:-$(id -un)}"
+LIBEXEC="${CCSBX_HP_LIBEXEC:-/usr/local/libexec/ccsbx-hp-host}"
+UNITDIR="${CCSBX_HP_UNITDIR:-/etc/systemd/system}"
+USER_UNITDIR="${CCSBX_HP_USER_UNITDIR:-$HOME/.config/systemd/user}"
+SCRIPTS=(docker-ps-dump memstore memstore-offbox-push)
+UNITS=(ccsbx-docker-ps-dump.service ccsbx-docker-ps-dump.timer ccsbx-hp-notify@.service
+       ccsbx-memstore-backup.service ccsbx-memstore-backup.timer
+       ccsbx-memstore-daily-report.service ccsbx-memstore-daily-report.timer
+       ccsbx-memstore-hc-sweep.service ccsbx-memstore-hc-sweep.timer)
+TIMERS=(ccsbx-docker-ps-dump.timer ccsbx-memstore-backup.timer ccsbx-memstore-daily-report.timer ccsbx-memstore-hc-sweep.timer)
+MOVED=(claude-memory-store/nightly-backup claude-memory-store/daily-report)
+DROPIN=ccsbx-moved-to-root.conf
+
+run() { printf '$ %s\n' "$*"; [ "$APPLY" = 1 ] || return 0; "$@"; }
+step() { printf '\n== %s\n' "$*"; }
+
+# tschedule's unit name: tschedule-<project>-<job> with / and \ -> -, space -> _ (tschedule/units.py unit_name)
+tsunit() { local p="${1%%/*}" j="${1#*/}"; [ "$p" != "$1" ] && [ -n "$p" ] && [ -n "$j" ] || { echo "install: want PROJECT/JOB, got '$1'" >&2; exit 2; }
+  p="${p//[\/\\]/-}"; j="${j//[\/\\]/-}"; printf 'tschedule-%s-%s' "${p// /_}" "${j// /_}"; }
+
+tschedule_off() {
+  local ref u d
+  for ref in "$@"; do
+    u="$(tsunit "$ref")"; d="$USER_UNITDIR/$u.service.d"
+    [ -f "$USER_UNITDIR/$u.service" ] || echo "note: $USER_UNITDIR/$u.service not there (yet); the drop-in still applies once it is"
+    run mkdir -p "$d"
+    printf '$ write %s/%s\n' "$d" "$DROPIN"
+    if [ "$APPLY" = 1 ]; then printf '%s\n' "# $DROPIN — $ref runs as a root systemd unit now (cc-sandbox units/hp-host); undo: units/hp-host/install tschedule-on $ref --apply" \
+      "[Unit]" "ConditionPathExists=/nonexistent/ccsbx-moved-to-root" >"$d/$DROPIN"; fi
+  done
+  run systemctl --user daemon-reload
+}
+tschedule_on() {
+  local ref u
+  for ref in "$@"; do
+    u="$(tsunit "$ref")"
+    run rm -f "$USER_UNITDIR/$u.service.d/$DROPIN"
+    run rmdir --ignore-fail-on-non-empty "$USER_UNITDIR/$u.service.d"
+  done
+  run systemctl --user daemon-reload
+}
+
+[ "$APPLY" = 1 ] || echo "DRY RUN (nothing changes; add --apply)"
+case "$sub" in
+  tschedule-off) [ ${#args[@]} -gt 0 ] || { echo "install: tschedule-off needs PROJECT/JOB" >&2; exit 2; }; tschedule_off "${args[@]}" ;;
+  tschedule-on)  [ ${#args[@]} -gt 0 ] || { echo "install: tschedule-on needs PROJECT/JOB" >&2; exit 2; }; tschedule_on "${args[@]}" ;;
+  install)
+    [ "$OWNER" = tomas ] || echo "WARNING: the units name user tomas (ccsbx-hp-notify@, memstore defaults); owner here is $OWNER"
+    step "1. root-owned scripts -> $LIBEXEC"
+    run sudo install -d -m 0755 -o root -g root "$LIBEXEC"
+    for s in "${SCRIPTS[@]}"; do run sudo install -m 0755 -o root -g root "$HERE/$s" "$LIBEXEC/$s"; done
+    step "2. units -> $UNITDIR"
+    for u in "${UNITS[@]}"; do run sudo install -m 0644 -o root -g root "$HERE/$u" "$UNITDIR/$u"; done
+    run sudo systemctl daemon-reload
+    step "3. the tschedule jobs that moved stop running as $OWNER"
+    tschedule_off "${MOVED[@]}"
+    step "4. timers on; the dump once"
+    run sudo systemctl enable --now "${TIMERS[@]}"
+    run sudo systemctl start ccsbx-docker-ps-dump.service
+    run ls -l /run/ccsbx-docker-ps.json
+    run head -c 600 /run/ccsbx-docker-ps.json
+    if [ "$APPLY" = 1 ]; then printf '\n%s containers in the dump\n' "$(wc -l </run/ccsbx-docker-ps.json)"; fi
+    run systemctl list-timers "${TIMERS[@]}" --no-pager
+    if [ "$APPLY" = 1 ]; then echo "DONE. Next: sudo systemctl start ccsbx-memstore-backup.service (stops neo4j ~10 s), then sudo journalctl -u ccsbx-memstore-backup -n 30"; fi
+    ;;
+  uninstall)
+    step "1. timers off"
+    run sudo systemctl disable --now "${TIMERS[@]}"
+    step "2. units and scripts removed"
+    for u in "${UNITS[@]}"; do run sudo rm -f "$UNITDIR/$u"; done
+    run sudo systemctl daemon-reload
+    for s in "${SCRIPTS[@]}"; do run sudo rm -f "$LIBEXEC/$s"; done
+    run sudo rmdir --ignore-fail-on-non-empty "$LIBEXEC"
+    run sudo rm -f /run/ccsbx-docker-ps.json
+    step "3. the tschedule jobs run as $OWNER again (they need the docker group)"
+    tschedule_on "${MOVED[@]}"
+    ;;
+esac

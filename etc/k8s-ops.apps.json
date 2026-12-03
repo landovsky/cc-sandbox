@@ -1,0 +1,9 @@
+{
+  "about": "k8s-ops apps (docs/k8s-ops.md): the apps the kubectl Mac helper served (D5), each its namespace and the deployments rollout_restart, get_pods and logs act on. Installed as /etc/ccsbx/k8s-ops/apps.json (0644 root). After a change: ccsbx k8s-ops rbac --apps etc/k8s-ops.apps.json > docs/k8s-ops/rbac-proposal.yaml, and apply that on the cluster.",
+  "apps": {
+    "hriste-prod": {"namespace": "c-hriste-prod", "deployments": ["hriste-prod", "hriste-prod-worker"]},
+    "hriste-staging": {"namespace": "c-hriste", "deployments": ["hriste-staging", "hriste-staging-worker"]},
+    "link-shortener": {"namespace": "link-shortener", "deployments": ["link-shortener-web", "link-shortener-worker"]},
+    "pharmacy": {"namespace": "pharmacy", "deployments": ["pharmacy-web", "pharmacy-worker"]}
+  }
+}

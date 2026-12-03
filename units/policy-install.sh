@@ -4,6 +4,7 @@
 # unix socket; this is the one place that says what that takes. NOT before Tomas's sitting: no --apply until then.
 #
 # Usage: units/policy-install.sh [--apply] [--bin FILE] [--admin USER] [--propose USER] [--decide USER] [--escalate LIST]
+#                                [--entities LIST]
 #   (default)       dry run: print every command it would run, change nothing
 #   --apply         run them (as root)
 #   --bin FILE      the ccsbx-policy binary to install            (default dist/ccsbx-policy; `make dist-linux` builds it)
@@ -12,6 +13,8 @@
 #   --decide USER   the MCP endpoint's user (decide, report)      (default ccsbx-mcp; if that user does not exist yet:
 #                   none, so nothing can be decided = everything is denied until the endpoint is installed)
 #   --escalate LIST PROFILE=human|reject,... for proposals that match no template (default *=human)
+#   --entities LIST SERVER=Type:arg,... the argument a server's tools act on, as the Cedar resource, so a policy can
+#                   name it (App::"pharmacy")                        (default k8s-ops=App:app, docs/k8s-ops.md; "" for none)
 #   --help          this text (runs nothing)
 # Steps: the ccsbx-policy system user (no shell, no home) · /usr/local/bin/ccsbx-policy (0755 root) · /etc/ccsbx/policy.env
 # (0640 root:ccsbx-policy) · the unit units/systemd/ccsbx-policy.service (store /var/lib/ccsbx-policy 0700, socket
@@ -20,9 +23,9 @@
 #   2. hostd proposes there: a drop-in for ccsbx-hostd.service with Environment=CCSBX_POLICY_SOCKET=/run/ccsbx-policy/policy.sock
 #      (until then grant.request stays error/not_built).
 set -eu
-case "${1:-}" in -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; esac
+case "${1:-}" in -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; esac
 HERE=$(cd "$(dirname "$0")" && pwd)
-APPLY=0 BIN="$HERE/../dist/ccsbx-policy" ADMIN=tomas PROPOSE=ccsbx DECIDE=ccsbx-mcp ESC='*=human'
+APPLY=0 BIN="$HERE/../dist/ccsbx-policy" ADMIN=tomas PROPOSE=ccsbx DECIDE=ccsbx-mcp ESC='*=human' ENTS='k8s-ops=App:app'
 while [ $# -gt 0 ]; do
   case "$1" in
     --apply) APPLY=1;;
@@ -31,6 +34,7 @@ while [ $# -gt 0 ]; do
     --propose) PROPOSE="$2"; shift;;
     --decide) DECIDE="$2"; shift;;
     --escalate) ESC="$2"; shift;;
+    --entities) ENTS="$2"; shift;;
     *) echo "policy-install: unknown argument $1 (see --help)" >&2; exit 2;;
   esac
   shift
@@ -54,6 +58,8 @@ CCSBX_POLICY_ADMIN_UIDS=$ADMIN
 CCSBX_POLICY_PROPOSE_UIDS=$PROPOSE
 CCSBX_POLICY_DECIDE_UIDS=$DECIDE
 CCSBX_POLICY_ESCALATE=$ESC"
+[ -z "$ENTS" ] || ENV="$ENV
+CCSBX_POLICY_ENTITIES=$ENTS"
 
 if getent passwd ccsbx-policy >/dev/null 2>&1; then echo "# user ccsbx-policy exists"; else
   run useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --user-group ccsbx-policy; fi

@@ -108,6 +108,8 @@ func (s Spec) FwdCreateArgs(fenceSubnet string) []string {
 		"--pids-limit", "64",
 		"--memory", "256m", "--memory-swap", "256m",
 		"--network", f.DoorsNet,
+		// fwd is on two networks: it must relay HTTP, never route packets between them, whatever the host's default
+		"--sysctl", "net.ipv4.ip_forward=0", "--sysctl", "net.ipv6.conf.all.disable_ipv6=1",
 		"--entrypoint", "/usr/local/bin/ccsbx",
 	}
 	if s.Seccomp != "" {
@@ -172,14 +174,16 @@ func (r *Runner) subnetOf(network string) (string, error) {
 // startFwd creates, connects and starts the forwarder, hands it the secrets on stdin and waits until it
 // says it is serving. It returns fwd's address on the fence network (for --add-host) and the function
 // that stops it. On any error the container is already removed.
-func (r *Runner) startFwd(s Spec) (ip string, stop func(), err error) {
+func (r *Runner) startFwd(runCtx context.Context, s Spec) (ip string, stop func(), err error) {
 	f := s.Fwd
 	if err := f.Check(); err != nil {
 		return "", nil, err
 	}
-	rm := func() { _ = exec.Command(r.docker(), "rm", "-f", s.FwdContainer()).Run() }
-	if err := r.ensureDoorsNet(f); err != nil {
-		return "", nil, err
+	// a forwarder that could not be removed keeps a live token: say so, loudly, every time
+	rm := func() {
+		if out, err := exec.Command(r.docker(), "rm", "-f", s.FwdContainer()).CombinedOutput(); err != nil && !strings.Contains(string(out), "No such") && r.Stderr != nil {
+			fmt.Fprintf(r.Stderr, "ccsbx run: the forwarder %s was NOT removed (it holds a live token): %v: %s — run ccsbx-root stop or gc\n", s.FwdContainer(), err, strings.TrimSpace(string(out)))
+		}
 	}
 	subnet, err := r.subnetOf(s.Network())
 	if err != nil {
@@ -227,6 +231,7 @@ func (r *Runner) startFwd(s Spec) (ip string, stop func(), err error) {
 	ready := make(chan error, 1)
 	go func() {
 		sc := bufio.NewScanner(pr)
+		sc.Buffer(make([]byte, 64<<10), 4<<20) // fwd truncates its own lines; this is the second belt
 		var said []string
 		served := false
 		for sc.Scan() {
@@ -248,6 +253,8 @@ func (r *Runner) startFwd(s Spec) (ip string, stop func(), err error) {
 		}
 		if !served {
 			ready <- fmt.Errorf("fwd exited before serving: %s", strings.Join(said, " | "))
+		} else if err := sc.Err(); err != nil && r.Stderr != nil {
+			fmt.Fprintf(r.Stderr, "ccsbx run: fwd's log is no longer relayed: %v\n", err)
 		}
 		io.Copy(io.Discard, pr)
 	}()
@@ -257,6 +264,8 @@ func (r *Runner) startFwd(s Spec) (ip string, stop func(), err error) {
 	}
 	select {
 	case err = <-ready:
+	case <-runCtx.Done():
+		err = fmt.Errorf("interrupted while fwd was starting")
 	case <-time.After(wait):
 		err = fmt.Errorf("fwd did not start serving within %s", wait)
 	}

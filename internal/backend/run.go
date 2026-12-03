@@ -81,6 +81,18 @@ func (r *Runner) Run(s Spec) (int, error) {
 		fmt.Fprintf(r.Stderr, "ccsbx run: moved %d steering file(s) out of the home to %s: %s\n", len(swept), s.QuarantineDir(), strings.Join(swept, " "))
 	}
 
+	// Signals are caught from here on, before anything holds a token: a SIGTERM while fwd starts must run the
+	// cleanup, not leave a forwarder with a live token behind.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer stop()
+	if s.Fwd != nil { // the shared doors network first: a fence network docker picked must not take its subnet
+		if err := s.Fwd.Check(); err != nil {
+			return -1, fmt.Errorf("forwarder: %w", err)
+		}
+		if err := r.ensureDoorsNet(s.Fwd); err != nil {
+			return -1, fmt.Errorf("forwarder: %w", err)
+		}
+	}
 	if out, err := exec.Command(r.docker(), s.NetworkArgs()...).CombinedOutput(); err != nil {
 		return -1, fmt.Errorf("docker network create: %v: %s", err, out)
 	}
@@ -95,15 +107,12 @@ func (r *Runner) Run(s Spec) (int, error) {
 	}
 	defer cleanup()
 	if s.Fwd != nil {
-		ip, stop, err := r.startFwd(s)
+		ip, stopF, err := r.startFwd(ctx, s)
 		if err != nil {
 			return -1, fmt.Errorf("forwarder: %w", err)
 		}
-		stopFwd, s.FwdIP = stop, ip
+		stopFwd, s.FwdIP = stopF, ip
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	defer stop()
 	c := exec.CommandContext(ctx, r.docker(), s.RunArgs()...)
 	c.Stdin, c.Stdout, c.Stderr = r.Stdin, r.Stdout, r.Stderr
 	err := c.Run()

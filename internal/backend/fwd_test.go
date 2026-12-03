@@ -118,6 +118,7 @@ func TestForwarderArgvIsHardenedAndCarriesNoSecret(t *testing.T) {
 		{"--network", "ccsbx-doors"}, {"--listen", ":8080", "--listen-subnet", "172.18.0.0/16"}, {"--connect-listen", ":8081"},
 		{"--door", "model=http://172.31.250.1:8443"}, {"--security-opt", "seccomp=/etc/ccsbx/seccomp.json"},
 		{"--label", "ccsbx.sid=" + s.Sid},
+		{"--sysctl", "net.ipv4.ip_forward=0"}, {"--sysctl", "net.ipv6.conf.all.disable_ipv6=1"},
 	} {
 		if !has(a, want...) {
 			t.Errorf("fwd argv lacks %v: %v", want, a)
@@ -146,8 +147,8 @@ func TestRunRefusesADoorsNetworkThatIsNotInternal(t *testing.T) {
 		if strings.Contains(log, "run --rm") || strings.Contains(log, "create -i") {
 			t.Errorf("%q: something started:\n%s", said, log)
 		}
-		if !strings.Contains(log, "network rm "+s.Network()) {
-			t.Errorf("%q: the generation network was left behind", said)
+		if strings.Contains(log, "network create --internal -o") || s.Network() == "" {
+			t.Errorf("%q: the fence network was made before the doors network was checked", said)
 		}
 	}
 }

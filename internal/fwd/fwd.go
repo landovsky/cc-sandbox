@@ -239,7 +239,7 @@ func (f *Forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	deny := func(code int, why string) {
 		f.countDeny(why)
-		f.cfg.Logf(`{"fwd":"deny","method":%q,"path":%q,"why":%q}`, r.Method, r.URL.Path, why)
+		f.cfg.Logf(`{"fwd":"deny","method":%q,"path":%q,"why":%q}`, clip(r.Method), clip(r.URL.Path), why)
 		http.Error(w, why, code)
 	}
 	if r.URL.IsAbs() || r.Host == "" && r.URL.Host != "" { // proxy-style request
@@ -456,4 +456,13 @@ func headerHasToken(h http.Header, k, token string) bool {
 func isGitPath(rest string) bool {
 	first := strings.SplitN(strings.TrimPrefix(rest, "/"), "/", 2)[0]
 	return strings.EqualFold(first, "git")
+}
+
+// clip bounds a request field in a log line: the fence chooses it, and an unbounded line could break
+// whoever reads fwd's log (ccsbx-root relays it line by line).
+func clip(v string) string {
+	if len(v) > 256 {
+		return v[:256] + "…"
+	}
+	return v
 }

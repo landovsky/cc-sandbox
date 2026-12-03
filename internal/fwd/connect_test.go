@@ -135,6 +135,8 @@ func TestWebRouteRefusesWhatIsPlainlyNotPublic(t *testing.T) {
 		"127.0.0.1:443", "10.0.0.5:443", "172.31.250.1:8443", "192.168.1.1:443", "169.254.169.254:80", "[::1]:443",
 		"localhost:443", "printer.local:631", doorHost, "example.com:0", "example.com:99999", "example.com:https",
 		"user@example.com:443", "exa_mple.com:443",
+		// numeric spellings a resolver reads as an address, and ranges IsPrivate misses
+		"2130706433:443", "127.1:443", "0x7f.1:443", "example.0x7f:443", "100.100.100.100:443", "0.0.0.1:443", "198.18.0.1:443",
 	} {
 		status, _, _ := r.fenceConnect(t, auth)
 		if strings.HasPrefix(status, "200") {

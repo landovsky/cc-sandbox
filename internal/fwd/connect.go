@@ -42,7 +42,8 @@ var hostRe = regexp.MustCompile(`^(?i:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.
 
 // connectTarget checks the authority of a CONNECT: host:port with a DNS name or a public IP literal,
 // and a port in 1..65535. A private, loopback or link-local literal is refused here as defence in
-// depth (the door refuses them too, and also refuses names that resolve to them); so is any door's own
+// depth (the door refuses them too, and MUST check the address a name resolves to: this check sees names
+// only, and refuses numeric spellings so it is not trivially bypassed); so is any door's own
 // host, so the web route can never become a way to a door's other listeners.
 func (f *Forwarder) connectTarget(auth string) (string, error) {
 	if len(auth) > 261 || strings.ContainsAny(auth, "@/\\ ") {
@@ -57,12 +58,12 @@ func (f *Forwarder) connectTarget(auth string) (string, error) {
 		return "", fmt.Errorf("bad port")
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		if ip.IsLoopback() || ip.IsPrivate() || inExtraRanges(ip) || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
 			ip.IsUnspecified() || ip.IsMulticast() || ip.IsInterfaceLocalMulticast() {
 			return "", fmt.Errorf("not a public address")
 		}
 		host = ip.String()
-	} else if !hostRe.MatchString(host) || strings.HasSuffix(strings.ToLower(host), ".local") || strings.EqualFold(host, "localhost") {
+	} else if !hostRe.MatchString(host) || numericName(host) || strings.HasSuffix(strings.ToLower(host), ".local") || strings.EqualFold(host, "localhost") {
 		return "", fmt.Errorf("not a public host name")
 	}
 	for _, u := range f.cfg.Doors {
@@ -80,6 +81,42 @@ func (f *Forwarder) connectTarget(auth string) (string, error) {
 	return net.JoinHostPort(host, port), nil
 }
 
+// extraRanges are non-public ranges net.IP.IsPrivate does not cover: "this network", CGNAT (Tailscale's
+// addresses live there), benchmarking, and the IPv4 reserved block.
+var extraRanges = func() []*net.IPNet {
+	var out []*net.IPNet
+	for _, c := range []string{"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "198.18.0.0/15", "240.0.0.0/4"} {
+		_, n, _ := net.ParseCIDR(c)
+		out = append(out, n)
+	}
+	return out
+}()
+
+func inExtraRanges(ip net.IP) bool {
+	for _, n := range extraRanges {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// numericName reports a host name a resolver may read as an address (2130706433, 127.1, 0x7f.1): its
+// last label is all digits, or any label is hex-prefixed. No public DNS name ends in a numeric label.
+func numericName(h string) bool {
+	labels := strings.Split(strings.ToLower(h), ".")
+	last := labels[len(labels)-1]
+	if strings.Trim(last, "0123456789") == "" {
+		return true
+	}
+	for _, l := range labels {
+		if strings.HasPrefix(l, "0x") {
+			return true
+		}
+	}
+	return false
+}
+
 // ConnectHandler is the http.Handler of the web route (--connect-listen). It is nil-safe to build only
 // when an egress door is configured; New's caller checks that.
 func (f *Forwarder) ConnectHandler() http.Handler {
@@ -92,7 +129,7 @@ func (f *Forwarder) HasEgress() bool { _, ok := f.cfg.Doors[EgressDoor]; return 
 func (f *Forwarder) serveConnect(w http.ResponseWriter, r *http.Request) {
 	deny := func(code int, why string) {
 		f.countDeny("connect: " + why)
-		f.cfg.Logf(`{"fwd":"deny","method":%q,"host":%q,"why":%q}`, r.Method, r.Host, why)
+		f.cfg.Logf(`{"fwd":"deny","method":%q,"host":%q,"why":%q}`, clip(r.Method), clip(r.Host), why)
 		http.Error(w, why, code)
 	}
 	if r.Method != http.MethodConnect {

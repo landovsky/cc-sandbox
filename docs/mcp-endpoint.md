@@ -32,7 +32,7 @@ was built, the decisions made while building it, and why.
 |---|---|
 | 1. Endpoint core, checker, `ls`/`add`, unit + installer | **built, not installed** (installer is a dry run by default; nothing on hp changed) |
 | 2. Wrapped stdio servers (`ccsbx mcp wrap`, `ccsbx-mcp-wrap@.service`, `mcp-install.sh --wrap`) | **built, not installed** |
-| 5. Key injection, shape A | not built |
+| 5. Key injection, shape A (`--key-file --header --key-prefix`) | **built, not installed** |
 | 7. Fenced path | not built |
 | 8. Rule twins | not built |
 
@@ -93,6 +93,19 @@ server. It can also have `key_file` and `key_env`. Everything about it is in the
 - Only one goroutine writes the child's stdin, and no lock is held across I/O. A child busy
   writing a large reply can't stall the bridge.
 
+## Vendor keys, shape A (step 5)
+
+A `url` entry with `key_file` and `header` (and an optional `key_prefix`, such as `"Bearer "`)
+gets its key on every request. The endpoint re-reads the key file each time, so a new key
+takes effect at once. The file must be a regular file, 0600, and owned by the endpoint's uid
+(`ccsbx-mcp`); otherwise the request gets 503 before the decider is asked or anything goes
+upstream. The key goes out only as `<header>: <key_prefix><key>` on the upstream request.
+The agent's own value for that header is never forwarded, because only the allowlisted
+headers pass. The key never appears in the log, and reply headers are allowlisted, so an
+upstream echoing it in a header doesn't reach the agent. `header` can't be `Host`, `Accept*`,
+`Content-*`, `Mcp-*`, `Proxy-*`, `X-Ccsbx-*`, `Sec-*`, `If-*`, `Cookie`, `Origin`, `Range`,
+`Expect` or a hop-by-hop header. **A keyed server is `https` only** (E19).
+
 ## The decide API (agreed with the policy server, #2g3s, 2026-12-03)
 
 These are JSON calls over the policy server's unix socket (`--policy-socket`, on hp
@@ -147,7 +160,9 @@ POST /v1/report   (after the reply, fire and forget, 1 s)
 | E14 | The endpoint reaches a wrapped server on a unix socket gated by SO_PEERCRED, not on a loopback port | Any local user (`tomas`'s agents included) can connect to 127.0.0.1, which would skip the policy check. The kernel says who connected, so the caller can't fake it |
 | E15 | The child's environment is built from nothing: `PATH`, `HOME`, `LANG`, the key. `key_env` may not be `PATH`, `HOME`, `LANG`, `SHELL`, or start with `LD_`, `LC_`, `NODE_`, `NPM_CONFIG_`, `PYTHON`, `PERL`, `RUBY`, `GIT_`, `JAVA_` and similar | Nothing of the wrapper's environment leaks into a third-party package, and the key variable can't choose what runs |
 | E16 | One child per server, shared, with ids renumbered and `initialize` replayed | A stdio server expects one client and one handshake per process. One child per caller would mean a process per agent session for every server |
+| E17 | The endpoint holds url servers' keys under its own uid, re-read per request, as the model door does | One reader per key, with the same file checks as the model door (`model.ReadCredential`). A swap works without a restart |
 | E18 | Caller notifications never reach a shared child, and the bridge does the handshake itself (replayed after a restart) | Review of 6b1d786. `notifications/cancelled` let one caller cancel another's call. A restarted child was never initialized, and stdio SDKs refuse calls before the handshake |
+| E19 | A key is sent only over https, never plain http to loopback | Review of 424e1d8. Whoever binds the loopback port while the real server is down (an unfenced agent can) would get the next request with the key |
 | E9 | Ports: local 127.0.0.1:8094; fenced listener 8083 and owner (revoke) 127.0.0.1:8093 are reserved for step 7 | The doors use 8081/8091 (egress) and 8082/8092 (model) |
 
 ## Known limitations
@@ -158,6 +173,8 @@ POST /v1/report   (after the reply, fire and forget, 1 s)
   (400). This fails closed, but it may break a tool that needs such keys.
 - `unknown` result: a JSON reply over 4 MiB, or an SSE stream that ends before the matching
   response.
+- A vendor that echoes the key in its reply **body** gets it to the agent. Bodies are not
+  scanned.
 - A wrapped server's child writes its stderr to the wrapper's journal. A package that prints its
   own key would put it there, where `adm`/`systemd-journal` members can read it.
 - The cached `initialize` result carries the first caller's protocol version, even for a later

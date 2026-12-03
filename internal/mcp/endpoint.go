@@ -29,11 +29,13 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/landovsky/cc-sandbox/internal/door"
+	"github.com/landovsky/cc-sandbox/internal/model"
 	"github.com/landovsky/cc-sandbox/internal/ulid"
 )
 
@@ -60,6 +62,8 @@ type Endpoint struct {
 	wrapTr map[string]*http.Transport
 	Logf   func(string, ...any)
 	Now    func() time.Time
+	// UID owns key files of url servers; nil = os.Geteuid() (tests set it).
+	UID *int
 	// CheckHost, when set, must accept the request's Host header (DNS-rebinding guard).
 	CheckHost func(host string) bool
 
@@ -96,6 +100,13 @@ func DefaultTransport() *http.Transport {
 		Proxy: nil, ForceAttemptHTTP2: true, MaxIdleConns: 32, IdleConnTimeout: 90 * time.Second,
 		TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 5 * time.Minute,
 	}
+}
+
+func (e *Endpoint) uid() int {
+	if e.UID != nil {
+		return *e.UID
+	}
+	return os.Geteuid()
 }
 
 func (e *Endpoint) now() time.Time {
@@ -246,6 +257,14 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse(http.StatusServiceUnavailable, nil, "refused-registry", err.Error(), "the MCP endpoint cannot read its registry")
 		return
 	}
+	key := ""
+	if srv.Header != "" {
+		// re-read on every request: a new key takes effect at once. CredErr never quotes the content.
+		if key, err = model.ReadCredential(srv.KeyFile, e.uid()); err != nil {
+			refuse(http.StatusServiceUnavailable, nil, "refused-credential", err.Error(), "the MCP endpoint has no usable key for this server")
+			return
+		}
+	}
 
 	// 4. What, and may it.
 	var msg *Msg
@@ -323,6 +342,9 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodPost {
 		up.Header.Set("Content-Type", "application/json") // the bytes we read are the bytes it reads
+	}
+	if srv.Header != "" {
+		up.Header.Set(srv.Header, srv.KeyPrefix+key) // the only place the key goes; never logged, never back
 	}
 	resp, err := tr.RoundTrip(up)
 	if err != nil {

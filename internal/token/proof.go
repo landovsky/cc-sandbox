@@ -135,6 +135,37 @@ func (v *Verifier) Revoke(owner, machine, sid string, gen int) error {
 	return v.saveLocked()
 }
 
+// Live reports whether claims that Verify accepted earlier are still good now: not expired,
+// their generation neither revoked nor superseded, the signing key still trusted for them, and
+// the door's state still durable. A door that holds a connection open past the request that
+// opened it (the egress door's CONNECT tunnel) asks this while the connection lasts, so a
+// revoke ends the tunnel too and not only the next request (inv 9, inv 17).
+func (v *Verifier) Live(c *Claims, now time.Time) bool {
+	if c == nil || now.Unix() >= c.Exp {
+		return false
+	}
+	owner, machine, sid, gen, err := c.SubParts()
+	if err != nil {
+		return false
+	}
+	if sc, ok := v.Ring()[c.kid]; !ok || sc.Permits(c) != nil {
+		return false
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.stateErr != nil {
+		return false
+	}
+	k := sessKey(owner, machine, sid)
+	if r, ok := v.revoked[k]; ok && gen <= r {
+		return false
+	}
+	if m, ok := v.maxGen[k]; ok && gen < m {
+		return false
+	}
+	return true
+}
+
 // MaxGen returns the persisted high-water mark for a session (-1 if unseen).
 func (v *Verifier) MaxGen(owner, machine, sid string) int {
 	v.mu.Lock()

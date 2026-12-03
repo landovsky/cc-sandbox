@@ -651,20 +651,23 @@ where = "hp"
 id = "webfetch-open-logged"
 title = "a web fetch to a public host is allowed and logged"
 suite = "doors"
-allow = "pending"
-block = "pending"
+# FD4 (#53ew): the egress door's CONNECT route, real policy and token checks, faked network leg. The same
+# fetch from inside a fence (fwd -> door on hp) is C25's e2e/07-workday, after gate M.
+allow = "tests/twin-go.sh ./internal/egress TestWebfetchOpenLogged"
+block = "tests/go-test.sh ./internal/egress 'TestUnloggableConnectIsRefused$|TestTokenAndProofOnEveryConnect$|TestRevokeCutsAnOpenTunnel$'"
 invariants = [4, 9]
-backends = ["docker", "k8s"]
+backends = ["unit"]
 where = "hp"
 
 [[rule]]
 id = "webfetch-private-refused"
 title = "a web fetch to a private or tailnet address is refused"
 suite = "doors"
-allow = "pending"
-block = "pending"
+# FD4 (#53ew): judged on the resolved address (DNS rebinding), the node's own IPs included.
+allow = "tests/twin-go.sh ./internal/egress TestWebfetchOpenLogged"
+block = "tests/go-test.sh ./internal/egress 'TestWebfetchPrivateRefused$|TestRebindingCannotSwapTheAddressAfterTheCheck$|TestDialControlRefusesWhatThePolicyRefuses$'"
 invariants = [4, 9]
-backends = ["docker", "k8s"]
+backends = ["unit"]
 where = "hp"
 
 [[rule]]

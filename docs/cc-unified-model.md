@@ -196,7 +196,7 @@ This works from the first slice (doc 5 U4, R5b).
 4. **One way out per channel:** the model through the model door, tools through the tool door,
    git and HTTP through the egress door, requests through the session daemon, and messages
    through the session daemon and the message hub, which is a door like the others. There's no
-   other egress. The host commits and pushes.
+   other egress. The host commits and pushes. (The web route at solo: see the note to invariant 4 after this list.)
 5. **Only a human with a proof widens a grant.** Proofs are tiered: for low risk, the owner's
    private-network identity plus a one-time code sent to the owner's phone (an owner device
    alone isn't proof of a human, v2.3); a passkey or OTP for medium; a passkey for high.
@@ -252,6 +252,15 @@ This works from the first slice (doc 5 U4, R5b).
     (session-bus) are changed for the fence, they keep working without it: with the fence
     absent or switched off, they behave as they did before. The model door's base, ccsp, is
     exempt. Every change to them is tested both ways (doc 5 S0).
+
+**Note to invariant 4: the open web route, a known limitation (Q19, decision 455v, 2026-12-03).** At solo, "HTTP through the egress door"
+includes an **open** web route: any process in the fence reaches any public host on 443 by a
+CONNECT through fwd and the egress door (`HTTPS_PROXY`). The door checks the token and proof on every
+CONNECT, refuses private, tailnet, loopback, link-local and node addresses on the resolved address,
+refuses a small fixed deny list (gists, paste sites, URL shorteners), injects no credential and logs
+every tunnel with sid, generation, host and bytes. The tunnel itself is the fence's own TLS, so the door
+can't see or limit what's sent inside it. One way out still holds, but it's wide; see §9 "Open web
+fetch". Package mirrors (U15b) are company tier.
 
 ## 6. Grants and approvals
 
@@ -332,10 +341,12 @@ are descoped (§9).
   agent burns money. API-key sessions are bounded only by the hard monthly cap on the key.
   Subscription sessions are bounded only by the plan's own usage limits, so a runaway fenced
   session can use up the owner's own window. The doors keep no budgets.
-- **Open web fetch** (v2.4, accepted for now). The fence's web-fetch route goes to any public
-  host, so it's an exfiltration channel: data can go out in a URL to any host. Together with
-  private code and untrusted input, that's the lethal trifecta. Each fetch is logged per
-  session. The planned fix is a per-profile host allowlist.
+- **Open web fetch** (v2.4, accepted for now; decision 455v). The fence's web route (a CONNECT
+  through the egress door, used by every process in the fence, package installs included) goes to
+  any public host on 443, so it's an exfiltration channel: data can go out to any host. Together with
+  private code and untrusted input, that's the lethal trifecta. Each tunnel is logged per session
+  (sid, generation, host, bytes). Private, tailnet and node addresses and a small deny list (gists,
+  paste sites, URL shorteners) are refused. The planned fix is a per-profile host allowlist.
 - **The subscription token is a long-lived credential** (v2.4). It lasts a year, isn't capped,
   and revoking it isn't a documented API. Only the model door holds it. The consumer terms on
   intermediating subscription credentials are read as allowing the owner's own door for the

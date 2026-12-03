@@ -232,3 +232,30 @@ func TestKeyFileMode(t *testing.T) {
 }
 
 func chmod(p string, m os.FileMode) error { return os.Chmod(p, m) }
+
+// Live is asked while a connection opened by an earlier request is still open (the egress door's
+// CONNECT tunnel). Everything that ends a token for new requests must end it there too: revoke, a
+// newer generation, expiry, and the signing key leaving the trusted-key list.
+func TestLiveEndsWithTheGeneration(t *testing.T) {
+	r := newRig(t)
+	c, err := r.call(t, r.tok, r.gen, t0)
+	if err != nil || !r.v.Live(c, t0) {
+		t.Fatalf("a fresh token is not live: %v", err)
+	}
+	if r.v.Live(c, time.Unix(c.Exp, 0)) {
+		t.Error("live at exp")
+	}
+	ring := r.v.Ring()
+	r.v.SetRing(Keyring{})
+	if r.v.Live(c, t0) {
+		t.Error("live after its key left the ring")
+	}
+	r.v.SetRing(ring)
+	r.v.Revoke("tomas", "hp-ubuntu", "s01jd7k2m9", 3)
+	if r.v.Live(c, t0) {
+		t.Error("live after revoke")
+	}
+	if r.v.Live(nil, t0) {
+		t.Error("nil claims are live")
+	}
+}

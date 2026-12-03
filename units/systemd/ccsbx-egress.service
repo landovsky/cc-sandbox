@@ -1,0 +1,52 @@
+# ccsbx-egress.service (FD4). The egress door's web route: CONNECT from fwd to public hosts on 443, logged.
+# Why: a host service on hp under its own uid (decision 2bv6), so the fence's only way to the web is a door
+# that checks the session token, refuses private/tailnet/node addresses and logs every tunnel (inv 4, 17).
+# It holds no credential: it verifies tokens against public keys only and injects nothing.
+# Installed by units/egress-install.sh (dry run by default); tunables live in /etc/ccsbx/egress.env
+# as CCSBX_EGRESS_* (see `ccsbx egress --help`), so changing one never means editing this file.
+[Unit]
+Description=ccsbx egress door, web route (CONNECT to public hosts on 443, logged)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ccsbx-egress
+Group=ccsbx-egress
+EnvironmentFile=/etc/ccsbx/egress.env
+ExecStart=/usr/local/bin/ccsbx egress
+Restart=on-failure
+RestartSec=2
+StateDirectory=ccsbx-egress
+StateDirectoryMode=0700
+LogsDirectory=ccsbx-egress
+LogsDirectoryMode=0700
+# hardening: it needs the network (that is its job), its state and log directories, and nothing else
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+LimitCORE=0
+LimitNOFILE=4096
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

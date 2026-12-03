@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/landovsky/cc-sandbox/internal/door"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -205,7 +206,7 @@ func TestLocalhostNameIsNotTrusted(t *testing.T) {
 	if Main([]string{"--listen", "localhost:9999", "--keyring", "x"}, &out, &errb) != 2 {
 		t.Fatal("a hostname was accepted as loopback")
 	}
-	if !isLoopback("127.0.0.1") || !isLoopback("[::1]") || isLoopback("10.0.0.1") {
+	if !door.IsLoopback("127.0.0.1") || !door.IsLoopback("[::1]") || door.IsLoopback("10.0.0.1") {
 		t.Fatal("IP literals")
 	}
 }
@@ -245,7 +246,7 @@ func TestStubRefusesToRunWithoutDurableState(t *testing.T) {
 	xdg := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", xdg)
 	rg, _ := token.LoadPublicKeyring(ring)
-	if err := persist(token.NewVerifier(rg, "ccsbx-stub"), "", "ccsbx-stub", "127.0.0.1:7777"); err != nil {
+	if err := door.Persist(token.NewVerifier(rg, "ccsbx-stub"), "", "ccsbx-stub", "127.0.0.1:7777"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(xdg, "ccsbx", "ccsbx-stub-7777.json")); err != nil {
@@ -295,7 +296,7 @@ func TestStubFollowsTheListAndDropsARemovedKey(t *testing.T) {
 		ms = append(ms, mk{k, m, f})
 	}
 	const stale = 300 * time.Millisecond
-	v, err := Verifier("", dir, DefaultAud, 20*time.Millisecond, stale, nil)
+	v, err := door.Verifier("", dir, DefaultAud, 20*time.Millisecond, stale, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,7 +336,7 @@ func TestStubFollowsTheListAndDropsARemovedKey(t *testing.T) {
 
 func TestStubRefusesBadListTimings(t *testing.T) {
 	dir := t.TempDir()
-	if _, err := Verifier("", dir, DefaultAud, time.Second, time.Millisecond, nil); err == nil || !strings.Contains(err.Error(), "at least the poll") {
+	if _, err := door.Verifier("", dir, DefaultAud, time.Second, time.Millisecond, nil); err == nil || !strings.Contains(err.Error(), "at least the poll") {
 		t.Fatalf("a stale limit under the poll: %v", err)
 	}
 }

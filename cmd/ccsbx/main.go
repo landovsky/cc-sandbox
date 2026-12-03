@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"github.com/landovsky/cc-sandbox/internal/cli"
+	"github.com/landovsky/cc-sandbox/internal/egress"
 	"github.com/landovsky/cc-sandbox/internal/fwd"
 	"github.com/landovsky/cc-sandbox/internal/machines"
 	"github.com/landovsky/cc-sandbox/internal/side"
@@ -53,6 +54,11 @@ func app() *cli.App {
 				Name: "stub", Raw: true,
 				Summary: "scripted model stub, local mode, e2e-* profiles only (C18)",
 				Run:     func(_ *cli.Flags, a []string, o, e io.Writer) int { return stub.Main(a, o, e) },
+			},
+			{
+				Name: "egress", Raw: true,
+				Summary: "the egress door's web route: CONNECT to public hosts on 443, logged (FD4)",
+				Run:     func(_ *cli.Flags, a []string, o, e io.Writer) int { return egress.Main(a, o, e) },
 			},
 			{
 				Name: "token", Raw: true,

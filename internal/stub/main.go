@@ -4,21 +4,17 @@
 package stub
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
-	"strings"
 	"time"
 
+	"github.com/landovsky/cc-sandbox/internal/door"
 	"github.com/landovsky/cc-sandbox/internal/machines"
-	"github.com/landovsky/cc-sandbox/internal/token"
 )
 
 // Usage is the `ccsbx stub` help text.
@@ -96,7 +92,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	host, _, err := net.SplitHostPort(*listen)
-	if err != nil || !isLoopback(host) {
+	if err != nil || !door.IsLoopback(host) {
 		fmt.Fprintln(stderr, "stub: --listen must be a loopback host:port (local mode only), got", *listen)
 		return 2
 	}
@@ -104,28 +100,21 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "stub: give exactly one of --keyring and --machines-dir")
 		return 2
 	}
-	v, err := Verifier(*keyring, *machinesDir, *aud, *poll, *maxStale, logf0(stderr))
+	v, err := door.Verifier(*keyring, *machinesDir, *aud, *poll, *maxStale, logf0(stderr))
 	if err != nil {
 		fmt.Fprintln(stderr, "stub:", err)
 		return 2
 	}
-	if err := persist(v, *state, *aud, *listen); err != nil {
+	if err := door.Persist(v, *state, *aud, *listen); err != nil {
 		fmt.Fprintln(stderr, "stub: cannot keep state, refusing to start:", err)
 		return 2
 	}
 	logf := func(f string, a ...any) { fmt.Fprintf(stderr, f+"\n", a...) }
 	if *ownerListen != "" {
-		oh, _, err := net.SplitHostPort(*ownerListen)
-		if err != nil || !isLoopback(oh) {
-			fmt.Fprintln(stderr, "stub: --owner-listen must be a loopback host:port, got", *ownerListen)
+		if err := door.ServeOwner(*ownerListen, v.RevokeHandler(nil), logf); err != nil {
+			fmt.Fprintln(stderr, "stub:", err)
 			return 2
 		}
-		go func() {
-			o := &http.Server{Addr: *ownerListen, Handler: v.RevokeHandler(nil), ReadHeaderTimeout: 10 * time.Second}
-			if err := o.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				logf("stub: owner listener: %v", err)
-			}
-		}()
 	}
 	srv := &http.Server{Addr: *listen, Handler: Gate(v, Handler(), logf), ReadHeaderTimeout: 10 * time.Second}
 	logf("stub: serving e2e scripts on %s", *listen)
@@ -134,38 +123,6 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
-}
-
-// isLoopback accepts IP literals only: a name like "localhost" would be resolved later, by
-// whatever /etc/hosts or NSS says, and "local mode only" must not depend on that.
-func isLoopback(h string) bool {
-	ip := net.ParseIP(strings.Trim(h, "[]"))
-	return ip != nil && ip.IsLoopback()
-}
-
-// defaultState is where a door keeps max_gen and revocations when --state is not given. The listen
-// port is part of the name: two stubs with one audience must not share a file.
-func defaultState(aud, listen string) string {
-	_, port, _ := net.SplitHostPort(listen)
-	base := os.Getenv("XDG_STATE_HOME")
-	if base == "" {
-		h, _ := os.UserHomeDir()
-		base = filepath.Join(h, ".local", "state")
-	}
-	return filepath.Join(base, "ccsbx", aud+"-"+port+".json")
-}
-
-// persist gives the verifier durable state. Review S5: a door that forgets revocations and max_gen
-// on restart fails open against T:token-gen-bump and T:token-after-exit, so there is no
-// memory-only mode: an empty path means the default one.
-func persist(v *token.Verifier, state, aud, listen string) error {
-	if state == "" {
-		state = defaultState(aud, listen)
-	}
-	if err := os.MkdirAll(filepath.Dir(state), 0o700); err != nil {
-		return err
-	}
-	return v.PersistTo(state)
 }
 
 func logf0(w io.Writer) func(string, ...any) {
@@ -181,32 +138,4 @@ func envDur(name string, def time.Duration) time.Duration {
 		}
 	}
 	return def
-}
-
-// Verifier builds the stub's token verifier from exactly one key source. With a machines dir the
-// verifier asks the reloader for the ring on every request (so an expired list ends trust at once) and
-// a goroutine keeps re-reading the list; the returned verifier stops following it only with the process.
-func Verifier(keyring, machinesDir, aud string, poll, maxStale time.Duration, logf func(string, ...any)) (*token.Verifier, error) {
-	if (keyring == "") == (machinesDir == "") {
-		return nil, errors.New("give exactly one of --keyring and --machines-dir")
-	}
-	if machinesDir == "" {
-		ring, err := token.LoadPublicKeyring(keyring)
-		if err != nil {
-			return nil, err
-		}
-		return token.NewVerifier(ring, aud), nil
-	}
-	if poll <= 0 || maxStale < poll {
-		return nil, errors.New("--machines-poll must be positive and --machines-max-stale at least the poll")
-	}
-	rl, err := machines.NewReloader(machinesDir)
-	if err != nil {
-		return nil, err
-	}
-	rl.Every, rl.MaxStale, rl.Logf = poll, maxStale, logf
-	v := token.NewVerifier(rl.Ring(), aud)
-	v.SetRingSource(rl.Ring)
-	go rl.Run(context.Background(), nil)
-	return v, nil
 }

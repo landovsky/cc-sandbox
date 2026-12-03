@@ -85,6 +85,16 @@ backends = ["docker"]
 where = "hp"
 
 [[rule]]
+id = "image-ruby"
+title = "the fence image builds a Ruby app under a read-only root: ruby at the pinned version, bundler, UTF-8, gems in the per-node home (/home/agent/.gems, not the image), a C toolchain with libyaml for native gems"
+suite = "fence"
+allow = "tests/image-test.sh image-ruby allow"
+block = "tests/image-test.sh image-ruby block"
+invariants = [2, 26]
+backends = ["docker"]
+where = "hp"
+
+[[rule]]
 id = "image-git-shim"
 title = "in the fence, git reads pass through (with -C/-c/--git-dir), commit and push become outbox requests; force/delete refspecs, URL remotes, main, other write verbs, --output are refused"
 suite = "fence"

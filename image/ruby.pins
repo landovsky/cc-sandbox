@@ -1,0 +1,11 @@
+# image/ruby.pins: the Ruby toolchain pin for the fence image (FD5, cc-sandbox:#5s5a), KEY=VALUE like
+# image/pins.env and read the same way (image/build.sh and .github/workflows/fence-image.yml pass every
+# line as a build arg; tests/image-test.sh parses it). It is a separate file only because pins.env is
+# not editable by the agents (a *.env deny rule); fold it in by hand if you like, both readers take it.
+#
+# RUBY_IMAGE: the official Ruby image, multi-arch INDEX digest (amd64 + arm64). Only /usr/local's ruby
+# is copied out of it (image/Dockerfile stage `ruby`); its Debian layers are thrown away. The version
+# in the tag must match kopernici-web's .ruby-version (T:image-ruby checks `ruby -v` against it).
+# Bump: `docker build` any `FROM ruby:<ver>-slim-bookworm` with --progress=plain and copy the
+# `FROM docker.io/library/ruby:...@sha256:...` it resolves to.
+RUBY_IMAGE=docker.io/library/ruby:3.4.7-slim-bookworm@sha256:3a51cff183b57f8686c370e05fe064598b5ecf93cab52a96beec9700bf37317c

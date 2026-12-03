@@ -16,91 +16,18 @@ import (
 	"github.com/landovsky/cc-sandbox/internal/start"
 )
 
-// DockerFreezer pauses a generation's container by the exact name derived from sid and gen.
+// DockerFreezer pauses a generation's container by the exact name derived from sid and gen
+// (backend.Runner.Freeze / Thaw).
 type DockerFreezer struct {
-	Docker  string        // default "docker"
-	Timeout time.Duration // per docker call (default 10s)
+	Docker string // default "docker"
 }
 
-func (d DockerFreezer) run(args ...string) (string, error) {
-	bin, to := d.Docker, d.Timeout
-	if bin == "" {
-		bin = "docker"
-	}
-	if to == 0 {
-		to = 10 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), to)
-	defer cancel()
-	c := exec.CommandContext(ctx, bin, args...)
-	c.WaitDelay = time.Second
-	var out bytes.Buffer
-	c.Stdout, c.Stderr = &out, &out
-	err := c.Run()
-	return strings.TrimSpace(out.String()), err
-}
-
-func (d DockerFreezer) state(name string) (string, error) {
-	out, err := d.run("inspect", "--type", "container", "--format", "{{.State.Running}} {{.State.Paused}}", name)
-	if err != nil {
-		if strings.Contains(out, "No such") {
-			return "gone", nil
-		}
-		return "", fmt.Errorf("docker inspect %s: %v", name, err)
-	}
-	return out, nil
-}
-
-// Freeze refuses when the generation before is still running (it could write the same worktree),
-// when this generation's container is not running, and when docker does not report it paused after.
 func (d DockerFreezer) Freeze(sid string, gen int) error {
-	if gen > 1 {
-		prev := backend.Spec{Sid: sid, Gen: gen - 1}.Container()
-		st, err := d.state(prev)
-		if err != nil {
-			return err
-		}
-		if st != "gone" && strings.HasPrefix(st, "true") {
-			return fmt.Errorf("the previous generation's container %s is still running", prev)
-		}
-	}
-	name := backend.Spec{Sid: sid, Gen: gen}.Container()
-	st, err := d.state(name)
-	if err != nil {
-		return err
-	}
-	if !strings.HasPrefix(st, "true") {
-		return fmt.Errorf("container %s is not running (%s)", name, st)
-	}
-	if st != "true true" {
-		if out, err := d.run("pause", name); err != nil {
-			return fmt.Errorf("docker pause %s: %v: %s", name, err, out)
-		}
-	}
-	if st, err = d.state(name); err != nil || st != "true true" {
-		return fmt.Errorf("container %s is not frozen after docker pause (%q, %v)", name, st, err)
-	}
-	return nil
+	return (&backend.Runner{Docker: d.Docker}).Freeze(backend.Spec{Sid: sid, Gen: gen})
 }
 
-// Thaw unpauses; a container that is gone or not paused is fine. It retries: a fence must not stay
-// frozen because docker was busy once.
 func (d DockerFreezer) Thaw(sid string, gen int) error {
-	name := backend.Spec{Sid: sid, Gen: gen}.Container()
-	var last error
-	for i := 0; i < 3; i++ {
-		st, err := d.state(name)
-		if err == nil && (st == "gone" || !strings.HasSuffix(st, "true")) {
-			return nil
-		}
-		if out, err := d.run("unpause", name); err != nil {
-			last = fmt.Errorf("docker unpause %s: %v: %s", name, err, out)
-			time.Sleep(time.Duration(i+1) * 200 * time.Millisecond)
-			continue
-		}
-		return nil
-	}
-	return last
+	return (&backend.Runner{Docker: d.Docker}).Thaw(backend.Spec{Sid: sid, Gen: gen})
 }
 
 // ThawLive thaws every live docker generation. hostd calls it at startup: a daemon that died in the

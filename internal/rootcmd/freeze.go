@@ -1,0 +1,242 @@
+// freeze.go: the freeze and thaw verbs. hostd (helper mode: it has no docker) asks root to freeze a
+// session's fence while it commits the worktree, because a live fence could swap a file for a symlink
+// between git's lstat and open (gitroute.Commit's precondition), and to thaw it right after.
+//
+// The caller is hostile (it is whoever may sudo the verb: root, the service user, the session's
+// owner). So each verb takes ONLY the sid; the container is derived from the validated session record
+// (its current generation), and a freeze never outlives its cap: freeze starts a detached watchdog,
+// `ccsbx-root thaw --if-nonce N --after D -- <sid>`, that thaws when D has passed unless a thaw or a
+// newer freeze came first (the nonce in <run>/freeze/<sid> no longer matches). If the watchdog cannot
+// be started the freeze is undone: a fence is never frozen with nothing to thaw it.
+//
+// SOLO-ONLY with the rest of FD3: only the host-commit path (internal/gitship) uses it.
+package rootcmd
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/landovsky/cc-sandbox/internal/backend"
+	"github.com/landovsky/cc-sandbox/internal/cli"
+)
+
+// MaxFreeze is the longest a fence may stay frozen; --max may only lower it.
+const MaxFreeze = 10 * time.Minute
+
+const defaultFreeze = 2 * time.Minute
+
+var nonceRe = func(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+func (e *env) freezeDir() string { return filepath.Join(e.cfg.RunDir, "freeze") }
+
+// writeMarker records "<nonce> <gen>" for sid: root's file in a root-only directory, never a link.
+func (e *env) writeMarker(sid, nonce string, gen int) error {
+	if err := e.ensureRunDir(); err != nil {
+		return err
+	}
+	dir := e.freezeDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := trustedFile(dir, e.cfg.TrustedUID, false); err != nil {
+		return refuse("freeze directory: %v", err)
+	}
+	tmp := filepath.Join(dir, "."+sid+".tmp")
+	os.Remove(tmp)
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	_, werr := fmt.Fprintf(f, "%s %d\n", nonce, gen)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		os.Remove(tmp)
+		return werr
+	}
+	return os.Rename(tmp, filepath.Join(dir, sid))
+}
+
+// readMarker returns the nonce and gen of sid's freeze, or "" when there is none.
+func (e *env) readMarker(sid string) (string, int) {
+	f, err := os.OpenFile(filepath.Join(e.freezeDir(), sid), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return "", 0
+	}
+	defer f.Close()
+	b, _ := io.ReadAll(io.LimitReader(f, 128))
+	parts := strings.Fields(string(b))
+	if len(parts) != 2 || !nonceRe(parts[0]) {
+		return "", 0
+	}
+	g, err := strconv.Atoi(parts[1])
+	if err != nil || g < 1 {
+		return "", 0
+	}
+	return parts[0], g
+}
+
+func (e *env) freezeCmd() *cli.Command {
+	return &cli.Command{
+		Name:    "freeze",
+		Summary: "freeze (docker pause) one session's current generation while the host commits its worktree; thawed by `thaw` or after --max",
+		Recipes: `  sudo -n /usr/local/sbin/ccsbx-root freeze -- s0k1dry66qg
+  sudo -n /usr/local/sbin/ccsbx-root freeze --max 60s -- s0k1dry66qg
+  Takes only the sid. Pauses exactly ccsbx-<sid>-g<gen> of the session record, refuses when the
+  generation before it still runs, prints "frozen <sid> g<gen>" only once docker reports it paused.
+  A detached watchdog thaws it after --max (default 2m, at most 10m) unless thaw came first.`,
+		Setup: func(f *cli.Flags) {
+			f.String("max", defaultFreeze.String(), "thaw by itself after this long (a Go duration, at most 10m)")
+		},
+		Run: func(f *cli.Flags, args []string, stdout, stderr io.Writer) int {
+			sid, ok := oneSid("freeze", args, stderr)
+			if !ok {
+				return cli.ExitUsage
+			}
+			max, err := time.ParseDuration(f.Lookup("max").Value.String())
+			if err != nil || max <= 0 || max > MaxFreeze {
+				fmt.Fprintf(stderr, "ccsbx-root freeze: --max must be a duration in (0, %s]\n", MaxFreeze)
+				return cli.ExitUsage
+			}
+			w, err := e.prelude("freeze")
+			if err == nil {
+				err = e.hostNS()
+			}
+			if err != nil {
+				return fail(stderr, "freeze", err)
+			}
+			rec, err := e.session(w, sid)
+			if err != nil {
+				return fail(stderr, "freeze", err)
+			}
+			if rec.Ended != nil {
+				return fail(stderr, "freeze", refuse("session %s has ended", sid))
+			}
+			docker, err := e.cfg.binary(e.cfg.Docker)
+			if err != nil {
+				return fail(stderr, "freeze", err)
+			}
+			if e.d.Spawn == nil || e.d.SelfPath == nil {
+				return fail(stderr, "freeze", refuse("no way to start the thaw watchdog"))
+			}
+			self, err := e.d.SelfPath()
+			if err != nil {
+				return fail(stderr, "freeze", err)
+			}
+			b := e.d.NewBackend(docker, e.d.Mounter)
+			spec := backend.Spec{Sid: rec.Sid, Gen: rec.Gen}
+			nb := make([]byte, 16)
+			if _, err := rand.Read(nb); err != nil {
+				return fail(stderr, "freeze", err)
+			}
+			nonce := hex.EncodeToString(nb)
+			// the marker first: a watchdog is only ever started for a freeze it can recognise
+			if err := e.writeMarker(sid, nonce, rec.Gen); err != nil {
+				return fail(stderr, "freeze", err)
+			}
+			if err := b.Freeze(spec); err != nil {
+				b.Thaw(spec) // a half-done pause must not stick
+				return fail(stderr, "freeze", err)
+			}
+			argv := []string{self, "thaw", "--if-nonce", nonce, "--after", max.String(), "--", sid}
+			if err := e.d.Spawn(argv, []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8", "SUDO_UID=" + strconv.Itoa(w.uid)}); err != nil {
+				if terr := b.Thaw(spec); terr != nil {
+					fmt.Fprintf(stderr, "ccsbx-root freeze: THE FENCE IS STILL FROZEN: the watchdog did not start (%v) and thaw failed (%v)\n", err, terr)
+					return cli.ExitFail
+				}
+				return fail(stderr, "freeze", fmt.Errorf("the thaw watchdog did not start (%v); the fence was thawed", err))
+			}
+			fmt.Fprintf(stdout, "frozen %s g%d\n", rec.Sid, rec.Gen)
+			return cli.ExitOK
+		},
+	}
+}
+
+func (e *env) thawCmd() *cli.Command {
+	return &cli.Command{
+		Name:    "thaw",
+		Summary: "thaw (docker unpause) one session's frozen generation; safe to repeat",
+		Recipes: `  sudo -n /usr/local/sbin/ccsbx-root thaw -- s0k1dry66qg
+  Takes only the sid. Unpauses the generation the last freeze froze and the record's current one; a
+  container that is gone or not paused is fine. --if-nonce/--after are the watchdog's own form.`,
+		Setup: func(f *cli.Flags) {
+			f.String("if-nonce", "", "(watchdog) thaw only if this is still the session's freeze")
+			f.String("after", "0s", "(watchdog) wait this long first (a Go duration, at most 10m)")
+		},
+		Run: func(f *cli.Flags, args []string, stdout, stderr io.Writer) int {
+			sid, ok := oneSid("thaw", args, stderr)
+			if !ok {
+				return cli.ExitUsage
+			}
+			after, err := time.ParseDuration(f.Lookup("after").Value.String())
+			ifNonce := f.Lookup("if-nonce").Value.String()
+			if err != nil || after < 0 || after > MaxFreeze || (ifNonce != "" && !nonceRe(ifNonce)) || (after > 0 && ifNonce == "") {
+				fmt.Fprintln(stderr, "ccsbx-root thaw: --after needs --if-nonce, at most 10m; the nonce is 32 hex digits")
+				return cli.ExitUsage
+			}
+			w, err := e.prelude("thaw")
+			if err == nil {
+				err = e.hostNS()
+			}
+			if err != nil {
+				return fail(stderr, "thaw", err)
+			}
+			rec, err := e.session(w, sid)
+			if err != nil {
+				return fail(stderr, "thaw", err)
+			}
+			docker, err := e.cfg.binary(e.cfg.Docker)
+			if err != nil {
+				return fail(stderr, "thaw", err)
+			}
+			if after > 0 {
+				e.sleep(after)
+			}
+			nonce, gen := e.readMarker(sid)
+			if ifNonce != "" && nonce != ifNonce {
+				fmt.Fprintln(stdout, "nothing to thaw (thawed or frozen again since)")
+				return cli.ExitOK
+			}
+			b := e.d.NewBackend(docker, e.d.Mounter)
+			gens := []int{rec.Gen}
+			if gen != 0 && gen != rec.Gen {
+				gens = append(gens, gen)
+			}
+			for _, g := range gens {
+				if err := b.Thaw(backend.Spec{Sid: rec.Sid, Gen: g}); err != nil {
+					return fail(stderr, "thaw", err)
+				}
+			}
+			if nonce != "" {
+				if cur, _ := e.readMarker(sid); cur == nonce { // not a newer freeze's marker
+					os.Remove(filepath.Join(e.freezeDir(), sid))
+				}
+			}
+			fmt.Fprintf(stdout, "thawed %s g%d\n", rec.Sid, rec.Gen)
+			return cli.ExitOK
+		},
+	}
+}
+
+func (e *env) sleep(d time.Duration) {
+	if e.d.Sleep != nil {
+		e.d.Sleep(d)
+		return
+	}
+	time.Sleep(d)
+}

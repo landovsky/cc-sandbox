@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strconv"
@@ -41,6 +42,9 @@ type Backend interface {
 	Stop(s backend.Spec) error
 	// Running says whether the generation's container (exact name) is running; read-only.
 	Running(s backend.Spec) (bool, error)
+	// Freeze pauses the generation's container (verified); Thaw unpauses it, idempotent.
+	Freeze(s backend.Spec) error
+	Thaw(s backend.Spec) error
 	Orphans(runDir, sessionsDir string) ([]backend.Orphan, error)
 	Reap(runDir string, o []backend.Orphan) error
 }
@@ -103,7 +107,9 @@ type Deps struct {
 	// SelfPath is this binary's own path (re-executed as the launch user for a pod attach); AttachSession
 	// runs a pod attach: the launch user's kubectl on a pty, the owner's terminal served by a credential-
 	// less process through the terminal filter. It returns the session's exit status.
-	SelfPath      func() (string, error)
+	SelfPath func() (string, error)
+	// Spawn starts argv detached (own session, no stdio, not waited for): freeze's thaw watchdog.
+	Spawn         func(argv, env []string) error
 	AttachSession func(AttachSpec) (int, error)
 }
 
@@ -111,10 +117,10 @@ type Deps struct {
 func App(cfg *Config, d *Deps, getenv func(string) string) *cli.App {
 	e := &env{cfg: cfg, d: d}
 	return &cli.App{
-		Name: "ccsbx-root", Summary: "the fixed-verb root door for the fence (U0): run stop renew gc attach exec-token pod-create pod-load pod-stop pod-status relay-mint worktree-check",
+		Name: "ccsbx-root", Summary: "the fixed-verb root door for the fence (U0): run stop renew gc attach exec-token pod-create pod-load pod-stop pod-status relay-mint worktree-check freeze thaw",
 		Version: "dev", Getenv: getenv, EnvPrefix: "CCSBX_ROOT_",
 		Cmds: []*cli.Command{
-			e.runCmd(), e.stopCmd(), e.gcCmd(), e.attachCmd(), e.statusCmd(), e.relayMintCmd(), e.worktreeCheckCmd(), e.attachExecCmd(), e.podCreateCmd(), e.podLoadCmd(), e.podStopCmd(), e.podStatusCmd(),
+			e.runCmd(), e.stopCmd(), e.gcCmd(), e.attachCmd(), e.statusCmd(), e.relayMintCmd(), e.worktreeCheckCmd(), e.attachExecCmd(), e.podCreateCmd(), e.podLoadCmd(), e.podStopCmd(), e.podStatusCmd(), e.freezeCmd(), e.thawCmd(),
 			e.notWired("renew", "renew the machine's credentials (needs the signer, U0b)"),
 			e.notWired("exec-token", "mint an exec token for one session (needs the signer, U0b)"),
 		},
@@ -239,7 +245,7 @@ func Real(getenv func(string) string) *Deps {
 		Euid: os.Geteuid(), Getenv: getenv, LookupUser: lookupUser,
 		NewBackend: func(docker string, m Mounter) Backend { return &dockerBackend{docker: docker, mounter: m} },
 		DropPrivs:  dropPrivs, Exec: syscall.Exec, Stdin: os.Stdin,
-		OpenDir: OpenDir, Mounter: RealMounter(), HomeOf: homeOf, Strip: backend.StripSetid, SameMountNS: sameMountNS, LivePodUID: livePodUID, NewPod: realPod, Mint: realMint, RevokeToken: realRevokeToken, Sleep: time.Sleep, Now: time.Now, HubListeners: procListeners, LocalAddrs: localAddrs, SelfPath: selfPath, AttachSession: realAttachSession,
+		OpenDir: OpenDir, Mounter: RealMounter(), HomeOf: homeOf, Strip: backend.StripSetid, SameMountNS: sameMountNS, LivePodUID: livePodUID, NewPod: realPod, Mint: realMint, RevokeToken: realRevokeToken, Sleep: time.Sleep, Now: time.Now, HubListeners: procListeners, LocalAddrs: localAddrs, SelfPath: selfPath, Spawn: spawnDetached, AttachSession: realAttachSession,
 	}
 }
 
@@ -314,4 +320,16 @@ func upAddrs(list func() ([]net.Interface, error), addrsOf func(*net.Interface) 
 		}
 	}
 	return out, nil
+}
+
+// spawnDetached starts argv in its own session with no stdio and does not wait for it: the freeze
+// watchdog must outlive this sudo invocation and must not hold its caller's pipes open.
+func spawnDetached(argv, env []string) error {
+	c := exec.Command(argv[0], argv[1:]...)
+	c.Env, c.Dir = env, "/"
+	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := c.Start(); err != nil {
+		return err
+	}
+	return c.Process.Release()
 }

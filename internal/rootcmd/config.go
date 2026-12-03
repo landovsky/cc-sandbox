@@ -24,7 +24,7 @@ import (
 
 // Verbs is every verb there is. The config's `verbs` lists the ones that are on (and `status = "off"`
 // turns that one off by itself); nothing outside this list can be switched on.
-var Verbs = []string{"run", "stop", "renew", "gc", "attach", "exec-token", "status", "pod-create", "pod-load", "pod-stop", "pod-status", "relay-mint", "worktree-check"}
+var Verbs = []string{"run", "stop", "renew", "gc", "attach", "exec-token", "status", "pod-create", "pod-load", "pod-stop", "pod-status", "relay-mint", "worktree-check", "freeze", "thaw"}
 
 // Config is the policy. TrustedUID is who must own the files root believes; it is 0 in production
 // and is never read from the file.
@@ -316,6 +316,11 @@ func (c *Config) Enabled(v string) bool {
 		// listed; otherwise it is on wherever stop is, so a config written before the verb existed
 		// (the installer's explicit list) keeps working.
 		return !c.StatusOff && (c.enabled("status") || c.enabled("stop"))
+	}
+	if v == "freeze" || v == "thaw" {
+		// the host-commit freeze (FD3): on wherever stop is (removing the container is more than
+		// pausing it), so the installer's explicit list keeps working; listed alone, it is on too
+		return c.enabled(v) || c.enabled("stop")
 	}
 	return c.enabled(v)
 }

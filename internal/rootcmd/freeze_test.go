@@ -1,0 +1,129 @@
+// Tests of the freeze/thaw verbs. Why: the caller is hostile (anyone who may sudo the verb), a frozen
+// fence that nobody thaws is a stuck session, and a thaw in the middle of a commit reopens the race the
+// freeze exists to close. Each case names which of those it guards against.
+package rootcmd
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// context: hostd commits a live session's worktree; root pauses exactly the record's generation and
+// starts the watchdog that thaws it by itself after --max.
+func TestFreezePausesTheRecordsGenerationAndArmsTheWatchdog(t *testing.T) {
+	f := newFx(t)
+	f.fb.running = map[int]bool{2: true}
+	c, out := f.call("freeze", "--max", "90s", "--", sid)
+	if c != 0 || strings.TrimSpace(out) != "frozen "+sid+" g2" {
+		t.Fatalf("%d %q", c, out)
+	}
+	if len(f.fb.freezes) != 1 || f.fb.freezes[0].Sid != sid || f.fb.freezes[0].Gen != 2 || !f.fb.paused[2] {
+		t.Fatalf("froze %+v", f.fb.freezes)
+	}
+	if len(f.spawned) != 1 {
+		t.Fatal("no watchdog: a hung hostd would leave the fence frozen for good")
+	}
+	w := f.spawned[0]
+	nonce, _ := (&env{cfg: f.cfg}).readMarker(sid)
+	want := []string{"/usr/local/sbin/ccsbx-root", "thaw", "--if-nonce", nonce, "--after", "1m30s", "--", sid}
+	if nonce == "" || strings.Join(w[:len(w)-1], " ") != strings.Join(want, " ") {
+		t.Fatalf("watchdog argv %q, want %q", w, want)
+	}
+	if env := w[len(w)-1]; !strings.Contains(env, "SUDO_UID="+fmt.Sprint(os.Getuid())) {
+		t.Fatalf("the watchdog must act as the same caller: %q", env)
+	}
+}
+
+// context: the watchdog fires after hostd already thawed and froze again for a second commit: it must
+// not thaw that newer freeze (the commit would race the fence again).
+func TestTheWatchdogThawsOnlyItsOwnFreeze(t *testing.T) {
+	f := newFx(t)
+	f.fb.running = map[int]bool{2: true}
+	f.call("freeze", "--", sid)
+	first := f.spawned[0][3]
+	f.call("freeze", "--", sid) // hostd's next commit (after its own thaw)
+	f.fb.thaws = nil
+	c, out := f.call("thaw", "--if-nonce", first, "--after", "2m", "--", sid)
+	if c != 0 || len(f.fb.thaws) != 0 || !strings.Contains(out, "nothing to thaw") {
+		t.Fatalf("the stale watchdog thawed a newer freeze: %d %q %+v", c, out, f.fb.thaws)
+	}
+	if len(f.slept) != 1 || f.slept[0] != 2*time.Minute {
+		t.Fatalf("the watchdog must wait --after first: %v", f.slept)
+	}
+	second := f.spawned[1][3]
+	if c, _ := f.call("thaw", "--if-nonce", second, "--after", "2m", "--", sid); c != 0 || len(f.fb.thaws) != 1 || f.fb.paused[2] {
+		t.Fatal("the current freeze's watchdog did not thaw")
+	}
+}
+
+// context: hostd's own thaw after the commit clears the marker, so the watchdog that fires later is a no-op.
+func TestAPlainThawDisarmsTheWatchdog(t *testing.T) {
+	f := newFx(t)
+	f.fb.running = map[int]bool{2: true}
+	f.call("freeze", "--", sid)
+	nonce := f.spawned[0][3]
+	if c, out := f.call("thaw", "--", sid); c != 0 || f.fb.paused[2] {
+		t.Fatalf("thaw: %d %q", c, out)
+	}
+	if _, err := os.Stat(filepath.Join(f.run, "freeze", sid)); err == nil {
+		t.Fatal("the marker outlived the thaw")
+	}
+	f.fb.thaws = nil
+	f.call("thaw", "--if-nonce", nonce, "--after", "1s", "--", sid)
+	if len(f.fb.thaws) != 0 {
+		t.Fatal("the watchdog acted after a thaw")
+	}
+	if c, _ := f.call("thaw", "--", sid); c != 0 {
+		t.Fatal("thawing again must be fine")
+	}
+}
+
+// context: never a frozen fence with nothing to thaw it: a watchdog that cannot start undoes the freeze.
+func TestNoWatchdogMeansNoFreeze(t *testing.T) {
+	f := newFx(t)
+	f.fb.running = map[int]bool{2: true}
+	f.spawnErr = fmt.Errorf("fork failed")
+	if c, _ := f.call("freeze", "--", sid); c == 0 || f.fb.paused[2] {
+		t.Fatal("frozen without a watchdog")
+	}
+}
+
+// context: a pause that docker could not verify is undone, not reported as frozen.
+func TestAFailedFreezeIsThawed(t *testing.T) {
+	f := newFx(t)
+	f.fb.freezeErr = fmt.Errorf("container is not frozen after docker pause")
+	if c, out := f.call("freeze", "--", sid); c == 0 || strings.Contains(out, "frozen "+sid) {
+		t.Fatalf("%d %q", c, out)
+	}
+	if len(f.fb.thaws) != 1 || len(f.spawned) != 0 {
+		t.Fatalf("thaws %+v spawned %v", f.fb.thaws, f.spawned)
+	}
+}
+
+// context: the caller is hostile: only the sid is accepted, another user's session is "no such
+// session", the cap cannot be raised, the verbs follow stop's enablement, and an ended session is not frozen.
+func TestFreezeIsRefusedLikeTheOtherVerbs(t *testing.T) {
+	f := newFx(t)
+	f.env["SUDO_UID"] = fmt.Sprint(os.Getuid() + 7)
+	f.wantRefusedMsg("another user's session", "no such session", "freeze", "--", sid)
+	f.wantRefusedMsg("another user's session", "no such session", "thaw", "--", sid)
+	f = newFx(t)
+	f.writeConfig("verbs = [\"run\"]\n")
+	f.wantRefusedMsg("neither freeze nor stop enabled", "not enabled", "freeze", "--", sid)
+	f = newFx(t)
+	now := time.Now()
+	f.rec.Ended = &now
+	f.writeRecord()
+	f.wantRefusedMsg("an ended session", "has ended", "freeze", "--", sid)
+	for _, a := range [][]string{{"freeze"}, {"freeze", sid, "x"}, {"freeze", "--", "../x"}, {"freeze", "--max", "11m", "--", sid},
+		{"freeze", "--max", "-1s", "--", sid}, {"thaw", "--after", "1m", "--", sid}, {"thaw", "--if-nonce", "zz", "--", sid},
+		{"thaw", "--if-nonce", strings.Repeat("a", 32), "--after", "11m", "--", sid}} {
+		if c, _ := newFx(t).call(a...); c != 64 {
+			t.Errorf("%v: exit %d, want 64", a, c)
+		}
+	}
+}

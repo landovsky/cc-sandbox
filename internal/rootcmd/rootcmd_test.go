@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/landovsky/cc-sandbox/internal/backend"
 	"github.com/landovsky/cc-sandbox/internal/seccomp"
@@ -43,6 +44,11 @@ type fakeBackend struct {
 	running     map[int]bool // generation -> container running
 	runErr      error
 	staged      bool
+	paused      map[int]bool // generation -> frozen
+	freezeErr   error
+	thawErr     error
+	freezes     []backend.Spec
+	thaws       []backend.Spec
 }
 
 // fakeMounter records every bind: which inode it was handed, where, and how.
@@ -102,6 +108,25 @@ func (f *fakeBackend) Run(s backend.Spec, files map[string][]byte, stage Stager,
 	return f.code, nil
 }
 func (f *fakeBackend) Stop(s backend.Spec) error { f.stopped = append(f.stopped, s); return nil }
+func (f *fakeBackend) Freeze(s backend.Spec) error {
+	f.freezes = append(f.freezes, s)
+	if f.freezeErr != nil {
+		return f.freezeErr
+	}
+	if f.paused == nil {
+		f.paused = map[int]bool{}
+	}
+	f.paused[s.Gen] = true
+	return nil
+}
+func (f *fakeBackend) Thaw(s backend.Spec) error {
+	f.thaws = append(f.thaws, s)
+	if f.thawErr != nil {
+		return f.thawErr
+	}
+	delete(f.paused, s.Gen)
+	return nil
+}
 func (f *fakeBackend) Running(s backend.Spec) (bool, error) {
 	if f.runErr != nil {
 		return false, f.runErr
@@ -133,6 +158,9 @@ type fx struct {
 	strips            []stripCall
 	stripErr          error
 	execs             []execCall
+	spawned           [][]string // freeze's watchdog argv (+ env as the last element, joined)
+	spawnErr          error
+	slept             []time.Duration
 	dropped           [][2]int
 	dropErr           error
 	sessions          []AttachSpec
@@ -236,7 +264,16 @@ func (f *fx) writeConfig(extra string) {
 			f.execs = append(f.execs, execCall{path, argv, env})
 			return nil
 		},
-		Chown: func(string, int, int) error { return nil },
+		Chown:    func(string, int, int) error { return nil },
+		SelfPath: func() (string, error) { return "/usr/local/sbin/ccsbx-root", nil },
+		Spawn: func(argv, env []string) error {
+			if f.spawnErr != nil {
+				return f.spawnErr
+			}
+			f.spawned = append(f.spawned, append(append([]string{}, argv...), strings.Join(env, " ")))
+			return nil
+		},
+		Sleep: func(d time.Duration) { f.slept = append(f.slept, d) },
 	}
 }
 
@@ -273,7 +310,7 @@ func (f *fx) call(args ...string) (int, string) {
 }
 
 func (f *fx) acted() bool {
-	return len(f.fb.ran)+len(f.fb.stopped)+len(f.execs)+len(f.dropped) != 0
+	return len(f.fb.ran)+len(f.fb.stopped)+len(f.execs)+len(f.dropped)+len(f.fb.freezes)+len(f.fb.thaws)+len(f.spawned) != 0
 }
 
 func (f *fx) wantRefused(why string, args ...string) {

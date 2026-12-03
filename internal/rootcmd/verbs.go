@@ -501,7 +501,9 @@ func (d *dockerBackend) Run(s backend.Spec, files map[string][]byte, stage Stage
 	r.Stdin, r.Stdout, r.Stderr, r.Files, r.Stage = in, out, errw, files, stage
 	return r.Run(s)
 }
-func (d *dockerBackend) Stop(s backend.Spec) error { return d.runner("").Stop(s) }
+func (d *dockerBackend) Stop(s backend.Spec) error   { return d.runner("").Stop(s) }
+func (d *dockerBackend) Freeze(s backend.Spec) error { return d.runner("").Freeze(s) }
+func (d *dockerBackend) Thaw(s backend.Spec) error   { return d.runner("").Thaw(s) }
 func (d *dockerBackend) Running(s backend.Spec) (bool, error) {
 	return d.runner("").Running(s)
 }

@@ -32,6 +32,7 @@ One picture of how sandboxed agent sessions are placed, fenced, granted access, 
    5. [cc-unified-model-build-plan.md](cc-unified-model-build-plan.md): the whole build, phased, with owners, acceptance tests, the nightly prerequisites, the Accept list, risks, the review panel's findings and the ❓ list.
    6. [k3s-amendments-2026-11-19.md](k3s-amendments-2026-11-19.md): the exact spec for the second batch of k3s scope amendments (doors namespace, K11 extension, token renewal, hostd PVC, egress-proxy NetPols, ops SA, ACL fragments).
    - [unified-model.md](unified-model.md): **v1, superseded** by the four docs above. Kept for the history the area docs link to.
+   - [mcp-layer-path.md](mcp-layer-path.md): plan. The build steps, with sizes, from today to MCP day one (one MCP endpoint on hp that holds the tool credentials). The small first cut of area A below.
 2. The five area docs (inputs to v1) (each one names its own ❓ nodes):
    - [model/mcp-gateway.md](model/mcp-gateway.md) (A): how agents reach MCP servers through one door with no MCP credential inside the fence.
    - [model/permissions.md](model/permissions.md) (B): who may do what: grant subjects, inheritance, consent, the Cedar policy decision API.

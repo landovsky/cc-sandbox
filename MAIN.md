@@ -74,6 +74,7 @@ and immutable records. Superseded notes and raw evidence stay in the repo but ar
 | Doc | Description |
 |---|---|
 | [`docs/cc-unified-model-build-plan.md`](docs/cc-unified-model-build-plan.md) | The whole fence build, phased (milestone Phased build): pieces, nights, gates and open decisions. |
+| [`docs/mcp-layer-path.md`](docs/mcp-layer-path.md) | Build steps with sizes from today to MCP day one: one MCP endpoint on hp that holds every tool credential, serves unfenced hp agents first and fenced agents through the forwarder, and leaves room for the later gateway and policy server. |
 | [`docs/night-2-plan.md`](docs/night-2-plan.md) | Night 2 plan: every piece still needed before Accept §9 items 1-3 pass (#3xx4), checked against main 8493f66. |
 | [`docs/r-wt-scope.md`](docs/r-wt-scope.md) | R-WT (#22d4) scope note: who creates the worktree on the docker-host path vs the pod path (F3). |
 

@@ -8,6 +8,7 @@ package rootcmd
 import (
 	"context"
 	"fmt"
+	"github.com/landovsky/cc-sandbox/internal/mcp"
 	"io"
 	"os"
 	"path/filepath"
@@ -138,6 +139,13 @@ func (e *env) run(sid string, tty bool, stdout, stderr io.Writer) (int, error) {
 	if m, b := p.Allows(rec.Spec.Machine, rec.Spec.Billing); !m || !b {
 		return 0, refuse("profile %s is not approved for machine %s with billing %s", p.Name, rec.Spec.Machine, rec.Spec.Billing)
 	}
+	// A granted MCP server must be registered at the endpoint: a managed server that can't be reached
+	// is a silent hole in what the session was approved to do (mcp-layer-path step 7).
+	for _, n := range p.MCPServers() {
+		if _, err := (mcp.Registry{Dir: e.cfg.MCPRegistry}).Get(n); err != nil {
+			return 0, refuse("profile %s grants MCP server %s, which the endpoint can't serve: %v", p.Name, n, err)
+		}
+	}
 	// the image: a pinned digest, or a candidate digest of ours for an e2e-* profile. Never a tag,
 	// never the dev channel (that is direct mode only).
 	if err := trustedPins(e.cfg.PinsFile, e.cfg.TrustedUID); err != nil {
@@ -197,7 +205,7 @@ func (e *env) run(sid string, tty bool, stdout, stderr io.Writer) (int, error) {
 		e.logf("run %s: image %s carries no client layer (no %s label): no hooks, statusLine or ccf MCP server in this session", sid, image, backend.LayerLabel)
 		fmt.Fprintf(stderr, "ccsbx-root run: image %s carries no client layer: this session has no hooks, statusLine or ccf MCP server\n", image)
 	}
-	res, err := settings.Compile(p, settings.Params{BaseURL: e.cfg.BaseURL, FetchURL: e.cfg.fetchURL(), NoCCF: !hasLayer})
+	res, err := settings.Compile(p, settings.Params{BaseURL: e.cfg.BaseURL, FetchURL: e.cfg.fetchURL(), MCPURL: e.cfg.mcpURL(), NoCCF: !hasLayer})
 	if err != nil {
 		return 0, err
 	}

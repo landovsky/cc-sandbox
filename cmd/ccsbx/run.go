@@ -30,6 +30,7 @@ func runCmd() *cli.Command {
 			f.String("image", "ccsbx-fence:dev", "fence image reference")
 			f.String("base-url", "http://fwd:8080/model", "the forwarder's model route written into managed settings (fwd routes /<door>/<path>)")
 			f.String("fetch-url", "", "the forwarder's fetch route (HTTPS_PROXY), optional")
+			f.String("mcp-url", "", "the forwarder's MCP route (http://fwd:8080/mcp); needed when the profile grants MCP servers")
 			f.String("docker", "docker", "docker binary")
 		},
 		Run: runRun,
@@ -107,7 +108,7 @@ func runRun(f *cli.Flags, args []string, stdout, stderr io.Writer) int {
 	if !hasLayer {
 		fmt.Fprintf(stderr, "ccsbx run: image %s carries no client layer (no %s label): this session has no hooks, statusLine or ccf MCP server\n", get("image"), backend.LayerLabel)
 	}
-	res, err := settings.Compile(p, settings.Params{BaseURL: get("base-url"), FetchURL: get("fetch-url"), NoCCF: !hasLayer})
+	res, err := settings.Compile(p, settings.Params{BaseURL: get("base-url"), FetchURL: get("fetch-url"), MCPURL: get("mcp-url"), NoCCF: !hasLayer})
 	if err != nil {
 		fmt.Fprintln(stderr, "ccsbx run:", err)
 		return cli.ExitFail

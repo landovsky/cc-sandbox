@@ -41,6 +41,9 @@ type Params struct {
 	// does not have would block every prompt of the session.
 	NoCCF  bool
 	CCFCmd string // command of the one managed MCP server, "ccf" (default <CCFDir>/ccf-mcp)
+	// MCPURL is the forwarder's MCP route (e.g. http://fwd:8080/mcp): each server the profile grants is
+	// managed as <MCPURL>/<name>. Empty = no mcp door, and a profile that grants a server is refused.
+	MCPURL string
 }
 
 // ccfPython is the interpreter the client layer's scripts run under, always with -I (isolated: no PYTHON* environment, no user
@@ -73,6 +76,13 @@ func Compile(p *profile.Profile, par Params) (*Result, error) {
 	}
 	if err := checkURL("FetchURL", par.FetchURL, false); err != nil {
 		return nil, err
+	}
+	if err := checkURL("MCPURL", par.MCPURL, false); err != nil {
+		return nil, err
+	}
+	granted := p.MCPServers()
+	if len(granted) > 0 && par.MCPURL == "" {
+		return nil, fmt.Errorf("profile %s grants MCP servers %v but the forwarder has no mcp door", p.Name, granted)
 	}
 	if par.CCFDir == "" {
 		par.CCFDir = "/opt/ccf"
@@ -107,6 +117,9 @@ func Compile(p *profile.Profile, par Params) (*Result, error) {
 	// HTTPS_PROXY otherwise, and the fetch route answers that POST with 405 (CONNECT only), so a fence with a web route had
 	// no model (F1, #2a3e). Both spellings of each name are set because tools disagree on which one they read.
 	noProxy := hostOf(par.BaseURL) + ",localhost,127.0.0.1"
+	if par.MCPURL != "" && hostOf(par.MCPURL) != hostOf(par.BaseURL) {
+		noProxy = hostOf(par.MCPURL) + "," + noProxy
+	}
 	env["NO_PROXY"], env["no_proxy"] = noProxy, noProxy
 	if par.FetchURL != "" {
 		// HTTPS_PROXY / https_proxy: curl, Go, Python (pip, requests), npm, Claude Code. http_proxy / HTTP_PROXY too: Ruby's
@@ -146,6 +159,15 @@ func Compile(p *profile.Profile, par Params) (*Result, error) {
 		s["hooks"] = hooks
 		s["statusLine"] = map[string]any{"type": "command", "command": ccfPython + " -I " + par.CCFDir + "/ccf-statusline", "padding": 0}
 	}
+	// The granted servers, each at the forwarder's mcp route (the endpoint behind it checks the session
+	// pass and the profile again: this list is what Claude Code loads, not what it may reach).
+	servers := mcp["mcpServers"].(map[string]any)
+	allowed := s["allowedMcpServers"].([]map[string]string)
+	for _, n := range granted {
+		servers[n] = map[string]any{"type": "http", "url": strings.TrimSuffix(par.MCPURL, "/") + "/" + n}
+		allowed = append(allowed, map[string]string{"serverName": n})
+	}
+	s["allowedMcpServers"] = allowed
 	sb, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return nil, err

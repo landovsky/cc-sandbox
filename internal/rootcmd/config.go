@@ -41,7 +41,8 @@ type Config struct {
 	Machine      string
 	BaseURL      string // the forwarder's model route written into managed settings
 	FetchURL     string
-	StatusOff    bool // `status = "off"` in the file: the read-only status verb is disabled by itself
+	MCPRegistry  string // the MCP endpoint's registry: a profile's mcp servers must be in it when a session starts
+	StatusOff    bool   // `status = "off"` in the file: the read-only status verb is disabled by itself
 	// k8s sessions (F5): kubectl and the launcher's kubeconfig, run as LaunchUser (who holds the token).
 	Kubectl      string // absolute kubectl binary, root-owned
 	Kubeconfig   string // the launcher kubeconfig under ccsbx-launch: owned by LaunchUser or root, not writable by others
@@ -95,7 +96,7 @@ func Defaults() Config {
 		K8sMachine: "future-two", K8sReadySeconds: 120, K8sCPU: 2, K8sEphemeralMB: 32768, K8sWorktreeMB: 10240, K8sTokenHours: 8,
 		K8sAudiences: []string{"ccsbx-model", "ccsbx-egress"}, SignerSocket: "/run/ccsbx-signer/launch.sock",
 		// fwd routes /<door>/<path>: the model route is the "model" door, so the base URL carries /model
-		ServiceUser: "ccsbx", BaseURL: "http://fwd:8080/model", MinUID: 1000,
+		ServiceUser: "ccsbx", BaseURL: "http://fwd:8080/model", MinUID: 1000, MCPRegistry: "/etc/ccsbx/mcp",
 		GitCreds: "token", GitTokenFile: "/etc/ccsbx/github-token", Git: "/usr/bin/git", Gh: "/usr/bin/gh",
 		DockerDoorsNet: "ccsbx-doors", DockerDoorsSubnet: "172.31.250.0/24", DockerTokenHours: 12,
 		DockerAudiences: []string{"ccsbx-model", "ccsbx-egress"}, DockerSignerSocket: "/run/ccsbx-signer/sign.sock",
@@ -104,7 +105,7 @@ func Defaults() Config {
 
 var configKeys = map[string]bool{
 	"allowed_roots": true, "verbs": true, "state_dir": true, "run_dir": true, "docker": true, "tmux": true,
-	"tmux_socket": true, "pins_file": true, "service_user": true, "machine": true, "base_url": true, "fetch_url": true, "min_uid": true, "seccomp_profile": true, "status": true,
+	"tmux_socket": true, "pins_file": true, "service_user": true, "machine": true, "base_url": true, "fetch_url": true, "mcp_registry": true, "min_uid": true, "seccomp_profile": true, "status": true,
 	"kubectl": true, "kubeconfig": true, "k8s_conn": true, "launch_user": true, "k8s_namespace": true,
 	"k8s_machine": true, "revoke_doors": true, "k8s_hub_url": true, "k8s_doors": true, "hub_url": true, "hub_secret": true, "hub_user": true, "term_user": true, "signer_user": true, "k8s_ready_seconds": true, "k8s_side_image": true, "k8s_cpu": true, "k8s_ephemeral_mb": true, "k8s_worktree_mb": true,
 	"k8s_token_hours": true, "k8s_audiences": true, "signer_socket": true,
@@ -171,7 +172,7 @@ func LoadConfig(path string, trustedUID int) (*Config, error) {
 		return out, true, nil
 	}
 	for k, dst := range map[string]*string{"state_dir": &c.StateDir, "run_dir": &c.RunDir, "docker": &c.Docker, "tmux": &c.Tmux,
-		"tmux_socket": &c.TmuxSocket, "pins_file": &c.PinsFile, "seccomp_profile": &c.SeccompFile, "service_user": &c.ServiceUser, "kubectl": &c.Kubectl, "kubeconfig": &c.Kubeconfig, "k8s_conn": &c.K8sConn, "launch_user": &c.LaunchUser, "k8s_namespace": &c.K8sNamespace, "k8s_machine": &c.K8sMachine, "k8s_hub_url": &c.K8sHubURL, "hub_url": &c.HubURL, "hub_secret": &c.HubSecret, "hub_user": &c.HubUser, "term_user": &c.TermUser, "signer_user": &c.SignerUser, "k8s_side_image": &c.K8sSideImage, "signer_socket": &c.SignerSocket, "machine": &c.Machine, "base_url": &c.BaseURL, "fetch_url": &c.FetchURL,
+		"tmux_socket": &c.TmuxSocket, "pins_file": &c.PinsFile, "seccomp_profile": &c.SeccompFile, "service_user": &c.ServiceUser, "kubectl": &c.Kubectl, "kubeconfig": &c.Kubeconfig, "k8s_conn": &c.K8sConn, "launch_user": &c.LaunchUser, "k8s_namespace": &c.K8sNamespace, "k8s_machine": &c.K8sMachine, "k8s_hub_url": &c.K8sHubURL, "hub_url": &c.HubURL, "hub_secret": &c.HubSecret, "hub_user": &c.HubUser, "term_user": &c.TermUser, "signer_user": &c.SignerUser, "k8s_side_image": &c.K8sSideImage, "signer_socket": &c.SignerSocket, "machine": &c.Machine, "base_url": &c.BaseURL, "fetch_url": &c.FetchURL, "mcp_registry": &c.MCPRegistry,
 		"docker_fwd_image": &c.DockerFwdImage, "docker_doors_net": &c.DockerDoorsNet, "docker_doors_subnet": &c.DockerDoorsSubnet, "docker_signer_socket": &c.DockerSignerSocket,
 		"git_creds": &c.GitCreds, "git_token_file": &c.GitTokenFile, "git": &c.Git, "gh": &c.Gh} {
 		if err := str(k, dst); err != nil {
@@ -456,7 +457,35 @@ func (c *Config) validateDocker() error {
 	if fu := c.fetchURL(); fu != "" && !f.Web {
 		return fmt.Errorf("fetch_url %q needs an egress door in docker_doors", fu)
 	}
+	if c.mcpURL() != "" {
+		ok := false
+		for _, a := range c.DockerAudiences {
+			ok = ok || a == "ccsbx-mcp"
+		}
+		if !ok {
+			return fmt.Errorf("docker_doors has an mcp door but docker_audiences lacks ccsbx-mcp: the endpoint would refuse every session's pass (the signer's --audiences must list it too)")
+		}
+		if !filepath.IsAbs(c.MCPRegistry) {
+			return fmt.Errorf("mcp_registry %q must be an absolute path", c.MCPRegistry)
+		}
+	}
 	return nil
+}
+
+// mcpURL is the fence's MCP route (managed settings put each granted server at <mcpURL>/<name>):
+// the base URL's origin + /mcp when docker_doors has an mcp door, else "" (a profile that grants a
+// server then refuses to start).
+func (c *Config) mcpURL() string {
+	for _, d := range c.DockerDoors {
+		if strings.HasPrefix(d, "mcp=") {
+			u, err := url.Parse(c.BaseURL)
+			if err != nil || u.Host == "" {
+				return ""
+			}
+			return u.Scheme + "://" + u.Host + "/mcp"
+		}
+	}
+	return ""
 }
 
 // dockerFwd is the forwarder of a docker session as the config describes it; the web route is on

@@ -350,3 +350,43 @@ func TestNoLayerNoHooksNoStatuslineNoServer(t *testing.T) {
 		t.Error("a path under /opt/ccf without the layer")
 	}
 }
+
+// context "a profile grants MCP servers (mcp-layer-path step 7): Claude Code loads only managed MCP,
+// so the compile is the one place a granted server appears in the fence"
+func TestGrantedMCPServersAreManagedAtTheForwardersRoute(t *testing.T) {
+	p := prof("default")
+	p.MCP = []string{"ccf", "k8s-ops"}
+	r, err := Compile(p, Params{BaseURL: "http://fwd:8080/model", MCPURL: "http://fwd:8080/mcp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s, m map[string]any
+	json.Unmarshal(r.Settings, &s)
+	json.Unmarshal(r.MCP, &m)
+	srv := m["mcpServers"].(map[string]any)
+	k, ok := srv["k8s-ops"].(map[string]any)
+	if !ok || k["type"] != "http" || k["url"] != "http://fwd:8080/mcp/k8s-ops" || k["headers"] != nil {
+		t.Fatalf("k8s-ops: %v (no credential or header may be in the fence's config)", srv["k8s-ops"])
+	}
+	if _, ok := srv["ccf"]; !ok {
+		t.Fatal("ccf lost")
+	}
+	allowed := map[string]bool{}
+	for _, a := range s["allowedMcpServers"].([]any) {
+		allowed[a.(map[string]any)["serverName"].(string)] = true
+	}
+	if !allowed["ccf"] || !allowed["k8s-ops"] || len(allowed) != 2 {
+		t.Fatalf("allowedMcpServers %v", allowed)
+	}
+	t.Run("a grant with no mcp door is refused, not compiled into a server that never answers", func(t *testing.T) {
+		if _, err := Compile(p, Params{BaseURL: "http://fwd:8080/model"}); err == nil {
+			t.Fatal("compiled")
+		}
+	})
+	t.Run("a profile without grants compiles exactly as before (ccf only)", func(t *testing.T) {
+		_, m := compiled(t, prof("default"))
+		if len(m["mcpServers"].(map[string]any)) != 1 {
+			t.Fatalf("%v", m)
+		}
+	})
+}

@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/landovsky/cc-sandbox/internal/door"
+	"github.com/landovsky/cc-sandbox/internal/machines"
+	"github.com/landovsky/cc-sandbox/profiles"
 )
 
 // Usage is the `ccsbx mcp` help text.
@@ -29,7 +31,7 @@ const Usage = `ccsbx mcp — the MCP endpoint: one address for every MCP server,
 (docs/mcp-layer-path.md, docs/mcp-endpoint.md)
 
 Usage:
-  ccsbx mcp serve --listen-local 127.0.0.1:PORT [flags]
+  ccsbx mcp serve [--listen-local 127.0.0.1:PORT] [--listen IP:PORT (--keyring F | --machines-dir D)] [flags]
   ccsbx mcp ls  [--registry DIR]
   ccsbx mcp add NAME --url URL [--key-file FILE --header NAME [--key-prefix P]] [--registry DIR] [--force]
   ccsbx mcp add NAME [--key-file FILE --key-env VAR] [--registry DIR] [--force] -- /abs/cmd ARG...
@@ -51,10 +53,25 @@ uid, server, tool, result (ok, tool-error, rpc-error, unknown, cut, upstream-*),
 ms. Argument and result values are never logged.
 
 Callers on --listen-local are the unfenced hp agents: one principal, "hp-host" (D4); the log records
-the caller's uid from /proc/net/tcp.
+the caller's uid from /proc/net/tcp. Callers on --listen are fenced sessions through their forwarder
+(fwd routes /mcp/<name> here as /<name>): each request needs the session pass and its proof (aud
+ccsbx-mcp, the doors' check), the principal is the pass's sid/gen/profile, the server must be in that
+profile's "mcp" list (profiles built into this binary; else 403), and an open request is cut once its
+generation is revoked or superseded (--recheck; POST /_ccsbx/revoke on --owner-listen).
 
 Flags: (serve; each also CCSBX_MCP_<NAME>, e.g. CCSBX_MCP_LISTEN_LOCAL; not --dev-allow-all)
-  --listen-local IP:PORT  loopback listener for unfenced hp callers (an IP literal)      (required)
+  --listen-local IP:PORT  loopback listener for unfenced hp callers (an IP literal)
+  --listen IP:PORT        fenced listener (the ccsbx-doors gateway IP, port 8083; not a wildcard)
+                          (at least one of --listen-local and --listen)
+  --keyring FILE          --listen: public keys that may sign passes             (default $CCSBX_KEYRING)
+  --machines-dir DIR      --listen: the trusted-key list instead, re-read every --machines-poll
+  --machines-poll D       (default 15s)
+  --machines-max-stale D  trust no key once the last good read is this old      (default 45s)
+  --aud NAME              the audience a pass must list                        (default ccsbx-mcp)
+  --state FILE            max_gen and revocations; refuses to start if it can't keep them
+                          (default $XDG_STATE_HOME/ccsbx/<aud>-<port>.json)
+  --owner-listen ADDR     loopback host:port for hostd's POST /_ccsbx/revoke (installer: 127.0.0.1:8093)
+  --recheck D             how often an open session request re-checks its generation  (default 5s)
   --local-uids LIST       only these uids may use --listen-local, comma-separated; a caller whose uid
                           can't be read is then refused                       (default: any uid)
   --registry DIR          the registry, <DIR>/<name>.json                     (default /etc/ccsbx/mcp)
@@ -185,6 +202,16 @@ type ServeConfig struct {
 	UpstreamTimeout time.Duration
 	LogPath         string
 	WrapRunDir      string
+	// the fenced listener (step 7)
+	Listen      string
+	Keyring     string
+	MachinesDir string
+	Poll        time.Duration
+	MaxStale    time.Duration
+	Aud         string
+	State       string
+	OwnerListen string
+	Recheck     time.Duration
 }
 
 // ParseServe reads serve's flags and environment.
@@ -202,6 +229,15 @@ func ParseServe(args []string, stderr io.Writer) (*ServeConfig, error) {
 	fs.DurationVar(&c.UpstreamTimeout, "upstream-timeout", envDur("UPSTREAM_TIMEOUT", 5*time.Minute, &bad), "")
 	fs.StringVar(&c.LogPath, "log", env("LOG", ""), "")
 	fs.StringVar(&c.WrapRunDir, "wrap-run-dir", env("WRAP_RUN_DIR", DefaultWrapRunDir), "")
+	fs.StringVar(&c.Listen, "listen", env("LISTEN", ""), "")
+	fs.StringVar(&c.Keyring, "keyring", env("KEYRING", os.Getenv("CCSBX_KEYRING")), "")
+	fs.StringVar(&c.MachinesDir, "machines-dir", env("MACHINES_DIR", os.Getenv("CCSBX_MACHINES_DIR")), "")
+	fs.DurationVar(&c.Poll, "machines-poll", envDur("MACHINES_POLL", machines.DefaultEvery, &bad), "")
+	fs.DurationVar(&c.MaxStale, "machines-max-stale", envDur("MACHINES_MAX_STALE", machines.DefaultMaxStale, &bad), "")
+	fs.StringVar(&c.Aud, "aud", env("AUD", DefaultAud), "")
+	fs.StringVar(&c.State, "state", env("STATE", ""), "")
+	fs.StringVar(&c.OwnerListen, "owner-listen", env("OWNER_LISTEN", ""), "")
+	fs.DurationVar(&c.Recheck, "recheck", envDur("RECHECK", 5*time.Second, &bad), "")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
@@ -220,8 +256,31 @@ func ParseServe(args []string, stderr io.Writer) (*ServeConfig, error) {
 			c.LocalUIDs = append(c.LocalUIDs, n)
 		}
 	}
-	if err := loopbackLiteral(c.ListenLocal); err != nil {
-		return nil, fmt.Errorf("--listen-local: %w", err)
+	if c.ListenLocal == "" && c.Listen == "" {
+		return nil, errors.New("give --listen-local (unfenced hp callers), --listen (fenced sessions via fwd), or both")
+	}
+	if c.ListenLocal != "" {
+		if err := loopbackLiteral(c.ListenLocal); err != nil {
+			return nil, fmt.Errorf("--listen-local: %w", err)
+		}
+	}
+	if c.Listen != "" {
+		h, _, err := net.SplitHostPort(c.Listen)
+		a, perr := netip.ParseAddr(h)
+		if err != nil || perr != nil || a.IsUnspecified() {
+			return nil, fmt.Errorf("--listen must be an IP literal and not a wildcard (the ccsbx-doors gateway on hp), got %q", c.Listen)
+		}
+		if (c.Keyring == "") == (c.MachinesDir == "") {
+			return nil, errors.New("--listen needs exactly one of --keyring and --machines-dir")
+		}
+		if c.Recheck <= 0 {
+			return nil, errors.New("--recheck must be positive")
+		}
+		if c.OwnerListen != "" {
+			if err := loopbackLiteral(c.OwnerListen); err != nil {
+				return nil, fmt.Errorf("--owner-listen: %w", err)
+			}
+		}
 	}
 	if c.DevAllowAll && c.PolicySocket != "" {
 		return nil, errors.New("--dev-allow-all and --policy-socket exclude each other")
@@ -320,18 +379,52 @@ func serve(args []string, stderr io.Writer) int {
 	}
 	tr := DefaultTransport()
 	tr.ResponseHeaderTimeout = c.UpstreamTimeout
-	ep := &Endpoint{Reg: Registry{Dir: c.Registry}, Decider: dec, Log: lg, Auth: LocalAuth(c.LocalUIDs), Transport: tr, Logf: logf, CheckHost: LoopbackHost, WrapRunDir: c.WrapRunDir}
-	ln, err := net.Listen("tcp", c.ListenLocal)
-	if err != nil {
-		fmt.Fprintln(stderr, "mcp:", err)
-		return 1
+	reg := Registry{Dir: c.Registry}
+	var servers []*http.Server
+	var lns []net.Listener
+	if c.ListenLocal != "" {
+		ep := &Endpoint{Reg: reg, Decider: dec, Log: lg, Auth: LocalAuth(c.LocalUIDs), Transport: tr, Logf: logf, CheckHost: LoopbackHost, WrapRunDir: c.WrapRunDir}
+		ln, err := net.Listen("tcp", c.ListenLocal)
+		if err != nil {
+			fmt.Fprintln(stderr, "mcp:", err)
+			return 1
+		}
+		lns, servers = append(lns, ln), append(servers, &http.Server{Handler: ep, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10})
+		logf("mcp: local endpoint on %s (unfenced callers, principal hp-host)", c.ListenLocal)
 	}
-	srv := &http.Server{Handler: ep, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
+	if c.Listen != "" {
+		v, err := door.Verifier(c.Keyring, c.MachinesDir, c.Aud, c.Poll, c.MaxStale, logf)
+		if err != nil {
+			fmt.Fprintln(stderr, "mcp:", err)
+			return 2
+		}
+		if err := door.Persist(v, c.State, c.Aud, c.Listen); err != nil {
+			fmt.Fprintln(stderr, "mcp: cannot keep state, refusing to start:", err)
+			return 2
+		}
+		if c.OwnerListen == "" {
+			logf("mcp: WARNING no --owner-listen: hostd can't revoke passes here; a dead generation keeps its tools until its pass expires")
+		} else if err := door.ServeOwner(c.OwnerListen, v.RevokeHandler(nil), logf); err != nil {
+			fmt.Fprintln(stderr, "mcp:", err)
+			return 2
+		}
+		ep := &Endpoint{Reg: reg, Decider: dec, Log: lg, Auth: SessionAuth(v, nil), Transport: tr, Logf: logf, WrapRunDir: c.WrapRunDir,
+			Prefix: "/", Grants: ProfileGrants(profiles.Load), Recheck: c.Recheck}
+		ln, err := net.Listen("tcp", c.Listen)
+		if err != nil {
+			fmt.Fprintln(stderr, "mcp:", err)
+			return 1
+		}
+		lns, servers = append(lns, ln), append(servers, &http.Server{Handler: ep, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10})
+		logf("mcp: fenced endpoint on %s (session pass, aud %s, profile grants)", c.Listen, c.Aud)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	served := make(chan error, 1)
-	logf("mcp: endpoint on %s (registry %s, decider %s)", c.ListenLocal, c.Registry, dec.Name())
-	go func() { served <- srv.Serve(ln) }()
+	served := make(chan error, len(servers))
+	logf("mcp: registry %s, decider %s", c.Registry, dec.Name())
+	for i := range servers {
+		go func(i int) { served <- servers[i].Serve(lns[i]) }(i)
+	}
 	select {
 	case err := <-served:
 		fmt.Fprintln(stderr, "mcp:", err)
@@ -340,7 +433,9 @@ func serve(args []string, stderr io.Writer) int {
 	}
 	sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	srv.Shutdown(sctx)
+	for _, srv := range servers {
+		srv.Shutdown(sctx)
+	}
 	return 0
 }
 
